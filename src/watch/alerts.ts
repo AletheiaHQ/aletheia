@@ -1,0 +1,60 @@
+// Watchlist alerts. Holders only (Bronze and up); they run while the site is open.
+import type { Band } from '../lib/types';
+
+export interface Snap { liquidityUsd: number | null; band: Band | null; creatorBalance: bigint | null; supply: bigint | null }
+export interface Alert { kind: 'liquidity' | 'band' | 'creator'; text: string; tone: 'low' | 'caution' | 'high' }
+
+const RANK: Record<Band, number> = { low: 0, caution: 1, high: 2 };
+const NAME: Record<Band, string> = { low: 'low risk', caution: 'caution', high: 'high risk' };
+
+/** What changed between two looks at one token that is worth telling someone about. */
+export function diffSnapshot(prev: Snap, next: Snap): Alert[] {
+  const out: Alert[] = [];
+  if (prev.liquidityUsd !== null && next.liquidityUsd !== null && prev.liquidityUsd > 0) {
+    const drop = (prev.liquidityUsd - next.liquidityUsd) / prev.liquidityUsd;
+    if (drop >= 0.3) out.push({ kind: 'liquidity', text: `liquidity down ${Math.round(drop * 100)}%`, tone: 'high' });
+  }
+  if (prev.band && next.band && prev.band !== next.band) {
+    out.push({ kind: 'band', text: `now ${NAME[next.band]} (was ${NAME[prev.band]})`, tone: RANK[next.band] > RANK[prev.band] ? 'high' : 'low' });
+  }
+  if (prev.creatorBalance !== null && next.creatorBalance !== null && next.supply && next.supply > 0n) {
+    const sold = prev.creatorBalance - next.creatorBalance;
+    // 1% of supply or more, in basis points to stay in bigint
+    if (sold * 10000n >= next.supply * 100n) out.push({ kind: 'creator', text: `creator sold ${(Number((sold * 10000n) / next.supply) / 100).toFixed(1)}% of supply`, tone: 'caution' });
+  }
+  return out;
+}
+
+export interface AlertsOpts { intervalMs?: number; minGapMs?: number; now?: () => number }
+
+/**
+ * Looks at each watched token every `intervalMs` (skipped while the tab is hidden) and reports changes.
+ * At most one alert is passed on per `minGapMs`; the rest wait for the next round. Returns a stop function.
+ */
+export function startAlerts(tokens: () => string[], snapshot: (t: string) => Promise<Snap | null>, onAlert: (token: string, a: Alert) => void, opts: AlertsOpts = {}) {
+  const { intervalMs = 60_000, minGapMs = 60_000, now = Date.now } = opts;
+  const last = new Map<string, Snap>();
+  const queue: [string, Alert][] = [];
+  let lastShown = -Infinity, busy = false, stopped = false;
+  const flush = () => { if (!stopped && queue.length && now() - lastShown >= minGapMs) { const [t, a] = queue.shift()!; lastShown = now(); onAlert(t, a); } };
+  async function round() {
+    if (stopped || busy || (typeof document !== 'undefined' && document.hidden)) return;
+    busy = true;
+    try {
+      for (const t of tokens()) {
+        if (stopped) return;
+        const s = await snapshot(t).catch(() => null);
+        if (stopped) return;
+        if (!s) continue;
+        const p = last.get(t);
+        if (p) for (const a of diffSnapshot(p, s)) queue.push([t, a]);
+        last.set(t, s);
+      }
+    } finally { busy = false; }
+    if (!stopped) flush();
+  }
+  void round();
+  const id = setInterval(round, intervalMs);
+  const fl = setInterval(flush, Math.min(minGapMs, 15_000));
+  return () => { stopped = true; clearInterval(id); clearInterval(fl); };
+}

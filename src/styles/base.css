@@ -1,0 +1,9 @@
+*{box-sizing:border-box;margin:0;padding:0}
+html{background:var(--bg);scroll-behavior:smooth}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+button{background:none;border:0;color:inherit;font:inherit;cursor:pointer}
+.wrap{max-width:1200px;width:100%;margin:0 auto;padding:0 56px}
+.notfound{padding-top:160px;min-height:70vh}
+@media (max-width:1000px){.wrap{padding:0 20px}}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}

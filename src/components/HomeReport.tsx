@@ -1,0 +1,81 @@
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { api } from '../api/client';
+import { templateSummary } from '../scan/template';
+import { LAUNCHPADS } from '../chain/launchpads';
+import { short } from '../lib/address';
+import { SCORE } from '../scan/config';
+import type { CheckResult, Level, ScanReport } from '../lib/types';
+
+const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
+const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
+const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
+const RING = 704;
+
+/**
+ * Home's "The report" section. It stays empty until a token is scanned in the hero, then shows that scan:
+ * the plain-words summary, the five check points (10 / 50 / 90) and the score. No example data.
+ */
+export function HomeReport({ report, scanning }: { report: ScanReport | null; scanning: boolean }) {
+  const [summary, setSummary] = useState<string | null>(null);
+  const [shown, setShown] = useState(0);
+  const [drawn, setDrawn] = useState(false);
+  const ok = !!report?.token && !report.error;
+
+  useEffect(() => {
+    setSummary(null); setDrawn(false); setShown(0);
+    if (!report?.token || report.error) return;
+    let alive = true;
+    setSummary(templateSummary(report));
+    if (report.score !== null) api.summary(report).then((s) => { if (alive && 'text' in s) setSummary(s.text); });
+    const r = requestAnimationFrame(() => requestAnimationFrame(() => alive && setDrawn(true)));
+    if (report.score !== null) {
+      const t0 = performance.now(), to = report.score;
+      const f = () => { if (!alive) return; const k = Math.min(1, (performance.now() - t0) / 1200); setShown(Math.round(to * (1 - Math.pow(1 - k, 3)))); if (k < 1) requestAnimationFrame(f); };
+      requestAnimationFrame(f);
+    }
+    return () => { alive = false; cancelAnimationFrame(r); };
+  }, [report]);
+
+  const t = report?.token, band = ok ? report!.band : null, c = band ? COLOR[band] : COLOR.unknown;
+  const head = scanning ? 'SCANNING…' : ok ? 'REPORT · JUST NOW' : 'REPORT';
+  return (
+    <section id="report"><div className="wrap">
+      <div className="shead"><div><div className="kicker in">THE REPORT</div><h2>Explained like a friend <em>who reads contracts.</em></h2></div></div>
+      <div className="report">
+        <div className="card in" id="rep">
+          <div className="rhead"><span>{head}</span><span>{t ? (t.launchpad ? LAUNCHPADS[t.launchpad].name.toUpperCase() : 'NO LAUNCHPAD') + ' · ELYSIUM' : 'ELYSIUM'}</span></div>
+          {ok ? (
+            <>
+              <div className="tkr"><div className="av">{t!.symbol.slice(0, 1).toUpperCase()}</div><div><h4>${t!.symbol}</h4><small>{short(t!.address)}{t!.createdBlock ? ` · created at block ${t!.createdBlock.toLocaleString('en-US')}` : ''}</small></div></div>
+              <p className="ai">{summary}</p>
+            </>
+          ) : (
+            <div className="repwait">
+              <div className="tkr"><div className="av">?</div><div><h4>{scanning ? 'Reading the chain…' : 'No token scanned yet'}</h4><small>{scanning ? 'This takes up to 15 seconds.' : 'Paste a token address in the scan box at the top.'}</small></div></div>
+              <p className="ai" style={{ color: 'var(--faint)' }}>{report?.error ? 'Elysium is not answering right now. Nothing was scored.' : report && !report.token ? 'That address is not a token on Elysium.' : 'Once you scan a token, Aletheia explains what it found here in plain words, check by check.'}</p>
+            </div>
+          )}
+          <div className="bars">
+            {(ok ? report!.checks : (['creator', 'holders', 'liquidity', 'contract', 'socials'] as const).map((id) => ({ id, level: 'unknown' as Level, value: '', evidence: [] }))).map((ch) => {
+              const pts = ch.level === 'unknown' ? 0 : SCORE.points[ch.level];
+              const col = COLOR[ch.level];
+              return <div key={ch.id} className="bar"><span>{NAME[ch.id]}</span><div className="t"><i style={{ width: drawn ? pts + '%' : 0, background: col, transition: 'width 1.2s cubic-bezier(.22,1,.36,1)' }} /></div><b style={{ color: ok && ch.level !== 'unknown' ? col : 'var(--faint)' }}>{ok && ch.level !== 'unknown' ? pts : '—'}</b></div>;
+            })}
+          </div>
+          {ok && <div className="ractions"><Link className="btn" to={'/scan/' + t!.address}>Open the full report →</Link></div>}
+        </div>
+        <div className="card gauge in">
+          <div className="rhead"><span>RISK SCORE</span><span>0 SAFE · 100 DANGER</span></div>
+          <div className="ring">
+            <svg width="220" height="220" viewBox="0 0 260 260"><circle cx="130" cy="130" r="112" fill="none" stroke="#ffffff0d" strokeWidth="6" />
+              <circle cx="130" cy="130" r="112" fill="none" stroke={c} strokeWidth="6" strokeLinecap="round" strokeDasharray={RING} strokeDashoffset={ok && report!.score !== null && drawn ? RING * (1 - report!.score / 100) : RING} style={{ transition: 'stroke-dashoffset 1.4s cubic-bezier(.22,1,.36,1)', filter: `drop-shadow(0 0 8px ${c}88)` }} /></svg>
+            <div className="v"><div><b style={{ color: c }}>{ok && report!.score !== null ? shown : '—'}</b><small style={{ color: c }}>{band ? BAND[band] : ok ? 'NOT ENOUGH DATA' : 'WAITING'}</small></div></div>
+          </div>
+          <div className="verdicts">{(['low', 'caution', 'high'] as const).map((b) => <span key={b} className={'vd' + (band === b ? ' on' : '')} style={band === b ? { color: COLOR[b], borderColor: COLOR[b] + '66', background: COLOR[b] + '12' } : undefined}>{b.toUpperCase()}</span>)}</div>
+          <p className="disc">A score is a signal, not a guarantee.<br />Not financial advice. Always do your own research.</p>
+        </div>
+      </div>
+    </div></section>
+  );
+}

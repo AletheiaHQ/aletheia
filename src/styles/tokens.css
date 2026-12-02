@@ -1,0 +1,7 @@
+:root{
+  --bg:#040405; --ink:#f3f2ee; --dim:#f3f2ee8f; --faint:#f3f2ee45; --ghost:#f3f2ee1f; --line:#ffffff12; --line2:#ffffff1f;
+  --c1:#ff6b6b; --c2:#ffc96b; --c3:#6ef3a5; --c4:#6bb8ff; --c5:#b48cff;
+  --mono:'JetBrains Mono',ui-monospace,monospace; --sans:'Instrument Sans',system-ui,sans-serif; --serif:'Instrument Serif',Georgia,serif;
+  --ease:cubic-bezier(.22,1,.36,1);
+  color-scheme:dark;
+}

@@ -1,0 +1,136 @@
+// JSON-RPC client for Elysium. No third-party HTTP library; every call has a timeout.
+import type { RpcLog } from './launchpads';
+export type { RpcLog };
+
+export const RPC_URL = 'https://rpc.elysium.kinetiq.xyz';
+export const CHAIN_ID = 99901;
+
+export class RpcError extends Error {
+  override name = 'RpcError';
+  constructor(message: string, public code: number | 'timeout' | 'http' | 'network') { super(message); }
+}
+
+/**
+ * Settings. The browser uses the public RPC with at most 4 requests in flight (it answers HTTP 429 when hit too hard).
+ * The engine (server) may raise maxInFlight and set callUrl: a keyed endpoint for everything except eth_getLogs
+ * (free keyed plans cap log ranges). A failed call retries on the public url. Tests shorten retryBaseMs.
+ */
+export const rpcConfig: { url: string; callUrl: string | null; maxInFlight: number; retryBaseMs: number; retries: number } =
+  { url: RPC_URL, callUrl: null, maxInFlight: 4, retryBaseMs: 400, retries: 5 };
+let inFlight = 0;
+const queue: (() => void)[] = [];
+async function slot(): Promise<() => void> {
+  if (inFlight >= rpcConfig.maxInFlight) await new Promise<void>((r) => queue.push(r));
+  inFlight++;
+  return () => { inFlight--; queue.shift()?.(); };
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Worth another try: rate limit, server error, network blip. Not a revert, not a bad range, not a timeout. */
+const retryable = (e: unknown) => e instanceof RpcError && (e.code === 'network' || (e.code === 'http' && /HTTP (429|5\d\d)/.test(e.message)));
+
+export async function rpc<T>(method: string, params: unknown[], opts: { timeoutMs?: number; signal?: AbortSignal; retries?: number } = {}): Promise<T> {
+  const retries = opts.retries ?? rpcConfig.retries;
+  for (let attempt = 0; ; attempt++) {
+    const release = await slot();
+    // first try on the keyed endpoint (if any, and not for logs); every retry goes to the public one
+    const keyed = attempt === 0 && !!rpcConfig.callUrl && method !== 'eth_getLogs';
+    try {
+      return await rpcOnce<T>(keyed ? rpcConfig.callUrl! : rpcConfig.url, method, params, opts);
+    } catch (e) {
+      // a keyed endpoint failing for any reason but a real revert: try the public one straight away
+      if (keyed && !(e instanceof RpcError && /revert/i.test(e.message)) && !opts.signal?.aborted) continue;
+      if (attempt >= retries || !retryable(e) || opts.signal?.aborted) throw e;
+    } finally {
+      release();
+    }
+    await sleep(Math.min(6000, rpcConfig.retryBaseMs * 2 ** attempt) + Math.random() * rpcConfig.retryBaseMs * .6);
+  }
+}
+
+let nextId = 1;
+async function rpcOnce<T>(url: string, method: string, params: unknown[], opts: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 8000);
+  const onOuter = () => ctrl.abort();
+  opts.signal?.addEventListener('abort', onOuter);
+  try {
+    let res: Response;
+    try {
+      res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }), signal: ctrl.signal });
+    } catch (e) {
+      if (ctrl.signal.aborted) throw new RpcError(`${method} timed out`, 'timeout');
+      throw new RpcError(`${method} failed: ${(e as Error).message}`, 'network');
+    }
+    if (!res.ok) throw new RpcError(`${method} HTTP ${res.status}`, 'http');
+    const body = await res.json() as { result?: T; error?: { code: number; message: string } };
+    if (body.error) throw new RpcError(body.error.message, body.error.code);
+    return body.result as T;
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', onOuter);
+  }
+}
+
+const hex = (n: number) => '0x' + n.toString(16);
+export const blockNumber = async (): Promise<number> => parseInt(await rpc<string>('eth_blockNumber', []), 16);
+export const getCode = (addr: string): Promise<string> => rpc<string>('eth_getCode', [addr, 'latest']);
+export const getStorageAt = (addr: string, slot: string): Promise<string> => rpc<string>('eth_getStorageAt', [addr, slot, 'latest']);
+export const ethCall = (to: string, data: string): Promise<string> => rpc<string>('eth_call', [{ to, data }, 'latest']);
+
+/** Errors that mean "ask for a smaller block range". The RPC caps answers at 10,000 logs (-32005). */
+const isRangeError = (e: unknown): boolean =>
+  e instanceof RpcError && (e.code === -32005 || /block range|range|too many|limit exceeded/i.test(e.message));
+
+const MIN_SPAN = 1000;
+
+/** A time limit in ms since 1970, or a function returning one (so a caller can shorten it while a read runs). */
+export type Deadline = number | (() => number);
+const passed = (d?: Deadline) => d !== undefined && Date.now() > (typeof d === 'function' ? d() : d);
+
+/** For narrow filters (one token, one creator, one wallet): ask for the whole chain at once. The RPC answers that in
+ *  one call (~0.3 s vs ~0.8 s in 4M-block chunks); if it ever refuses the range, getLogs splits it by itself. */
+export const FULL_RANGE = 100_000_000;
+
+export interface LogFilter { address?: string | string[]; topics?: (string | string[] | null)[]; fromBlock: number; toBlock: number | 'latest' }
+
+/**
+ * eth_getLogs over any range: walks it in chunks, halves a chunk the RPC refuses (down to 1,000 blocks),
+ * and stops once more than maxLogs logs were read (truncated: true). Logs come back in block order.
+ */
+export async function getLogs(filter: LogFilter, opts: { maxLogs?: number; chunk?: number; signal?: AbortSignal; deadline?: Deadline } = {}): Promise<{ logs: RpcLog[]; truncated: boolean }> {
+  const maxLogs = opts.maxLogs ?? 50_000, chunk = opts.chunk ?? 100_000;
+  const to = filter.toBlock === 'latest' ? await blockNumber() : filter.toBlock;
+  const out: RpcLog[] = [];
+  const base = { address: filter.address, topics: filter.topics };
+  let late = false;
+  const over = () => (passed(opts.deadline) ? (late = true) : false);
+  async function span(a: number, b: number): Promise<void> {
+    if (out.length > maxLogs || over()) return;
+    try {
+      const logs = await rpc<RpcLog[]>('eth_getLogs', [{ ...base, fromBlock: hex(a), toBlock: hex(b) }], { signal: opts.signal });
+      out.push(...logs);
+    } catch (e) {
+      if (!isRangeError(e) || b - a + 1 <= MIN_SPAN) throw e;
+      const m = Math.floor((a + b) / 2);
+      await span(a, m);
+      await span(m + 1, b);
+    }
+  }
+  for (let a = filter.fromBlock; a <= to && out.length <= maxLogs && !late; a += chunk) await span(a, Math.min(to, a + chunk - 1));
+  // past the deadline the read stops where it is and says so (truncated), so callers can use what they have
+  return { logs: out, truncated: out.length > maxLogs || late };
+}
+
+/**
+ * The newest logs first: walks back from the head in chunks until more than maxLogs logs were read or stopAt is reached.
+ * Used for busy tokens, where reading every log since creation would take too long. Returned in block order.
+ */
+export async function getLogsBackward(filter: Omit<LogFilter, 'fromBlock' | 'toBlock'>, opts: { maxLogs: number; chunk: number; stopAt?: number; signal?: AbortSignal; deadline?: Deadline }): Promise<RpcLog[]> {
+  const head = await blockNumber(), stop = Math.max(0, opts.stopAt ?? 0);
+  const parts: RpcLog[][] = []; let n = 0;
+  for (let b = head; b >= stop && n <= opts.maxLogs && !passed(opts.deadline); b -= opts.chunk) {
+    const { logs } = await getLogs({ ...filter, fromBlock: Math.max(stop, b - opts.chunk + 1), toBlock: b }, { chunk: opts.chunk, signal: opts.signal, deadline: opts.deadline });
+    parts.unshift(logs); n += logs.length;
+  }
+  return parts.flat();
+}

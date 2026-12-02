@@ -1,0 +1,60 @@
+import type { ScanReport, Tier } from '../../src/lib/types';
+import { isAddress, normalise } from '../../src/lib/address';
+import type { AiClient } from '../ai';
+import type { ReportCache } from '../engine/cache';
+import type { AppStore, Freshness, ServerConfig } from '../types';
+import { BadRequest, UnsupportedMediaType } from '../validate';
+import { handleApi } from './api';
+import { handleAsk } from './ask';
+import { handleAuth } from './auth';
+import { handlePulse } from './pulse';
+import { handleEngine } from './engine';
+
+export interface RouteCtx {
+  config: ServerConfig;
+  dbConfigured: boolean;
+  store: AppStore;
+  ai: AiClient;
+  cache: ReportCache;
+  scan: (address: string, opts?: { fresh?: boolean }) => Promise<ScanReport | null>;
+  freshness: () => Freshness | null;
+  queueInfo: () => { user: number; auto: number; running: number };
+  tierOf: (wallet: string) => Promise<Tier>;
+  htmlTemplate: () => string;
+  clientIp: (req: Request) => string;
+  now?: () => number;
+}
+
+export const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers },
+  });
+
+export const utcDay = (t = Date.now()) => new Date(t).toISOString().slice(0, 10);
+
+export const launched = (cfg: ServerConfig) => !!cfg.tokenAddress && isAddress(cfg.tokenAddress);
+
+export const isOwnToken = (address: string, cfg: ServerConfig): boolean =>
+  launched(cfg) && isAddress(address) && normalise(address) === normalise(cfg.tokenAddress);
+
+export function handleParseError(e: unknown): Response | null {
+  if (e instanceof UnsupportedMediaType) return json({ error: 'unsupported_media_type', detail: e.message }, 415);
+  if (e instanceof BadRequest) return json({ error: 'bad_request', detail: e.message }, 400);
+  return null;
+}
+
+export async function dispatchRoute(req: Request, ctx: RouteCtx): Promise<Response | null> {
+  const url = new URL(req.url);
+  const path = url.pathname;
+  const method = req.method.toUpperCase();
+
+  const res =
+    (await handleEngine(req, url, method, path, ctx)) ??
+    (await handleApi(req, url, method, path, ctx)) ??
+    (await handleAsk(req, method, path, ctx)) ??
+    (await handlePulse(method, path, ctx)) ??
+    (await handleAuth(req, method, path, ctx));
+
+  return res;
+}

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+server/dist/
+.env
+.env.*
+!.env.example
+.dev.vars
+coverage/
+*.log
+port-raw/

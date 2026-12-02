@@ -1,0 +1,210 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { ScanBox } from '../components/ScanBox';
+import { AskPane } from '../components/AskPane';
+import { TokenFacts } from '../components/TokenFacts';
+import { api } from '../api/client';
+import { scanToken } from '../scan/scanToken';
+import { radar } from '../scan/radar';
+import { creatorDossier, type Dossier } from '../intel/dossier';
+import { holderGraph, BOX } from '../intel/holderMap';
+import { compareReports } from '../intel/compare';
+import { rpc, blockNumber } from '../chain/rpc';
+import { LAUNCHPADS } from '../chain/launchpads';
+import { short, isAddress, isOwnToken, normalise } from '../lib/address';
+import { usd, CREATOR } from '../scan/config';
+import type { HoldersResult } from '../scan/checks/holders';
+import type { Level, ScanReport } from '../lib/types';
+import { useSession } from '../wallet/session';
+import { tierLimits } from '../wallet/tier';
+
+/** Tool limits follow the visitor's tier; everyone is a Scout before launch. */
+function useLimits() {
+  const l = tierLimits(useSession().tier);
+  return { dossier: l.dossier === 'full' ? CREATOR.maxHistory : l.dossier, mapDepth: l.mapTop };
+}
+const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
+const GROUP_COLOR = { pool: '#6ef3a5', cluster: '#ffc96b', fedByCreator: '#ff6b6b', other: '#f3f2ee' } as const;
+const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
+const ago = (ts: number) => { const s = Date.now() / 1000 - ts; return s < 3600 ? Math.max(1, Math.round(s / 60)) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' days ago'; };
+
+async function getReport(address: string): Promise<ScanReport | 'own'> {
+  const hit = radar().get(address); if (hit) return hit;
+  const fromSrv = await api.scan(address);
+  if (fromSrv?.ownToken) return 'own';
+  if (fromSrv?.report) { radar().put(address, fromSrv.report); return fromSrv.report; }
+  const r = await scanToken(address); radar().put(address, r); return r;
+}
+
+function useReport(address: string | null) {
+  const [r, setR] = useState<ScanReport | 'own' | null>(null);
+  useEffect(() => { let alive = true; setR(null); if (address) getReport(address).then((x) => alive && setR(x)); return () => { alive = false; }; }, [address]);
+  return r;
+}
+
+function DossierPane({ report }: { report: ScanReport }) {
+  const LIMITS = useLimits();
+  const [d, setD] = useState<Dossier | null | 'none' | 'error'>(null);
+  const t = report.token!;
+  useEffect(() => {
+    let alive = true; setD(null);
+    (async () => {
+      const head = await blockNumber();
+      const b = await rpc<{ timestamp: string }>('eth_getBlockByNumber', ['0x' + head.toString(16), false]);
+      return creatorDossier(t, LIMITS.dossier, head, parseInt(b.timestamp, 16));
+    })().then((x) => alive && setD(x ?? 'none')).catch(() => alive && setD('error'));
+    return () => { alive = false; };
+  }, [t.address, LIMITS.dossier]);
+  if (d === null) return <p className="intel-wait">Reading every launch by this creator…</p>;
+  if (d === 'error') return <p className="intel-wait">Elysium is not answering right now. Try again in a moment.</p>;
+  if (d === 'none') return <p className="intel-wait">This token was not launched through Montra, Ascend or Eleos, so its creator's history cannot be read.</p>;
+  const OUT = { rugged: ['high', 'RUGGED'], live: ['low', 'TRADING'], 'no pool': ['high', 'NO POOL'], unknown: ['', 'NO DATA'] } as const;
+  return (
+    <div className="dos">
+      <div>
+        <div className="dhead"><div className="ident-box">{(t.creator ?? '0x').slice(2, 4).toUpperCase()}</div><div><h4>{t.creator ? short(t.creator) : '—'}</h4><small>Creator of ${t.symbol} · {t.launchpad ? LAUNCHPADS[t.launchpad].name : 'Elysium'}</small></div></div>
+        {d.labels.length > 0 && <div className="dtags">{d.labels.map((l) => <span key={l} className={'dtag' + (l === 'FIRST LAUNCH' ? ' y' : '')}>{l}</span>)}</div>}
+        <div className="dstats">
+          <div><b>{d.counts.total}</b><span>LAUNCHES SHOWN</span></div>
+          <div><b style={{ color: 'var(--c1)' }}>{d.counts.rugged}</b><span>RUGGED</span></div>
+          <div><b style={{ color: 'var(--c3)' }}>{d.counts.live}</b><span>STILL TRADING</span></div>
+          <div><b style={{ color: 'var(--faint)' }}>{d.counts.unknown}</b><span>NO DATA</span></div>
+        </div>
+        <p className="pattern"><b>Pattern.</b> {d.pattern}</p>
+        <p className="lim">Shows the {LIMITS.dossier} newest launches by this wallet, this token included.</p>
+      </div>
+      <div className="tl">
+        <div className="tlr hd"><span>TOKEN</span><span>PAD</span><span>LIQUIDITY</span><span style={{ textAlign: 'right' }}>OUTCOME</span></div>
+        {d.launches.map((l) => (
+          <Link key={l.token} to={'/scan/' + l.token} className={'tlr in' + (l.token === t.address.toLowerCase() ? ' cur' : '')}>
+            <b>${l.symbol}<small>{ago(l.timestamp)}</small></b><span>{l.launchpad ? LAUNCHPADS[l.launchpad].name.toUpperCase() : 'ELYSIUM'}</span>
+            <span>{typeof l.liquidityUsd === 'number' ? usd(l.liquidityUsd) : '—'}</span>
+            <span style={{ justifySelf: 'end' }}><span className={'bchip ' + OUT[l.outcome][0]}><i />{l.token === t.address.toLowerCase() ? 'THIS · ' : ''}{OUT[l.outcome][1]}</span></span>
+          </Link>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function MapPane({ report }: { report: ScanReport }) {
+  const LIMITS = useLimits();
+  const h = report.checks.find((c) => c.id === 'holders') as HoldersResult | undefined;
+  const g = useMemo(() => (h?.holders ? holderGraph(h.holders, { firstBlockBuyers: h.firstBlockBuyers ?? [], fromCreator: h.fromCreator ?? [], poolShare: h.poolShare ?? 0, creator: report.token?.creator ?? null }, LIMITS.mapDepth) : null), [h, report.token, LIMITS.mapDepth]);
+  const [tip, setTip] = useState<string | null>(null);
+  if (!h || !g) return <p className="intel-wait">The holder list could not be read for this token ({h?.value ?? 'no data'}).</p>;
+  if (!g.nodes.length) return <p className="intel-wait">Every token sits in the pool or burn addresses; no wallet holds any.</p>;
+  const pos = new Map(g.nodes.map((n) => [n.id, n]));
+  return (
+    <div className="hmap">
+      <div className="mapw in">
+        <svg viewBox={`0 0 ${BOX.w} ${BOX.h}`}>
+          {g.edges.map(([a, b]) => { const p = pos.get(a)!, q = pos.get(b)!; return <line key={a + b} className="lk" x1={p.x} y1={p.y} x2={q.x} y2={q.y} stroke={GROUP_COLOR.cluster} />; })}
+          {g.nodes.map((n) => (
+            <g key={n.id} className="nd" transform={`translate(${n.x} ${n.y})`} onPointerEnter={() => setTip(n.id === 'pool' ? `Pool · ${(n.share * 100).toFixed(1)}%` : `${short(n.id)} · ${(n.share * 100).toFixed(2)}%`)} onPointerLeave={() => setTip(null)}>
+              <circle className="b" r={n.r} fill={GROUP_COLOR[n.group]} fillOpacity={n.group === 'other' ? .06 : .14} stroke={GROUP_COLOR[n.group]} strokeOpacity={n.group === 'other' ? .35 : .8} strokeWidth={1.2} />
+              {n.r >= 20 && <text textAnchor="middle" dy={n.id === 'pool' ? -2 : 4} fill={n.group === 'other' ? '#f3f2ee99' : GROUP_COLOR[n.group]} style={{ font: '500 11px JetBrains Mono' }}>{(n.share * 100).toFixed(n.share < .1 ? 1 : 0)}%</text>}
+              {n.id === 'pool' && <text textAnchor="middle" dy={12} fill={GROUP_COLOR.pool} style={{ font: '500 9.5px JetBrains Mono', letterSpacing: '.12em' }}>POOL</text>}
+            </g>
+          ))}
+        </svg>
+        {tip && <div className="maptip">{tip}</div>}
+      </div>
+      <div className="side">
+        <h5>WHAT THE MAP SHOWS</h5>
+        {g.findings.map((f, i) => <div key={i} className="find" style={{ ['--c' as string]: i === g.findings.length - 1 ? '#f3f2ee' : f.startsWith('Pool') ? GROUP_COLOR.pool : f.includes('creator') ? GROUP_COLOR.fedByCreator : GROUP_COLOR.cluster }}><i /><div><b>{f}</b></div></div>)}
+        <p className="lim">Top {LIMITS.mapDepth} wallets. Wallets that bought in the launch block are linked; wallets that got tokens straight from the creator are red. Funding links between wallets are not traced.</p>
+      </div>
+    </div>
+  );
+}
+
+function ComparePane({ a }: { a: ScanReport }) {
+  const { launched, config } = useSession();
+  const [other, setOther] = useState<string | null>(null);
+  const otherOwn = launched && !!other && isOwnToken(other, config.token);
+  const bRaw = useReport(otherOwn ? null : other);
+  const b = bRaw === 'own' ? null : bRaw;
+  const isOwnOther = otherOwn || bRaw === 'own';
+  const c = useMemo(() => (b?.token ? compareReports([a, b]) : null), [a, b]);
+  return (
+    <div>
+      <div className="cmp-pick"><ScanBox onSubmit={setOther} placeholder="Second token address to compare" /></div>
+      {!other && <p className="intel-wait">Paste a second token to put the two side by side.</p>}
+      {isOwnOther && <p className="intel-wait">Aletheia doesn&apos;t grade or compare its own token.</p>}
+      {other && !isOwnOther && !b && <p className="intel-wait">Scanning the second token…</p>}
+      {b && !b.token && <p className="intel-wait">{b.error ? 'Elysium is not answering right now.' : 'That address is not a token on Elysium.'}</p>}
+      {b?.token && c && (
+        <div className="cmp">
+          <div className="chd">
+            {[a, b].map((r, i) => (
+              <div key={i} className={'sd' + (i ? ' rt' : '')}>
+                <span className="big2" style={{ color: r.band ? COLOR[r.band] : COLOR.unknown }}>{r.score ?? '—'}</span>
+                <div><h4>${r.token!.symbol}</h4><small>{r.band ? BAND[r.band] : 'NO SCORE'} · {r.token!.launchpad ? LAUNCHPADS[r.token!.launchpad].name.toUpperCase() : 'ELYSIUM'}</small></div>
+              </div>
+            )).reduce((acc: JSX.Element[], el, i) => (i ? [...acc, <div key="vs" className="vs">vs</div>, el] : [el]), [])}
+          </div>
+          {c.rows.map((row) => (
+            <div key={row.check} className="crow">
+              {row.cells.map((cell, i) => {
+                const w = cell.level === 'unknown' ? 0 : { low: 10, caution: 50, high: 90 }[cell.level];
+                const cv = <div key={i} className={'cv' + (i ? ' rt' : '')} style={{ ['--c' as string]: COLOR[cell.level] }}><span>{cell.value}</span><div className="bt"><i style={{ width: w + '%' }} /></div></div>;
+                return i === 0 ? [cv, <div key="m" className="m">{row.check.toUpperCase()}</div>] : cv;
+              })}
+            </div>
+          ))}
+          <p className="cfoot"><b>{c.sentence}</b></p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function IntelPage() {
+  const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const { launched, config } = useSession();
+  const q = params.get('t');
+  const address = q && isAddress(q) ? normalise(q) : null;
+  const own = launched && !!address && isOwnToken(address, config.token);
+  const rawReport = useReport(own ? null : address);
+  const isOwn = own || rawReport === 'own';
+  const report = rawReport === 'own' ? null : rawReport;
+  type Tab = 'ask' | 'dossier' | 'map' | 'compare';
+  const want = params.get('tab') as Tab | null;
+  const validTab = (t: string | null): Tab => (t && ['ask', 'dossier', 'map', 'compare'].includes(t) ? (t as Tab) : 'ask');
+  const [tab, setTab] = useState<Tab>(validTab(want));
+  useEffect(() => { if (want) setTab(validTab(want)); }, [want]);
+  const tabs = [['ask', 'Ask Aletheia'], ['dossier', 'Creator dossier'], ['map', 'Holder map'], ['compare', 'Compare']] as const;
+  return (
+    <section className="intelpage"><div className="wrap">
+      <div className="shead"><div><div className="kicker">INTEL</div><h2>Ask it anything. <em>See every link.</em></h2></div><p className="sub2">Ask the AI about a token, open its creator's history, map who holds it, or put two tokens side by side.</p></div>
+      <div className="intel-pick"><ScanBox onSubmit={(a) => navigate('/intel?t=' + a)} placeholder="Token address or DexScreener link" /></div>
+      {isOwn && address && <TokenFacts address={address} />}
+      {!isOwn && address && (
+        <>
+          <div className="tabs" role="tablist">
+            {tabs.map(([k, label]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => { setTab(k); const p = new URLSearchParams(params); p.set('tab', k); setParams(p, { replace: true }); }}>{label}</button>)}
+          </div>
+          <div className="card ipanel in">
+            <div className="ipane on">
+              {!report && <p className="intel-wait">Scanning {short(address)}…</p>}
+              {report && !report.token && <p className="intel-wait">{report.error ? 'Elysium is not answering right now. Try again in a moment.' : 'This address is not a token on Elysium.'}</p>}
+              {report?.token && (
+                <>
+                  <div className="ctx"><b>${report.token.symbol}</b><span>{short(report.token.address)} · {report.token.launchpad ? LAUNCHPADS[report.token.launchpad].name.toUpperCase() : 'ELYSIUM'}</span>
+                    <Link className="sp" to={'/scan/' + report.token.address}><span className={'bchip ' + (report.band ?? '')}><i />{report.score ?? '—'} · {report.band ? BAND[report.band] : 'NO SCORE'}</span></Link></div>
+                  {tab === 'ask' && <AskPane key={report.token.address} report={report} />}
+                  {tab === 'dossier' && <DossierPane report={report} />}
+                  {tab === 'map' && <MapPane report={report} />}
+                  {tab === 'compare' && <ComparePane key={report.token.address} a={report} />}
+                </>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+      {!address && <p className="intel-wait" style={{ marginTop: 26 }}>Paste a token address above to open its intel.</p>}
+    </div></section>
+  );
+}

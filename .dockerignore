@@ -1,0 +1,12 @@
+node_modules/
+dist/
+server/dist/
+.env
+.env.*
+!.env.example
+.dev.vars
+.git/
+coverage/
+*.log
+port-raw/
+docs/superpowers/

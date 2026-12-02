@@ -1,0 +1,91 @@
+// Everything a scan found, in a compact shape the AI can read before the first question (Ask Aletheia).
+// Built in the browser from the report, checked and turned into prompt text by the Worker.
+import { CHECK_IDS, type Band, type CheckId, type Level, type ScanReport } from './types';
+import { SCORE } from '../scan/config';
+
+export interface AskFacts {
+  token: { address: string; name: string; symbol: string; launchpad: string | null; createdBlock: number | null; creator: string | null };
+  score: number | null;
+  band: string | null;
+  checks: { id: CheckId; level: Level; value: string; evidence: string[] }[];
+  holders?: { top: { address: string; pct: number }[]; poolPct: number | null; burnPct?: number | null; firstBlockBuyers: number; fromCreator: number };
+}
+
+export const LIMITS = { evidence: 8, evidenceLen: 160, value: 120, top: 5 };
+/** Summary lines (counts, "left out", "serial launcher") before per-token lines like "0x32d3…edc8: still trading", so the cut never drops them. */
+const summaryFirst = (ev: string[]) => [...ev.filter((e) => !/^0x[0-9a-f]{4}…/i.test(e)), ...ev.filter((e) => /^0x[0-9a-f]{4}…/i.test(e))];
+const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+
+/** The scan as facts for the AI. Extra fields on the holders check (wallet list, pool share) are included when present. */
+export function factsFrom(r: ScanReport): AskFacts | null {
+  if (!r.token) return null;
+  const t = r.token;
+  const h = r.checks.find((c) => c.id === 'holders') as (ScanReport['checks'][number] & { holders?: { address: string; share: number }[]; poolShare?: number; burnShare?: number; firstBlockBuyers?: string[]; fromCreator?: string[] }) | undefined;
+  return {
+    token: { address: t.address, name: cut(t.name, 40), symbol: cut(t.symbol, 32), launchpad: t.launchpad, createdBlock: t.createdBlock, creator: t.creator ?? null },
+    score: r.score, band: r.band,
+    checks: CHECK_IDS.map((id) => {
+      const c = r.checks.find((x) => x.id === id)!;
+      return { id, level: c.level, value: cut(c.value, LIMITS.value), evidence: summaryFirst(c.evidence).slice(0, LIMITS.evidence).map((e) => cut(e, LIMITS.evidenceLen)) };
+    }),
+    ...(h?.holders ? { holders: {
+      top: h.holders.slice(0, LIMITS.top).map((x) => ({ address: x.address, pct: Math.round(x.share * 10000) / 100 })),
+      poolPct: typeof h.poolShare === 'number' ? Math.round(h.poolShare * 1000) / 10 : null,
+      burnPct: typeof h.burnShare === 'number' && h.burnShare > 0 ? Math.round(h.burnShare * 1000) / 10 : null,
+      firstBlockBuyers: h.firstBlockBuyers?.length ?? 0, fromCreator: h.fromCreator?.length ?? 0,
+    } } : {}),
+  };
+}
+
+const NAME: Record<CheckId, string> = { creator: 'Creator history', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
+const PAD: Record<string, string> = { montra: 'Montra', ascend: 'Ascend', eleos: 'Eleos' };
+
+/** The facts as plain lines for the prompt. */
+export function factsText(f: AskFacts): string {
+  const t = f.token, lines: string[] = [];
+  lines.push(`Token: $${t.symbol} (${t.name}), contract ${t.address} on Elysium.`);
+  lines.push(`Launchpad: ${t.launchpad ? PAD[t.launchpad] ?? t.launchpad : 'not launched through Montra, Ascend or Eleos'}${t.createdBlock ? `, pool created at block ${t.createdBlock}` : ''}.`);
+  if (t.creator) lines.push(`Creator wallet: ${t.creator}.`);
+  lines.push(f.score === null ? 'Risk score: not enough data (fewer than 3 checks could be read).' : `Risk score: ${f.score} out of 100 (${f.band} risk). 0 is safest. Bands: 0-30 low, 31-60 caution, 61-100 high.`);
+  if (f.score !== null) {
+    const known = f.checks.filter((c) => c.level !== 'unknown');
+    if (known.length >= SCORE.minKnown) {
+      let w = 0, sum = 0;
+      for (const c of known) { w += SCORE.weights[c.id]; sum += SCORE.weights[c.id] * SCORE.points[c.level as Band]; }
+      const avg = Math.round(sum / w);
+      if (f.score > avg) {
+        const critHighs = known.filter((c) => c.level === 'high' && c.id !== 'socials').map((c) => c.id);
+        const why = critHighs.includes('contract')
+          ? 'contract is high risk'
+          : critHighs.length >= 2
+            ? `${critHighs.join(' and ')} are high risk`
+            : `${critHighs[0] ?? 'a critical check'} is high risk`;
+        lines.push(`Score rule: floored at ${f.score} because ${why} (weighted average alone is ${avg}).`);
+      }
+    }
+  }
+  for (const c of f.checks) {
+    lines.push(`${NAME[c.id]}: ${c.level.toUpperCase()} - ${c.value}.`);
+    // spell the creator's record out in words, so the model never has to count the token lines itself
+    const m = c.id === 'creator' ? /(\d+) of (\d+) rugged/.exec(c.value) : null;
+    if (m) {
+      const [, dead, known] = m.map(Number);
+      const all = Number(/(\d+)(?: or more)? earlier tokens from this wallet/.exec(c.evidence.join(' '))?.[1] ?? /· (\d+) launches/.exec(c.value)?.[1] ?? known);
+      const more = /or more earlier tokens/.test(c.evidence.join(' ')) ? ' or more' : '';
+      lines.push(`  * In words: the creator launched ${all}${more} earlier token${all === 1 ? '' : 's'}${all > known ? ` (${all - known} without liquidity data, not counted)` : ''}; of the ${known} with data, ${dead} lost their liquidity (rugged) and ${known - dead} are still trading.`);
+    }
+    for (const e of c.evidence) lines.push(`  * ${e}`);
+  }
+  if (f.holders) {
+    const h = f.holders, me = t.creator?.toLowerCase();
+    if (h.top.length) lines.push(`Largest wallets: ${h.top.map((x, i) => `#${i + 1} ${x.address.slice(0, 6)}…${x.address.slice(-4)}${x.address.toLowerCase() === me ? ' (the creator)' : ''} ${x.pct === 0 ? 'under 0.01' : x.pct}%`).join(', ')} (share of the total supply, outside the pool).`);
+    if (h.poolPct !== null) lines.push(`The pool holds ${h.poolPct}% of the supply.`);
+    if (h.burnPct != null && h.burnPct > 0) lines.push(`${h.burnPct}% of the supply sits in burn addresses.`);
+    if (h.top.length && h.top[0].pct < 1 && h.poolPct !== null && h.poolPct > h.top[0].pct) {
+      lines.push(`So the largest holder is the pool itself; no wallet outside the pool holds 1% or more.`);
+    }
+    lines.push(`${h.firstBlockBuyers} wallets bought in the launch block; ${h.fromCreator} wallets got tokens straight from the creator.`);
+  }
+  lines.push('Not checked by Aletheia: X account age, whether liquidity is locked on chain, funding links between wallets, the rules inside a custom pool hook, price or chart data.');
+  return lines.join('\n');
+}

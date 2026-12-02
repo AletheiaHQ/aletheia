@@ -1,0 +1,123 @@
+/* App-only additions on top of the ported preview styles. */
+.scanslot{position:relative}
+.scanbox{position:relative}
+/* the glowing border is decoration only: it must never sit on top of the input (it did, and swallowed every click) */
+.scan::before{pointer-events:none}
+.scanbox input.field,.scanbox .btn{position:relative;z-index:1}
+.scanbox input.field{background:none;border:0;outline:none;color:var(--ink);font:400 13.5px var(--mono);width:100%}
+.scanbox input.field::placeholder{color:var(--faint)}
+.scanerr{position:absolute;left:0;right:0;top:calc(100% + 6px);font:400 12px var(--mono);color:var(--c1);background:var(--bg);padding:4px 0 6px;z-index:2}
+.scanslot + .meta, .scanslot ~ .meta{transition:opacity .3s}
+.scanslot:has(.scanerr) ~ .meta{opacity:0}
+.notfound{padding:170px 0 80px;min-height:60vh}
+.notfound h1{font-size:44px;letter-spacing:-.04em}
+.notfound p{margin-top:14px;color:var(--dim)}
+.notfound a{text-decoration:underline}
+
+/* report page */
+.scanpage{padding:130px 0 40px;min-height:80vh}
+.scanpage .kicker a{color:var(--dim)} .scanpage .kicker a:hover{color:var(--ink)}
+.scanpage .report{margin-top:28px}
+.scanpage .msg{margin-top:28px;max-width:640px}
+.scanpage .msg h3{font:600 26px var(--sans);letter-spacing:-.03em}
+.scanpage .msg p{margin-top:10px;color:var(--dim);line-height:1.55}
+.scanpage .card.in,.scanpage .rv{opacity:1;transform:none}
+.scanwait{margin-top:28px;max-width:640px}
+.checklist{margin-top:18px;display:grid}
+.crow2{display:grid;grid-template-columns:12px 110px 1fr;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line);font:400 13px var(--mono);color:var(--faint)}
+.crow2 i{width:7px;height:7px;border-radius:50%;background:var(--c);animation:blink 1s infinite}
+.crow2.in i{animation:none;box-shadow:0 0 10px var(--c)}
+.crow2 b{font:600 14.5px var(--sans);color:var(--ink)}
+.crow2.in span{color:var(--c)}
+.nodata{text-align:center;font:500 12px var(--mono);letter-spacing:.14em;color:var(--faint);margin-top:10px}
+.evidence{margin-top:18px;display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.ev{padding:22px}
+.evh{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.evh b{font:600 16px var(--sans)}
+.ev .bchip{color:var(--c);border-color:color-mix(in srgb,var(--c) 40%,transparent)}
+.evv{margin-top:10px;font:500 13.5px var(--mono);color:var(--c)}
+.ev ul{list-style:none;margin-top:12px;display:grid;gap:7px}
+.ev li{font-size:13.5px;line-height:1.5;color:var(--dim);word-break:break-word}
+.ev li::before{content:"› ";color:var(--faint)}
+.ev.raw li{font:400 12px var(--mono)}
+@media (max-width:1000px){.evidence{grid-template-columns:1fr}.scanpage{padding-top:100px}}
+
+/* intel page */
+.intelpage{padding:130px 0 40px;min-height:80vh}
+.intel-pick{margin-top:30px;max-width:620px}
+.intelpage .tabs{margin-top:26px}
+.intelpage .tabs button.on{background:var(--ink);color:#050505}
+.intel-wait{margin-top:22px;color:var(--dim);font-size:15px}
+.ident-box{width:52px;height:52px;border-radius:14px;border:1px solid var(--line2);display:grid;place-items:center;font:600 15px var(--mono);background:#ff6b6b14;color:var(--c1)}
+.tlr.in{opacity:1;transform:none} .tlr{color:var(--faint)} a.tlr:hover b{color:var(--c3)}
+.lim{margin-top:14px;font:400 11px var(--mono);color:var(--faint);line-height:1.6}
+.mapw{position:relative}
+.maptip{position:absolute;left:10px;top:10px;font:400 11.5px var(--mono);color:var(--dim);background:#0e0e10;border:1px solid var(--line2);border-radius:10px;padding:8px 10px}
+.cmp-pick{max-width:620px;margin-top:16px}
+.ctx .sp{margin-left:auto}
+.intelpage .tl{align-content:start}
+
+.askbar input{flex:1;min-width:0;background:none;border:0;outline:none;color:var(--ink);font:400 13px var(--mono)}
+.askbar input::placeholder{color:var(--faint)}
+.askgo{background:var(--ink);color:#050505;font:600 13px var(--sans);padding:8px 13px;border-radius:9px}
+.askgo:disabled{opacity:.45;cursor:default}
+.chips button:disabled{opacity:.35;cursor:default}
+.intelpage .thread{min-height:120px}
+
+/* methodology */
+.method{margin-top:40px}
+.mrow2 h3,.mgrid h3{font-size:20px;letter-spacing:-.02em;font-weight:600}
+.mtable{margin-top:16px;display:grid}
+.mtr{display:grid;grid-template-columns:120px 70px 1fr 1fr 1fr;gap:16px;padding:14px 0;border-bottom:1px solid var(--line);font-size:14px;color:var(--dim);line-height:1.5}
+.mtr:last-child{border-bottom:0}
+.mth{font:500 11px var(--mono);letter-spacing:.12em;color:var(--faint);text-transform:uppercase}
+.mtr b{color:var(--ink);font-weight:600}
+.mtr span:nth-child(3){color:#6ef3a5cc} .mtr span:nth-child(4){color:#ffc96bcc} .mtr span:nth-child(5){color:#ff6b6bcc}
+.mth span:nth-child(n){color:var(--faint)}
+.mgrid{margin-top:14px;display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.mgrid p{margin-top:10px;font-size:14.5px;line-height:1.6;color:var(--dim)}
+.mgrid p b{color:var(--ink);font-weight:600} .mgrid b.g{color:var(--c3)} .mgrid b.y{color:var(--c2)} .mgrid b.r{color:var(--c1)}
+@media (max-width:1000px){.mgrid{grid-template-columns:1fr}.mtr{grid-template-columns:1fr 1fr;gap:6px 12px}.mth{display:none}.mtr b{grid-column:1/-1}}
+
+/* launch toasts */
+.toast{text-align:left}
+.toast u{color:var(--c4);text-decoration:none}
+
+/* pulse (live data) */
+.caxis{display:flex;justify-content:space-between;font:400 10.5px var(--mono);color:var(--faint);margin-top:10px}
+.chart.pwait{display:grid;place-items:center;font:400 12px var(--mono);color:var(--faint);border:1px dashed var(--line);border-radius:12px}
+.lgd span:last-child:not(:first-child){margin-left:auto}
+a.clr{color:inherit;transition:background .3s}
+a.clr:hover{background:#ffffff06}
+.busy .br .bchip{color:var(--c4);border-color:#6bb8ff44}
+/* watchlist */
+.wlr a{color:inherit}
+.wlact{justify-self:end;display:flex;gap:8px;align-items:center}
+.wlx{width:26px;height:26px;border-radius:8px;border:1px solid var(--line);color:var(--faint);font-size:15px;line-height:1;transition:color .3s,border-color .3s}
+.wlx:hover{color:var(--c1);border-color:#ff6b6b55}
+.wadd{margin-top:14px;display:flex;gap:8px}
+.wadd input{flex:1;min-width:0;background:#0d0d0e;border:1px solid var(--line2);border-radius:12px;padding:9px 12px;font:400 13px var(--mono);color:var(--ink)}
+.wadd input:focus{outline:none;border-color:#6bb8ff66}
+.wadd .btn{padding:9px 14px}
+.alerts{min-height:0}
+
+/* own token facts (launch day) */
+.facts{display:grid;grid-template-columns:1.1fr 1fr;gap:18px;margin-top:22px}
+.frows{margin-top:14px;display:grid}
+.frows>div{display:flex;gap:14px;align-items:center;padding:11px 0;border-bottom:1px solid var(--line);font-size:14px}
+.frows>div:last-child{border-bottom:0}
+.frows span{width:120px;flex:none;font:500 11px var(--mono);letter-spacing:.1em;color:var(--faint);text-transform:uppercase}
+.frows b{color:var(--ink);font-weight:500;min-width:0;overflow-wrap:anywhere}
+.frows b.mono{font:400 12.5px var(--mono)}
+.frows .bchip{margin-left:auto}
+.facts .fee{margin-top:16px;padding:12px 14px;border:1px solid #ffc96b44;border-radius:12px;background:#ffc96b0d;font-size:14px;color:var(--ink);line-height:1.5}
+@media (max-width:900px){.facts{grid-template-columns:1fr}.frows span{width:92px}}
+
+/* report actions: every button answers */
+.watchbtn.on{color:var(--c4);border-color:#6bb8ff66;background:#6bb8ff14}
+.actnote{margin-top:14px;font:400 12.5px var(--mono);color:var(--dim);line-height:1.6;animation:paneIn .4s var(--ease)}
+.actnote a{color:var(--c4)}
+.pickurl{display:block;width:100%;margin-top:8px;background:#0d0d0e;border:1px solid var(--line2);border-radius:10px;padding:8px 10px;font:400 12px var(--mono);color:var(--ink)}
+
+/* live radar: a launch that just arrived */
+.rrow.fresh{background:linear-gradient(90deg,#6bb8ff1c,transparent 70%);box-shadow:inset 2px 0 0 var(--c4)}

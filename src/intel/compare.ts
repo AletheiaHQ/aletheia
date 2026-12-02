@@ -1,0 +1,23 @@
+// Compare: the same five checks side by side, and one sentence on the biggest difference.
+import type { CheckId, Level, ScanReport } from '../lib/types';
+import { CHECK_IDS } from '../lib/types';
+import { SCORE } from '../scan/config';
+
+const NAME: Record<CheckId, string> = { creator: 'creator', holders: 'holders', liquidity: 'liquidity', contract: 'contract', socials: 'socials' };
+const pts = (l: Level) => (l === 'unknown' ? null : SCORE.points[l]);
+
+export function compareReports(reports: ScanReport[]): { rows: { check: CheckId; cells: { value: string; level: Level }[] }[]; sentence: string } {
+  const rows = CHECK_IDS.map((id) => ({ check: id, cells: reports.map((r) => { const c = r.checks.find((x) => x.id === id); return { value: c?.value ?? '—', level: c?.level ?? 'unknown' }; }) }));
+  let best: { id: CheckId; gap: number } | null = null;
+  for (const row of rows) {
+    const p = row.cells.map((c) => pts(c.level)).filter((x): x is number => x !== null);
+    if (p.length < 2) continue;
+    const gap = Math.max(...p) - Math.min(...p);
+    // ties go to the heavier check (creator first)
+    if (gap > 0 && (!best || gap > best.gap || (gap === best.gap && SCORE.weights[row.check] > SCORE.weights[best.id]))) best = { id: row.check, gap };
+  }
+  if (!best) return { rows, sentence: 'These tokens score the same on all five checks.' };
+  const row = rows.find((r) => r.check === best!.id)!;
+  const parts = reports.map((r, i) => `$${r.token?.symbol ?? '?'} ${row.cells[i].value}`).join(', ');
+  return { rows, sentence: `The biggest difference is the ${NAME[best.id]}: ${parts}.` };
+}

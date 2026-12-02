@@ -1,0 +1,6 @@
+// Site settings the team fills in. Empty values hide the link (no dead links on the live site).
+export const SOCIALS = {
+  x: '',        // e.g. https://x.com/...
+  telegram: '', // e.g. https://t.me/...
+  github: 'https://github.com/AletheiaHQ/aletheia',
+};

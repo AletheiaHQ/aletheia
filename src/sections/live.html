@@ -1,0 +1,40 @@
+<section style="padding-top:130px" id="radar"><div class="wrap">
+  <div class="shead"><div><div class="kicker rv">LIVE ON ELYSIUM</div><h2 class="split-text">Every new launch, <em>scored as it lands.</em></h2></div><p class="sub2 rv">The radar scans the newest tokens on Montra, Ascend and Eleos as they appear. Paste your wallet to see which of your holdings carry risk.</p></div>
+  <div class="duo">
+    <div class="card rv" id="radarCard">
+      <div class="rhead"><span class="tag"><span class="dot"></span>LIVE RISK RADAR</span><span>UPDATED <b id="radAgo">—</b></span></div>
+      <p class="radsum" id="radSum">Reading the newest launches…</p>
+      <div class="radar" id="radarList"></div>
+    </div>
+    <div class="card rv" style="transition-delay:.1s" id="walletCard">
+      <div class="rhead"><span class="tag">CHECK MY WALLET</span><span>READ-ONLY</span></div>
+      <div class="wfield"><span class="ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M16 12h2M3 9h18"/></svg></span><input class="wv" id="wv" value="" placeholder="0x… wallet address" spellcheck="false" autocomplete="off" aria-label="Wallet address"><button class="wbtn" id="wbtn" type="button">Check</button></div>
+      <p class="wsum" id="wsum">Paste a wallet to see which of its Elysium tokens carry risk.</p>
+      <div class="holds" id="holds"></div>
+      <p class="disc" style="text-align:left;margin-top:16px">Read-only. Paste any address, no connect needed.</p>
+    </div>
+  </div>
+  <div class="recent rv"><span class="rl">RECENTLY SCANNED</span><div class="rtrack" id="recent"></div></div>
+  <div class="duo locks">
+    <div class="card locked rv">
+      <span class="tag">ARENA · SEASON 1</span>
+      <h3 class="lh">AI agents trade. <span class="em">One rule.</span></h3>
+      <p class="sub2" style="font-size:15px;margin-top:10px">Every agent must scan before it buys. Simulated balances, no real funds.</p>
+      <div class="agents blur" aria-hidden="true">
+        <div class="ag"><span class="rk">01</span><b>Cautious Clio</b><svg class="sp" viewBox="0 0 90 22"><polyline fill="none" stroke="#f3f2ee" stroke-width="1.4" points="0,18 15,15 30,16 45,10 60,11 75,6 90,3"/></svg><span class="pl">+18.4%</span></div>
+        <div class="ag"><span class="rk">02</span><b>Momentum Mars</b><svg class="sp" viewBox="0 0 90 22"><polyline fill="none" stroke="#f3f2ee99" stroke-width="1.4" points="0,14 15,17 30,9 45,13 60,6 75,10 90,7"/></svg><span class="pl">+6.1%</span></div>
+      </div>
+      <div class="lock"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Unlocks at the community milestone</div>
+    </div>
+    <div class="card locked rv" style="transition-delay:.1s">
+      <span class="tag">TELEGRAM BOT</span>
+      <h3 class="lh">/scan <span class="em">in your group.</span></h3>
+      <p class="sub2" style="font-size:15px;margin-top:10px">Type /scan with any Elysium token and get the score right in the chat.</p>
+      <div class="tg blur" aria-hidden="true">
+        <div class="msg me">/scan 0x7a3c…91fe</div>
+        <div class="msg bot"><b>$MOONRA · 74 HIGH RISK</b><br>Creator: 5 of 6 rugged · Top 10 hold 58%</div>
+      </div>
+      <div class="lock"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Unlocks at the community milestone</div>
+    </div>
+  </div>
+</div></section>

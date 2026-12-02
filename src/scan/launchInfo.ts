@@ -1,0 +1,51 @@
+// Where and by whom a token was launched, read from the pool `Initialize` log (docs/launchpads.md).
+import type { Launchpad } from '../lib/types';
+import { rpc, getLogs, FULL_RANGE } from '../chain/rpc';
+import { INITIALIZE_TOPIC, TRANSFER_TOPIC, POOL_MANAGERS, launchpadOfInit, type RpcLog } from '../chain/launchpads';
+import { pad32 } from '../lib/address';
+
+const ZERO_TOPIC = '0x' + '0'.repeat(64);
+
+/** fee (word 0) and hooks (word 2) of an Initialize log; 0x800000 marks a dynamic fee the hook can change per swap. */
+export function poolParams(data: string): { hook: string | null; dynamicFee: boolean } {
+  const w = (i: number) => data.slice(2 + 64 * i, 2 + 64 * (i + 1));
+  const hook = '0x' + w(2).slice(24).toLowerCase();
+  return { hook: /^0x0{40}$/.test(hook) ? null : hook, dynamicFee: parseInt(w(0) || '0', 16) === 0x800000 };
+}
+
+interface Receipt { logs: RpcLog[]; from: string; to: string | null }
+
+/** The token minted (Transfer from 0x0) in a launch transaction. */
+export async function tokenOfLaunchTx(txHash: string): Promise<string | null> {
+  const rc = await rpc<Receipt>('eth_getTransactionReceipt', [txHash]);
+  const mint = rc.logs.find((l) => l.topics[0] === TRANSFER_TOPIC && l.topics[1] === ZERO_TOPIC && l.topics.length === 3);
+  return mint ? mint.address.toLowerCase() : null;
+}
+
+export interface LaunchInfo { launchpad: Launchpad | null; createdBlock: number; creator: string; pool: string; poolManager: string; hook: string | null; dynamicFee: boolean }
+
+/**
+ * The first pool created for this token on a launchpad pool manager.
+ * Both currency slots are searched, because Ascend pairs tokens with other tokens.
+ * null = no pool on these managers (the token was not launched through a known launchpad).
+ */
+export async function findLaunch(token: string): Promise<LaunchInfo | null> {
+  const t = pad32(token);
+  const [as0, as1] = await Promise.all([
+    getLogs({ address: POOL_MANAGERS, topics: [INITIALIZE_TOPIC, null, t], fromBlock: 0, toBlock: 'latest' }, { chunk: FULL_RANGE, maxLogs: 200 }),
+    getLogs({ address: POOL_MANAGERS, topics: [INITIALIZE_TOPIC, null, null, t], fromBlock: 0, toBlock: 'latest' }, { chunk: FULL_RANGE, maxLogs: 200 }),
+  ]);
+  const logs = [...as0.logs, ...as1.logs].sort((a, b) => parseInt(a.blockNumber, 16) - parseInt(b.blockNumber, 16));
+  if (!logs.length) return null;
+  // Prefer the first launchpad pool; fall back to the first pool of any kind.
+  const first = logs.find((l) => launchpadOfInit(l) !== null) ?? logs[0];
+  const tx = await rpc<{ from: string }>('eth_getTransactionByHash', [first.transactionHash]);
+  return {
+    launchpad: launchpadOfInit(first),
+    createdBlock: parseInt(first.blockNumber, 16),
+    creator: tx.from.toLowerCase(),
+    pool: first.topics[1],
+    poolManager: first.address.toLowerCase(),
+    ...poolParams(first.data),
+  };
+}
