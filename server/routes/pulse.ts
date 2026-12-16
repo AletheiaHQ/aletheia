@@ -1,4 +1,4 @@
-import { buildPulse } from '../pulse';
+import { buildPulse, FARM_THRESHOLD_24H } from '../pulse';
 import { json, type RouteCtx } from './context';
 
 let cachedPulse: { at: number; body: string } | null = null;
@@ -18,13 +18,23 @@ export async function handlePulse(method: string, path: string, ctx: RouteCtx): 
   }
   try {
     const nowSec = Math.floor(nowMs / 1000);
-    const [counts, scans, busiest, since] = await Promise.all([
+    const thisHour = Math.floor(nowSec / 3600) * 3600;
+    const since24hHour = thisHour - 23 * 3600;
+    const today = new Date(nowSec * 1000).toISOString().slice(0, 10);
+    // M7 #2 / R4: compute farm launches over the exact same 24h rolling hour window and check creator_hours_since coverage
+    const [counts, scans, busiest, since, creatorHoursSince, farmLaunches] = await Promise.all([
       ctx.store.counts(nowSec - 25 * 3600),
       ctx.store.pulseScansSince((nowSec - 24 * 3600) * 1000),
-      ctx.store.busiest(new Date(nowSec * 1000).toISOString().slice(0, 10)),
+      ctx.store.busiest(today),
       ctx.store.getState('since'),
+      ctx.store.getState('creator_hours_since'),
+      ctx.store.farmLaunchesSince
+        ? ctx.store.farmLaunchesSince(since24hHour, FARM_THRESHOLD_24H)
+        : ctx.store.farmLaunchesOnDay
+          ? ctx.store.farmLaunchesOnDay(today, FARM_THRESHOLD_24H)
+          : Promise.resolve(0),
     ]);
-    const data = buildPulse(counts, scans, busiest, since, nowSec);
+    const data = buildPulse(counts, scans, busiest, since, nowSec, farmLaunches, { creatorHoursSince });
     const body = JSON.stringify(data);
     cachedPulse = { at: nowMs, body };
     return new Response(body, {

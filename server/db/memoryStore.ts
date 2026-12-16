@@ -1,4 +1,4 @@
-import type { AppStore, CountRow, CreatorRow, PulseBatch, PulseScan, ScanRow } from '../types';
+import type { AppStore, CountRow, CreatorHourRow, CreatorRow, PulseBatch, PulseBatchResult, PulseScan, ScanRow } from '../types';
 
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -12,6 +12,7 @@ export function createMemoryStore(): AppStore {
   const state = new Map<string, number>();
   const launchCounts = new Map<string, CountRow>();
   const creatorCounts = new Map<string, CreatorRow & { day: string }>();
+  const creatorHourCounts = new Map<string, { hour: number; creator: string; n: number }>();
   const nonces = new Map<string, number>();
   const watchlists = new Map<string, string[]>();
 
@@ -61,8 +62,20 @@ export function createMemoryStore(): AppStore {
     async scansSince(at) {
       return scans.filter((s) => s.source === 'user' && s.at >= at).length;
     },
+    async autoScansSince(at) {
+      return scans.filter((s) => s.source === 'auto' && s.at >= at).length;
+    },
     async recent(n) {
-      return [...scans].filter((s) => s.source === 'user').sort((a, b) => b.at - a.at).slice(0, n);
+      const seen = new Set<string>();
+      const out: ScanRow[] = [];
+      for (const s of [...scans].filter((x) => x.source === 'user' && x.score !== null).sort((a, b) => b.at - a.at)) {
+        const k = s.address.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(s);
+        if (out.length >= n) break;
+      }
+      return out;
     },
     async lastScan(address) {
       const a = address.toLowerCase();
@@ -75,7 +88,12 @@ export function createMemoryStore(): AppStore {
 
     async getState(k) { return state.get(k) ?? null; },
     async setState(k, v) { state.set(k, v); },
-    async recordPulseBatch(batch: PulseBatch) {
+    async recordPulseBatch(batch: PulseBatch): Promise<PulseBatchResult> {
+      // M2 / R2: skip if already recorded up to batch.lastBlock OR if batch overlaps an already-recorded block
+      const prevLast = state.get('last_block');
+      if (prevLast !== undefined && (prevLast >= batch.lastBlock || (batch.fromBlock !== undefined && prevLast >= batch.fromBlock))) {
+        return { applied: false, lastBlock: prevLast };
+      }
       for (const c of batch.counts) {
         const k = `${c.hour}:${c.launchpad}`;
         const prev = launchCounts.get(k);
@@ -94,8 +112,19 @@ export function createMemoryStore(): AppStore {
           });
         }
       }
+      for (const ch of batch.creatorHours ?? []) {
+        const k = `${ch.hour}:${ch.creator}`;
+        const prev = creatorHourCounts.get(k);
+        creatorHourCounts.set(k, { hour: ch.hour, creator: ch.creator, n: (prev?.n ?? 0) + ch.n });
+      }
       state.set('last_block', batch.lastBlock);
       if (batch.since !== undefined && !state.has('since')) state.set('since', batch.since);
+      // R4: record when creator-hour tracking began so Pulse hides farmSharePct until a full 24h window is covered
+      if (batch.creatorHours !== undefined && !state.has('creator_hours_since')) {
+        const chSince = batch.since ?? (batch.creatorHours.length ? Math.min(...batch.creatorHours.map((x) => x.hour)) : undefined);
+        if (chSince !== undefined) state.set('creator_hours_since', chSince);
+      }
+      return { applied: true, lastBlock: batch.lastBlock };
     },
     async counts(sinceHour) {
       return [...launchCounts.values()].filter((c) => c.hour >= sinceHour);
@@ -122,6 +151,41 @@ export function createMemoryStore(): AppStore {
       }
       return best;
     },
+    async farmLaunchesOnDay(day, minLaunches) {
+      const byCreator = new Map<string, number>();
+      for (const r of creatorCounts.values()) {
+        if (r.day !== day) continue;
+        byCreator.set(r.creator, (byCreator.get(r.creator) ?? 0) + r.n);
+      }
+      let total = 0;
+      for (const n of byCreator.values()) if (n >= minLaunches) total += n;
+      return total;
+    },
+    async farmLaunchesSince(sinceHour, minLaunches) {
+      const byCreator = new Map<string, number>();
+      for (const r of creatorHourCounts.values()) {
+        if (r.hour < sinceHour) continue;
+        byCreator.set(r.creator, (byCreator.get(r.creator) ?? 0) + r.n);
+      }
+      let total = 0;
+      for (const n of byCreator.values()) if (n >= minLaunches) total += n;
+      return total;
+    },
+    async creatorCountsSince(sinceHour) {
+      const byCreator = new Map<string, number>();
+      for (const r of creatorHourCounts.values()) {
+        if (r.hour < sinceHour) continue;
+        byCreator.set(r.creator, (byCreator.get(r.creator) ?? 0) + r.n);
+      }
+      return byCreator;
+    },
+    async creatorHourCountsSince(sinceHour) {
+      const out: CreatorHourRow[] = [];
+      for (const r of creatorHourCounts.values()) {
+        if (r.hour >= sinceHour) out.push({ hour: r.hour, creator: r.creator, n: r.n });
+      }
+      return out;
+    },
 
     async putNonce(nonce, at) { nonces.set(nonce, at); },
     async takeNonce(nonce) {
@@ -145,6 +209,7 @@ export function createMemoryStore(): AppStore {
       for (const [k, v] of launchCounts) if (v.hour < minHour) launchCounts.delete(k);
       const minDay = utcDay(nowMs - 2 * 86_400 * 1000);
       for (const [k, v] of creatorCounts) if (v.day < minDay) creatorCounts.delete(k);
+      for (const [k, v] of creatorHourCounts) if (v.hour < minHour) creatorHourCounts.delete(k);
     },
     async close() {},
   };

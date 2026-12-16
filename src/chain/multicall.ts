@@ -25,6 +25,26 @@ export async function balancesOf(token: string, wallets: string[], batch = 250):
   return out;
 }
 
+export interface Call3 { target: string; callData: string }
+export interface Call3Result { success: boolean; returnData: string }
+
+/** Generic Multicall3 aggregate3 batch (allowFailure=true), chunked to stay well under RPC gas/body limits. */
+export async function multicall3(calls: Call3[], batch = 150): Promise<Call3Result[]> {
+  if (!calls.length) return [];
+  const out: Call3Result[] = new Array(calls.length);
+  for (let off = 0; off < calls.length; off += batch) {
+    const slice = calls.slice(off, off + batch);
+    const data = encodeFunctionData({
+      abi: ABI,
+      functionName: 'aggregate3',
+      args: [slice.map((c) => ({ target: c.target as `0x${string}`, allowFailure: true, callData: c.callData as `0x${string}` }))],
+    });
+    const res = decodeFunctionResult({ abi: ABI, functionName: 'aggregate3', data: (await ethCall(MULTICALL3, data)) as `0x${string}` });
+    for (let i = 0; i < res.length; i++) out[off + i] = { success: res[i].success, returnData: res[i].returnData };
+  }
+  return out;
+}
+
 /** Batch ERC-20 symbol() calls in one Multicall3 eth_call (eliminates 30x public RPC bursts on startup). */
 export async function symbolsOf(tokens: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();

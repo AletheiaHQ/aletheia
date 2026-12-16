@@ -1,6 +1,7 @@
 // Browser client for the unified Aletheia server routes. Every call resolves safely; none throws.
 import type { ScanReport, Stats, PulseData, AskReply as Reply } from '../lib/types';
 export type AskReply = Reply & { left: number };
+export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy' | 'limit';
 
 const TIMEOUT = 6000;
 const SCAN_TIMEOUT = 20_000;
@@ -29,12 +30,12 @@ export const api = {
     return call(`/v1/scan/${encodeURIComponent(address)}${q}`, { method: 'GET', signal: opts?.signal }, SCAN_TIMEOUT);
   },
 
-  /** AI summary from server-authoritative scan facts, or { fallback: true } when unavailable. */
+  /** AI summary from server-authoritative scan facts, keyed by reportHash so AI never contradicts the screen (B2). */
   async summary(report: ScanReport): Promise<{ text: string } | { fallback: true }> {
     if (!report.token) return { fallback: true };
     const j = await call<{ text?: string; fallback?: boolean }>('/api/summary', {
       method: 'POST',
-      body: JSON.stringify({ address: report.token.address }),
+      body: JSON.stringify({ address: report.token.address, ...(report.reportHash ? { reportHash: report.reportHash } : {}) }),
     });
     return j?.text ? { text: j.text } : { fallback: true };
   },
@@ -52,7 +53,7 @@ export const api = {
     history: { q: string; a: string }[],
     onText?: (soFar: string) => void,
     signal?: AbortSignal,
-  ): Promise<AskReply | 'busy' | 'limit'> {
+  ): Promise<AskResult> {
     if (!report.token) return 'busy';
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 30_000);
@@ -65,10 +66,17 @@ export const api = {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           address: report.token.address,
+          ...(report.reportHash ? { reportHash: report.reportHash } : {}),
           question: question.slice(0, 200),
           history: history.slice(-2).map((h) => ({ q: h.q.slice(0, 200), a: h.a.slice(0, 600) })),
         }),
       });
+      // S4: server refreshed the scan and it differs from what is on screen — return the updated report
+      if (r.status === 409) {
+        const j = (await r.json().catch(() => null)) as { updated?: boolean; report?: ScanReport } | null;
+        if (j?.updated && j.report) return { updated: true, report: j.report };
+        return 'busy';
+      }
       if (!r.ok) return 'busy';
       if (!(r.headers.get('content-type') ?? '').includes('event-stream')) {
         const j = (await r.json()) as { limit?: boolean };
@@ -100,5 +108,17 @@ export const api = {
 
   stats: () => call<Stats>('/api/stats'),
   pulse: () => call<PulseData>('/api/pulse'),
-  async health(): Promise<{ ok: boolean; db: boolean; ai: boolean } | null> { return call('/api/health'); },
+  launches: (limit = 20) => call<{ launches: { token: string; symbol: string; launchpad: string; creator: string; block: number; timestamp: number; score: number | null; band: ScanReport['band']; scanned: boolean; liquidityUsd?: number | null; quoteLiquidityUsd?: number | null; launchFarm?: boolean; creatorLaunches24h?: number }[]; freshness: { head: number; indexed: number; ts: number } | null }>(`/v1/launches?limit=${limit}`),
+  async health(): Promise<{ ok: boolean; db: boolean; ai: boolean; lastTickAgeSec?: number | null; rpcLatencyMs?: number | null; lagBlocks?: number | null } | null> {
+    // S1: /health intentionally returns 503 when stale or DB is down; parse the JSON body on both 200 and 503
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), TIMEOUT);
+    try {
+      const r = await fetch('/health', { signal: ctrl.signal });
+      if (r.status !== 200 && r.status !== 503) return null;
+      return (await r.json()) as { ok: boolean; db: boolean; ai: boolean; lastTickAgeSec?: number | null; rpcLatencyMs?: number | null; lagBlocks?: number | null };
+    } catch { return null; } finally {
+      clearTimeout(t);
+    }
+  },
 };

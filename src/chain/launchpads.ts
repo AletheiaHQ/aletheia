@@ -85,5 +85,7 @@ export const NON_HOLDER_ADDRESSES: string[] = [
   ]),
 ];
 
-/** Token page URL of each launchpad, token address in capture group 1. Not known yet (docs/launchpads.md). */
-export const LAUNCHPAD_URLS: { launchpad: Launchpad; pattern: RegExp }[] = [];
+/** Token page URL of each launchpad, token address in capture group 1 (verified in docs/launchpads.md). */
+export const LAUNCHPAD_URLS: { launchpad: Launchpad; pattern: RegExp }[] = [
+  { launchpad: 'montra', pattern: /montramarkets\.xyz\/token\/(0x[0-9a-fA-F]{40})(?:[/?#]|$)/i },
+];

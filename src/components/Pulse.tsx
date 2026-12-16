@@ -84,6 +84,9 @@ export function Pulse({ children }: { children?: ReactNode }) {
             <div><b>{d ? d.launches24h.toLocaleString('en-US') : '—'}</b><span>LAUNCHES</span></div>
             <div><b style={{ color: 'var(--c1)' }}>{split ? pct(split.high, sTot) + '%' : '—'}</b><span>FLAGGED HIGH</span></div>
             <div><b style={{ color: 'var(--c3)' }}>{split ? pct(split.low, sTot) + '%' : '—'}</b><span>LOW RISK</span></div>
+            {d && d.farmSharePct !== null && d.farmSharePct !== undefined ? (
+              <div><b style={{ color: 'var(--c2)' }}>{d.farmSharePct}%</b><span>LAUNCH FARMS</span></div>
+            ) : null}
           </div>
           {d ? <Chart p={d} on={on} /> : <div className="chart pwait">{p === 'error' ? 'Pulse is not available right now.' : 'Loading…'}</div>}
           {d && (split

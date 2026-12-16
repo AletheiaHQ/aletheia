@@ -9,16 +9,16 @@ const T = (n: number) => '0x' + n.toString(16).padStart(40, '0');
 describe('dossierFrom', () => {
   const now = 1_800_000_000;
   const l = (n: number, liq: number | null | undefined, daysAgo: number) => ({ token: T(n), symbol: 'T' + n, launchpad: 'montra' as const, block: n, timestamp: now - daysAgo * 86400, liquidityUsd: liq });
-  it('labels a serial launcher and a repeat rugger, newest first', () => {
+  it('labels a serial launcher and repeat dead launches, newest first', () => {
     const d = dossierFrom([l(1, 100, 9), l(2, 50, 7), l(3, 9000, 5), l(4, null, 3), l(5, 20, 1), l(6, undefined, 0.5)], now);
-    expect(d.labels).toEqual(expect.arrayContaining(['SERIAL LAUNCHER', 'REPEAT RUGGER']));
+    expect(d.labels).toEqual(expect.arrayContaining(['SERIAL LAUNCHER', 'REPEAT DEAD LAUNCHES']));
     expect(d.launches.map((x) => x.token)).toEqual([T(6), T(5), T(4), T(3), T(2), T(1)]);
-    expect(d.launches.find((x) => x.token === T(5))!.outcome).toBe('rugged');
+    expect(d.launches.find((x) => x.token === T(5))!.outcome).toBe('died');
     expect(d.launches.find((x) => x.token === T(3))!.outcome).toBe('live');
     expect(d.launches.find((x) => x.token === T(4))!.outcome).toBe('no pool');
     expect(d.launches.find((x) => x.token === T(6))!.outcome).toBe('unknown');
-    expect(d.counts).toEqual({ total: 6, rugged: 3, live: 1, unknown: 2 });
-    expect(d.pattern).toBe('3 of 4 checkable tokens lost their liquidity.');
+    expect(d.counts).toEqual({ total: 6, died: 3, live: 1, unknown: 2 });
+    expect(d.pattern).toBe('3 of 4 checkable tokens died.');
   });
   it('a creator with one launch is a FIRST LAUNCH', () => {
     expect(dossierFrom([l(1, 9000, 1)], now).labels).toEqual(['FIRST LAUNCH']);

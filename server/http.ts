@@ -48,6 +48,8 @@ export interface UnifiedServerDeps {
   cache: ReportCache;
   scan: (address: string, opts?: { fresh?: boolean }) => Promise<ScanReport | null>;
   freshness: () => Freshness | null;
+  lastTickAgeSec?: () => number | null;
+  rpcLatencyMs?: () => number | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   now?: () => number;
@@ -68,8 +70,25 @@ async function readNodeBody(req: http.IncomingMessage, maxBytes = MAX_HTTP_BODY)
   return Buffer.concat(chunks);
 }
 
+const SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+  'content-security-policy': [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com",
+    "img-src 'self' data: blob:",
+    "connect-src 'self' https://rpc.elysium.kinetiq.xyz https://api.dexscreener.com wss: ws:",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; '),
+};
+
 async function writeWebResponse(webRes: Response, res: http.ServerResponse) {
-  const headers: Record<string, string | string[]> = {};
+  const headers: Record<string, string | string[]> = { ...SECURITY_HEADERS };
   webRes.headers.forEach((v, k) => {
     if (k.toLowerCase() === 'set-cookie') return;
     headers[k] = v;
@@ -149,6 +168,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     if (COMPRESSIBLE.has(ext) && raw.length > 1024 && acceptEnc.includes('gzip')) {
       const gz = zlib.gzipSync(raw);
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
         'content-type': mime,
         'content-encoding': 'gzip',
         'cache-control': cacheControl,
@@ -157,7 +177,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
       res.end(gz);
       return true;
     }
-    res.writeHead(200, { 'content-type': mime, 'cache-control': cacheControl });
+    res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': mime, 'cache-control': cacheControl });
     res.end(raw);
     return true;
   };
@@ -206,6 +226,8 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         cache: deps.cache,
         scan: deps.scan,
         freshness: deps.freshness,
+        lastTickAgeSec: deps.lastTickAgeSec,
+        rpcLatencyMs: deps.rpcLatencyMs,
         queueInfo: deps.queueInfo,
         tierOf: deps.tierOf,
         htmlTemplate,

@@ -6,11 +6,19 @@ import { pad32 } from '../lib/address';
 
 const ZERO_TOPIC = '0x' + '0'.repeat(64);
 
-/** fee (word 0) and hooks (word 2) of an Initialize log; 0x800000 marks a dynamic fee the hook can change per swap. */
-export function poolParams(data: string): { hook: string | null; dynamicFee: boolean } {
+/** fee (word 0), hooks (word 2), and initTick (word 4) of an Initialize log; 0x800000 marks a dynamic fee the hook can change per swap. */
+export function poolParams(data: string): { hook: string | null; dynamicFee: boolean; initTick: number | null } {
   const w = (i: number) => data.slice(2 + 64 * i, 2 + 64 * (i + 1));
   const hook = '0x' + w(2).slice(24).toLowerCase();
-  return { hook: /^0x0{40}$/.test(hook) ? null : hook, dynamicFee: parseInt(w(0) || '0', 16) === 0x800000 };
+  let initTick: number | null = null;
+  const tickWord = w(4);
+  if (tickWord.length === 64) {
+    let v = BigInt('0x' + tickWord);
+    if (v >= 1n << 255n) v -= 1n << 256n;
+    const n = Number(v);
+    if (Number.isFinite(n) && Math.abs(n) <= 887272) initTick = n;
+  }
+  return { hook: /^0x0{40}$/.test(hook) ? null : hook, dynamicFee: parseInt(w(0) || '0', 16) === 0x800000, initTick };
 }
 
 interface Receipt { logs: RpcLog[]; from: string; to: string | null }
@@ -22,7 +30,19 @@ export async function tokenOfLaunchTx(txHash: string): Promise<string | null> {
   return mint ? mint.address.toLowerCase() : null;
 }
 
-export interface LaunchInfo { launchpad: Launchpad | null; createdBlock: number; creator: string; pool: string; poolManager: string; hook: string | null; dynamicFee: boolean }
+export interface LaunchInfo {
+  launchpad: Launchpad | null;
+  createdBlock: number;
+  creator: string;
+  pool: string;
+  poolManager: string;
+  currency0: string;
+  currency1: string;
+  initTxHash: string;
+  hook: string | null;
+  dynamicFee: boolean;
+  initTick: number | null;
+}
 
 /**
  * The first pool created for this token on a launchpad pool manager.
@@ -40,12 +60,17 @@ export async function findLaunch(token: string): Promise<LaunchInfo | null> {
   // Prefer the first launchpad pool; fall back to the first pool of any kind.
   const first = logs.find((l) => launchpadOfInit(l) !== null) ?? logs[0];
   const tx = await rpc<{ from: string }>('eth_getTransactionByHash', [first.transactionHash]);
+  const currency0 = first.topics[2] ? '0x' + first.topics[2].slice(26).toLowerCase() : '0x0000000000000000000000000000000000000000';
+  const currency1 = first.topics[3] ? '0x' + first.topics[3].slice(26).toLowerCase() : token.toLowerCase();
   return {
     launchpad: launchpadOfInit(first),
     createdBlock: parseInt(first.blockNumber, 16),
     creator: tx.from.toLowerCase(),
     pool: first.topics[1],
     poolManager: first.address.toLowerCase(),
+    currency0,
+    currency1,
+    initTxHash: first.transactionHash,
     ...poolParams(first.data),
   };
 }

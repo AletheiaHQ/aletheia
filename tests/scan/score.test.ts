@@ -8,7 +8,7 @@ const mk = (levels: Level[], values: string[] = []): CheckResult[] => CHECK_IDS.
 describe('score', () => {
   it('all high → 90 high', () => expect(score(mk(['high', 'high', 'high', 'high', 'high']))).toEqual({ score: 90, band: 'high' }));
   it('all low → 10 low', () => expect(score(mk(['low', 'low', 'low', 'low', 'low']))).toEqual({ score: 10, band: 'low' }));
-  it('creator high, rest low → 34 caution', () => expect(score(mk(['high', 'low', 'low', 'low', 'low']))).toEqual({ score: 34, band: 'caution' }));
+  it('creator high, rest low → 35 caution', () => expect(score(mk(['high', 'low', 'low', 'low', 'low']))).toEqual({ score: 35, band: 'caution' }));
   it('hard veto: contract high alone cannot score low (floored to 65 high)', () => {
     expect(score(mk(['low', 'low', 'low', 'high', 'low']))).toEqual({ score: 65, band: 'high' });
   });
@@ -21,9 +21,9 @@ describe('score', () => {
     expect(score(mk(['low', 'high', 'high', 'low', 'low']))).toEqual({ score: 65, band: 'high' });
   });
   it('socials high alone stays weighted without triggering critical floor', () => {
-    expect(score(mk(['low', 'low', 'low', 'low', 'high']))).toEqual({ score: 18, band: 'low' });
+    expect(score(mk(['low', 'low', 'low', 'low', 'high']))).toEqual({ score: 15, band: 'low' });
   });
-  it('unknown checks drop out and weights renormalise', () => expect(score(mk(['high', 'high', 'unknown', 'unknown', 'low']))).toEqual({ score: 78, band: 'high' })); // (0.30·90 + 0.25·90 + 0.10·10) / 0.65 = 77.7
+  it('unknown checks drop out and weights renormalise', () => expect(score(mk(['high', 'high', 'unknown', 'unknown', 'low']))).toEqual({ score: 82, band: 'high' })); // (0.25·90 + 0.20·90 + 0.05·10) / 0.50 = 82
   it('2 known → null', () => expect(score(mk(['high', 'low', 'unknown', 'unknown', 'unknown']))).toEqual({ score: null, band: null }));
   it('band edges: 30 low, 31 caution, 60 caution, 61 high', async () => {
     const { bandOf } = await import('../../src/scan/score');

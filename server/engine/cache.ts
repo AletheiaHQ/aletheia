@@ -1,5 +1,7 @@
 import type { ScanReport } from '../../src/lib/types';
+import { isReportComplete } from '../../src/scan/score';
 import type { LaunchRow } from '../types';
+export { isReportComplete };
 
 export interface CacheOpts {
   maxReports?: number;
@@ -19,9 +21,10 @@ export function createReportCache({
   maxReports = 5000,
   maxLaunches = 300,
   ttlMs = 10 * 60_000,
+  youngTtlMs = 60_000,
   negativeTtlMs = 2 * 60_000,
   now = Date.now,
-}: CacheOpts = {}) {
+}: CacheOpts & { youngTtlMs?: number } = {}) {
   const reports = new Map<string, CacheEntry>();
   let launches: LaunchRow[] = [];
   const seen = new Set<string>();
@@ -36,9 +39,14 @@ export function createReportCache({
       return e?.r.token ? e.r : undefined;
     },
     put(address: string, r: ScanReport) {
-      if (r.error) return;
+      if (!isReportComplete(r)) return;
       const k = address.toLowerCase();
-      const ttl = r.token ? ttlMs : negativeTtlMs;
+      let ttl = r.token ? ttlMs : negativeTtlMs;
+      // Tokens younger than 24h stay fresh for 60s (E0.4)
+      if (r.token) {
+        const launch = launches.find((l) => l.token.toLowerCase() === k);
+        if (launch && now() / 1000 - launch.timestamp < 86_400) ttl = Math.min(ttl, youngTtlMs);
+      }
       reports.delete(k);
       reports.set(k, { at: now(), ttl, r });
       while (reports.size > maxReports) reports.delete(reports.keys().next().value!);
@@ -77,20 +85,55 @@ interface QueuedJob {
 
 export function createScanQueue(
   run: (address: string, lane: 'user' | 'auto') => Promise<ScanReport>,
-  { concurrency = 3, maxUser = 50, maxAuto = 200 } = {},
+  {
+    concurrency = 3,
+    userConcurrency,
+    autoConcurrency,
+    maxUser = 50,
+    maxAuto = 200,
+    jobTimeoutMs = 35_000,
+  }: {
+    concurrency?: number;
+    userConcurrency?: number;
+    autoConcurrency?: number;
+    maxUser?: number;
+    maxAuto?: number;
+    jobTimeoutMs?: number;
+  } = {},
 ) {
   const lanes: { user: QueuedJob[]; auto: QueuedJob[] } = { user: [], auto: [] };
   const inflight = new Map<string, { promise: Promise<ScanReport>; job: QueuedJob | null }>();
-  let running = 0;
+  const splitLanes = userConcurrency !== undefined || autoConcurrency !== undefined;
+  const maxRunUser = userConcurrency ?? concurrency;
+  const maxRunAuto = autoConcurrency ?? concurrency;
+  let runningUser = 0;
+  let runningAuto = 0;
+  const totalRunning = () => runningUser + runningAuto;
+
+  const startJob = (next: QueuedJob, activeLane: 'user' | 'auto') => {
+    const entry = inflight.get(next.key);
+    if (entry) entry.job = null;
+    if (activeLane === 'user') runningUser++;
+    else runningAuto++;
+    next.lane = activeLane;
+    next.start();
+  };
 
   const pump = () => {
-    while (running < concurrency) {
+    if (splitLanes) {
+      // S2: visitors have their own dedicated slot(s) and never wait behind a running auto-scan
+      while (runningUser < maxRunUser && lanes.user.length > 0) {
+        startJob(lanes.user.shift()!, 'user');
+      }
+      while (runningAuto < maxRunAuto && lanes.auto.length > 0) {
+        startJob(lanes.auto.shift()!, 'auto');
+      }
+      return;
+    }
+    while (totalRunning() < concurrency) {
       const next = lanes.user.shift() ?? lanes.auto.shift();
       if (!next) return;
-      const entry = inflight.get(next.key);
-      if (entry) entry.job = null;
-      running++;
-      next.start();
+      startJob(next, next.lane);
     }
   };
 
@@ -106,6 +149,7 @@ export function createScanQueue(
             lanes.auto.splice(idx, 1);
             busy.job.lane = 'user';
             lanes.user.push(busy.job);
+            pump();
           }
         }
         return busy.promise;
@@ -119,9 +163,23 @@ export function createScanQueue(
           key: k,
           lane,
           start: () => {
-            run(k, job.lane).then(
-              (val) => { running--; inflight.delete(k); pump(); resolve(val); },
-              (err) => { running--; inflight.delete(k); pump(); reject(err); },
+            const startedLane = job.lane;
+            let done = false;
+            const finish = (ok: boolean, payload: unknown) => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              if (startedLane === 'user') runningUser = Math.max(0, runningUser - 1);
+              else runningAuto = Math.max(0, runningAuto - 1);
+              inflight.delete(k);
+              pump();
+              if (ok) resolve(payload as ScanReport);
+              else reject(payload);
+            };
+            const timer = setTimeout(() => finish(false, new Error(`scan job timed out after ${jobTimeoutMs}ms`)), jobTimeoutMs);
+            run(k, startedLane).then(
+              (val) => finish(true, val),
+              (err) => finish(false, err),
             );
           },
         };
@@ -132,7 +190,7 @@ export function createScanQueue(
       return promise;
     },
     get waiting() {
-      return { user: lanes.user.length, auto: lanes.auto.length, running };
+      return { user: lanes.user.length, auto: lanes.auto.length, running: totalRunning() };
     },
   };
 }

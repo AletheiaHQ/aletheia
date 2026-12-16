@@ -5,6 +5,7 @@ import { templateSummary } from '../scan/template';
 import { LAUNCHPADS } from '../chain/launchpads';
 import { short } from '../lib/address';
 import { SCORE } from '../scan/config';
+import { whyScore } from '../scan/score';
 import type { CheckResult, Level, ScanReport } from '../lib/types';
 
 const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
@@ -52,7 +53,7 @@ export function HomeReport({ report, scanning }: { report: ScanReport | null; sc
             </>
           ) : (
             <div className="repwait">
-              <div className="tkr"><div className="av">?</div><div><h4>{scanning ? 'Reading the chain…' : 'No token scanned yet'}</h4><small>{scanning ? 'This takes up to 15 seconds.' : 'Paste a token address in the scan box at the top.'}</small></div></div>
+              <div className="tkr"><div className="av">?</div><div><h4>{scanning ? 'Reading the chain…' : 'No token scanned yet'}</h4><small>{scanning ? 'Usually takes 5–15 seconds.' : 'Paste a token address in the scan box at the top.'}</small></div></div>
               <p className="ai" style={{ color: 'var(--faint)' }}>{report?.error ? 'Elysium is not answering right now. Nothing was scored.' : report && !report.token ? 'That address is not a token on Elysium.' : 'Once you scan a token, Aletheia explains what it found here in plain words, check by check.'}</p>
             </div>
           )}
@@ -73,6 +74,10 @@ export function HomeReport({ report, scanning }: { report: ScanReport | null; sc
             <div className="v"><div><b style={{ color: c }}>{ok && report!.score !== null ? shown : '—'}</b><small style={{ color: c }}>{band ? BAND[band] : ok ? 'NOT ENOUGH DATA' : 'WAITING'}</small></div></div>
           </div>
           <div className="verdicts">{(['low', 'caution', 'high'] as const).map((b) => <span key={b} className={'vd' + (band === b ? ' on' : '')} style={band === b ? { color: COLOR[b], borderColor: COLOR[b] + '66', background: COLOR[b] + '12' } : undefined}>{b.toUpperCase()}</span>)}</div>
+          {ok && report!.score !== null && (() => {
+            const reasons = (report!.why && report!.why.length ? report!.why : whyScore(report!.checks)).slice(0, 2);
+            return reasons.length > 0 ? <p className="whyline" style={{ fontSize: 12, color: 'var(--dim)', textAlign: 'center', margin: '8px 0 0' }}>Mostly: {reasons.join(' · ')}</p> : null;
+          })()}
           <p className="disc">A score is a signal, not a guarantee.<br />Not financial advice. Always do your own research.</p>
         </div>
       </div>

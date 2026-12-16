@@ -5,7 +5,7 @@ How it was found:
 - Every address was then checked on the chain itself (RPC `https://rpc.elysium.kinetiq.xyz`, head ≈ 14.73M).
 - Scripts are in the session scratchpad `spike/`: `inits.mjs`, `receipt.mjs`, `events.mjs`, `codehash.mjs`.
 
-**Block time: 0.100 s**, so 36,000 blocks an hour and 864,000 a day.
+**Block time varies (not constant):** measured between 2026-12-03 and 2026-12-16 at roughly **0.108 s to 0.150 s per block** (~24,000 to ~33,000 blocks/hour; earlier 2026-12-02 estimate was 0.100 s). Never assume a fixed constant for ages, hour buckets, or 24 h windows — always read real block timestamps and interpolate across each range.
 
 ## How a launch is detected (all three)
 
@@ -61,7 +61,28 @@ Pool managers, hooks and launchers above, plus `0x0000…0000` and `0x…dEaD`. 
 
 ## Launchpad website URLs ("paste a link")
 
-No site domains or token-page URL formats were found. `LAUNCHPAD_URLS` stays empty. Ask the team for each pad's site, then fill it in.
+- **Montra:** verified live token page URL format `https://montramarkets.xyz/token/<0x40-hex-address>` (wired in `LAUNCHPAD_URLS`).
+- **Ascend / Eleos:** token-page URL formats are not yet verified; left out of `LAUNCHPAD_URLS` until confirmed.
+
+## On-chain Uniswap v4 pool state (`extsload`, verified 2026-12-16)
+
+Both the Shared PoolManager (`0xe2e105d3f7209a9da11f83ccf3e7398a753823f1`) and Eleos PoolManager (`0x5c54a7293d96b11a29a0256ee8dfdbc3059637da`) use Uniswap v4 `StateLibrary` storage with **`POOLS_SLOT = 6`**, readable directly via `extsload(bytes32)` (`0x1e2eaeaf`):
+- `baseSlot = keccak256(abi.encode(poolId, uint256(6)))`
+- `slot0` at `baseSlot + 0`: `sqrtPriceX96` (lower 160 bits), signed `int24 tick` (bits 160..183), `protocolFee`, `lpFee`.
+- `liquidity` (`uint128`) at `baseSlot + 3`.
+
+### On-chain quote price oracles (Shared PoolManager)
+- `HYPE (0x0) / USDC (0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65, 6 dec)`: pool `0xb3032695ffb0a66e6342876dd2386835471466cb2bb70f341947d98a69e265cc` (fee 3000, tickSpacing 60, hook `0x0`).
+- `HYPE (0x0) / KNTQ (0xe45a355d9e9cad2ad85f2d03e3ee3102a036acf0, 18 dec)`: pool `0xf9b8a9101438145d62c9f03156b203c6c573931167e2d36f9061a32575706c8a`.
+- Ascend pairs new tokens with `WHYPE` (`0xba876237b0f021a6c6d852d6c26e107997cc5e81`, 18 dec), `fee = 0x800000` (dynamic), `tickSpacing = 200`.
+
+### Single-sided launch curve liquidity per launchpad (critical for death detection)
+All three launchpads seed pools **single-sided** (1,000,000,000 tokens on the curve and **$0 real quote HYPE/WHYPE** at launch):
+- **Montra:** range `[-887200, 166400..169800]`, `$0` real quote HYPE at launch (~`$2,620–$3,685` two-sided virtual value at `$62/HYPE`). At `tick == tickUpper`, `pool.liquidity` storage is `0` until the first buy.
+- **Eleos:** range `[-887200, 173200]`, `L = 173459393557747126646573`, `$0` real quote HYPE at launch (~`$1,866` two-sided virtual value at `$62/HYPE`). Because DexScreener reports two-sided `token * spot + quote`, even dead Eleos tokens with `$0` real HYPE still report `~$1,865` on DexScreener.
+- **Ascend:** range `[-166000, 34000]` (when token is `currency0`) or `[-34800, 165200]` (when token is `currency1`), `$0` real quote WHYPE at launch (~`$3,845–$4,160` two-sided virtual value).
+
+Because healthy brand-new launches start with `$0` real quote liquidity, a naive `liquidity < $500` rule would misclassify healthy fresh launches as dead. Instead, Aletheia's calibrated death rule requires either (a) a ≥90% drop from peak with `<$50` quote or ≥24h without swaps, or (b) age ≥24h with `<$100` quote and either at launch floor or ≥24h without swaps. Brand-new tokens (<24h) at launch floor are classified `too_new`, never `died`.
 
 ## Design consequences (feed back into the plan)
 

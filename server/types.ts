@@ -25,6 +25,7 @@ export interface Freshness {
 export interface ChainLaunch {
   launchpad: Launchpad;
   block: number;
+  timestamp?: number;
   creator: string | null;
   token: string | null;
 }
@@ -51,11 +52,24 @@ export interface PulseScan {
   at: number;
 }
 
+export interface CreatorHourRow {
+  hour: number;
+  creator: string;
+  n: number;
+}
+
 export interface PulseBatch {
   counts: CountRow[];
   creatorsByDay: { day: string; rows: CreatorRow[] }[];
+  creatorHours?: CreatorHourRow[];
+  fromBlock?: number;
   lastBlock: number;
   since?: number;
+}
+
+export interface PulseBatchResult {
+  applied: boolean;
+  lastBlock: number;
 }
 
 export interface AppStore {
@@ -71,7 +85,9 @@ export interface AppStore {
   logScan(row: ScanRow): Promise<void>;
   /** Visitor-opened scans (`source = 'user'`) since epoch ms */
   scansSince(at: number): Promise<number>;
-  /** Recent visitor-opened scans (`source = 'user'`) */
+  /** Engine auto-scanned launches (`source = 'auto'`) since epoch ms (7.5 / B19) */
+  autoScansSince?(at: number): Promise<number>;
+  /** Recent visitor-opened scans (`source = 'user'`), deduplicated with non-null scores */
   recent(n: number): Promise<ScanRow[]>;
   /** Most recent scan for an address across both user and auto sources */
   lastScan(address: string): Promise<ScanRow | null>;
@@ -80,10 +96,18 @@ export interface AppStore {
   // Pulse
   getState(k: string): Promise<number | null>;
   setState(k: string, v: number): Promise<void>;
-  recordPulseBatch(batch: PulseBatch): Promise<void>;
+  recordPulseBatch(batch: PulseBatch): Promise<PulseBatchResult>;
   counts(sinceHour: number): Promise<CountRow[]>;
   pulseScansSince(at: number): Promise<PulseScan[]>;
   busiest(day: string): Promise<CreatorRow | null>;
+  /** Total launches on `day` from creators with >= minLaunches launches (launch farms — 7.3) */
+  farmLaunchesOnDay?(day: string, minLaunches: number): Promise<number>;
+  /** Total launches since `sinceHour` (rolling 24h) from creators with >= minLaunches launches (M7) */
+  farmLaunchesSince?(sinceHour: number, minLaunches: number): Promise<number>;
+  /** Per-creator launch totals since `sinceHour` (rolling 24h) */
+  creatorCountsSince?(sinceHour: number): Promise<Map<string, number>>;
+  /** Per-(hour, creator) launch rows since `sinceHour` for rolling 24h startup hydration (R3) */
+  creatorHourCountsSince?(sinceHour: number): Promise<CreatorHourRow[]>;
 
   // Auth & Watchlist
   putNonce(nonce: string, at: number): Promise<void>;
@@ -138,7 +162,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     siteDomain: (env.SITE_DOMAIN ?? '').trim(),
     trustProxyHops: parseNumEnv(env.TRUST_PROXY_HOPS, 1, 0),
     autoScan: env.AUTO_SCAN !== '0',
-    concurrency: parseNumEnv(env.CONCURRENCY, 3, 1),
+    // B22: default to 1 concurrent scan on public RPC so scans do not starve each other into 15s timeouts; 3 when a keyed RPC_CALL_URL is configured
+    concurrency: parseNumEnv(env.CONCURRENCY, (env.RPC_CALL_URL ?? '').trim() ? 3 : 1, 1),
     tokenAddress: (env.TOKEN_ADDRESS ?? '').trim(),
     sessionSecret: (env.SESSION_SECRET ?? '').trim(),
     tierThresholds: (env.TIER_THRESHOLDS ?? '').trim(),

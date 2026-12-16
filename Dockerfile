@@ -17,6 +17,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server/dist ./server/dist
+COPY --from=builder /app/server/assets ./server/assets
 
 EXPOSE 8080
 CMD ["node", "server/dist/main.mjs"]

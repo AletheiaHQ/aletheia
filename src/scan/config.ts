@@ -1,10 +1,34 @@
-// Every threshold of the five checks and the score lives here.
-export const CREATOR = { serialLaunches: 10, deadLiquidityUsd: 500, maxHistory: 20, uncheckableCaution: 3 };
+// Every threshold of the checks and the score lives here.
+export const CREATOR = {
+  serialLaunches: 10,
+  launchFarm24h: 20,
+  deadLiquidityUsd: 500,
+  deadQuoteUsd: 100,
+  deadDropPct: 90,
+  maxHistory: 50,
+  uncheckableCaution: 3,
+};
 /** exactLogs: replay every transfer when there are at most this many; above it, read balances of up to maxSampled wallets taken from the earliest transfers and the newest recentLogs. */
-export const HOLDERS = { lowTop10: 0.25, highTop10: 0.45, maxFirstBlockBuyers: 20, exactLogs: 8_000, recentLogs: 6_000, maxSampled: 1_500, busyProbe: 300, creatorNote: 0.05, creatorHigh: 0.2 };
+export const HOLDERS = {
+  lowTop10: 0.25,
+  highTop10: 0.45,
+  maxFirstBlockBuyers: 20,
+  exactLogs: 8_000,
+  recentLogs: 6_000,
+  maxSampled: 1_500,
+  busyProbe: 300,
+  creatorNote: 0.05,
+  creatorHigh: 0.2,
+  minHoldersForLow: 5,
+  washVolToLiq: 50,
+  washMaxNonPoolShare: 0.001,
+  washMinTransfers: 1000,
+  roundTripMaxBlocks: 3000,
+  roundTripMinWallets: 5,
+};
 export const LIQUIDITY = { lowUsd: 5000, highUsd: 1000 };
 export const SCORE = {
-  weights: { creator: 0.30, holders: 0.25, liquidity: 0.20, contract: 0.15, socials: 0.10 },
+  weights: { creator: 0.25, holders: 0.20, liquidity: 0.15, contract: 0.15, socials: 0.05 },
   points: { low: 10, caution: 50, high: 90 },
   bands: { low: 30, caution: 60 }, // 0-30 low, 31-60 caution, 61-100 high
   minKnown: 3,

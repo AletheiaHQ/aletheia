@@ -1,6 +1,6 @@
 import { Pool } from 'pg';
 import { SCHEMA_SQL } from './schema';
-import type { AppStore, CountRow, CreatorRow, PulseBatch, PulseScan, ScanRow } from '../types';
+import type { AppStore, CountRow, CreatorRow, PulseBatch, PulseBatchResult, PulseScan, ScanRow } from '../types';
 
 export interface QueryResultLike<R = Record<string, unknown>> {
   rows: R[];
@@ -90,10 +90,19 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       );
       return Number(r.rows[0]?.n ?? 0);
     },
+    async autoScansSince(at) {
+      const r = await pool.query<{ n: string | number }>(
+        "SELECT COUNT(*) AS n FROM scans WHERE source = 'auto' AND created_at >= $1",
+        [at],
+      );
+      return Number(r.rows[0]?.n ?? 0);
+    },
     async recent(n) {
+      // B11 + S7: bound to recent 30 days using scans_source_created index, deduplicate by address, skip null scores
+      const cutoff = Date.now() - 30 * 86_400 * 1000;
       const r = await pool.query<{ address: string; symbol: string; score: number | null; band: string | null; at: string | number }>(
-        "SELECT address, symbol, score, band, created_at AS at FROM scans WHERE source = 'user' ORDER BY created_at DESC LIMIT $1",
-        [n],
+        "SELECT address, symbol, score, band, at FROM (SELECT DISTINCT ON (address) address, symbol, score, band, created_at AS at FROM scans WHERE source = 'user' AND score IS NOT NULL AND created_at >= $1 ORDER BY address, created_at DESC) sub ORDER BY at DESC LIMIT $2",
+        [cutoff, n],
       );
       return r.rows.map((x) => ({ address: x.address, symbol: x.symbol, score: x.score, band: x.band, at: Number(x.at) }));
     },
@@ -119,10 +128,20 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         [k, v],
       );
     },
-    async recordPulseBatch(batch: PulseBatch) {
+    async recordPulseBatch(batch: PulseBatch): Promise<PulseBatchResult> {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        // M2 / R2: idempotent inside the transaction — skip if stored last_block is >= batch.lastBlock OR overlaps [fromBlock, lastBlock]
+        const cur = await client.query<{ v: string | number }>(
+          'SELECT v FROM cron_state WHERE k = $1 FOR UPDATE',
+          ['last_block'],
+        );
+        const prevLast = cur.rows[0] ? Number(cur.rows[0].v) : null;
+        if (prevLast !== null && (prevLast >= batch.lastBlock || (batch.fromBlock !== undefined && prevLast >= batch.fromBlock))) {
+          await client.query('COMMIT');
+          return { applied: false, lastBlock: prevLast };
+        }
         for (const c of batch.counts) {
           await client.query(
             'INSERT INTO launch_counts (hour, launchpad, n) VALUES ($1, $2, $3) ON CONFLICT (hour, launchpad) DO UPDATE SET n = launch_counts.n + EXCLUDED.n',
@@ -137,8 +156,14 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
             );
           }
         }
+        for (const ch of batch.creatorHours ?? []) {
+          await client.query(
+            'INSERT INTO creator_hour_counts (hour, creator, n) VALUES ($1, $2, $3) ON CONFLICT (hour, creator) DO UPDATE SET n = creator_hour_counts.n + EXCLUDED.n',
+            [ch.hour, ch.creator, ch.n],
+          );
+        }
         await client.query(
-          'INSERT INTO cron_state (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v',
+          'INSERT INTO cron_state (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = GREATEST(cron_state.v, EXCLUDED.v)',
           ['last_block', batch.lastBlock],
         );
         if (batch.since !== undefined) {
@@ -147,7 +172,17 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
             ['since', batch.since],
           );
         }
+        if (batch.creatorHours !== undefined) {
+          const chSince = batch.since ?? (batch.creatorHours.length ? Math.min(...batch.creatorHours.map((x) => x.hour)) : undefined);
+          if (chSince !== undefined) {
+            await client.query(
+              'INSERT INTO cron_state (k, v) VALUES ($1, $2) ON CONFLICT (k) DO NOTHING',
+              ['creator_hours_since', chSince],
+            );
+          }
+        }
         await client.query('COMMIT');
+        return { applied: true, lastBlock: batch.lastBlock };
       } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
         throw e;
@@ -176,6 +211,36 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       );
       const x = r.rows[0];
       return x ? { creator: x.creator, launchpad: x.launchpad, last_token: x.last_token, n: Number(x.n) } : null;
+    },
+    async farmLaunchesOnDay(day, minLaunches) {
+      const r = await pool.query<{ total: string | number | null }>(
+        'SELECT COALESCE(SUM(total_n), 0) AS total FROM (SELECT creator, SUM(n) AS total_n FROM creator_counts WHERE day = $1 GROUP BY creator HAVING SUM(n) >= $2) sub',
+        [day, minLaunches],
+      );
+      return Number(r.rows[0]?.total ?? 0);
+    },
+    async farmLaunchesSince(sinceHour, minLaunches) {
+      const r = await pool.query<{ total: string | number | null }>(
+        'SELECT COALESCE(SUM(total_n), 0) AS total FROM (SELECT creator, SUM(n) AS total_n FROM creator_hour_counts WHERE hour >= $1 GROUP BY creator HAVING SUM(n) >= $2) sub',
+        [sinceHour, minLaunches],
+      );
+      return Number(r.rows[0]?.total ?? 0);
+    },
+    async creatorCountsSince(sinceHour) {
+      const r = await pool.query<{ creator: string; total_n: string | number }>(
+        'SELECT creator, SUM(n) AS total_n FROM creator_hour_counts WHERE hour >= $1 GROUP BY creator',
+        [sinceHour],
+      );
+      const out = new Map<string, number>();
+      for (const row of r.rows) out.set(row.creator.toLowerCase(), Number(row.total_n));
+      return out;
+    },
+    async creatorHourCountsSince(sinceHour) {
+      const r = await pool.query<{ hour: string | number; creator: string; n: string | number }>(
+        'SELECT hour, creator, n FROM creator_hour_counts WHERE hour >= $1',
+        [sinceHour],
+      );
+      return r.rows.map((row) => ({ hour: Number(row.hour), creator: row.creator.toLowerCase(), n: Number(row.n) }));
     },
 
     async putNonce(nonce, at) {
@@ -209,6 +274,7 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         pool.query('DELETE FROM summaries WHERE created_at < $1', [minSumMs]),
         pool.query('DELETE FROM launch_counts WHERE hour < $1', [minHour]),
         pool.query('DELETE FROM creator_counts WHERE day < $1', [minDay]),
+        pool.query('DELETE FROM creator_hour_counts WHERE hour < $1', [minHour]),
       ]);
     },
     async close() { await pool.end(); },
@@ -222,7 +288,13 @@ export function attachPoolErrorHandler(pool: { on(event: 'error', listener: (err
 }
 
 export async function createPgStore(databaseUrl: string): Promise<AppStore> {
-  const pool = new Pool({ connectionString: databaseUrl, max: 10, connectionTimeoutMillis: 10_000 });
+  const pool = new Pool({
+    connectionString: databaseUrl,
+    max: 10,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 15_000,
+    statement_timeout: 15_000,
+  });
   attachPoolErrorHandler(pool);
   try {
     await pool.query(SCHEMA_SQL);

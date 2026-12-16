@@ -5,6 +5,8 @@ export interface WsLaunch extends Launch {
   score: number | null;
   band: ScanReport['band'];
   scanned: boolean;
+  liquidityUsd?: number | null;
+  quoteLiquidityUsd?: number | null;
 }
 
 export interface WsFreshness {

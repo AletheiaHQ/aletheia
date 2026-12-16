@@ -3,7 +3,10 @@
   <div class="duo">
     <div class="card rv" id="radarCard">
       <div class="rhead"><span class="tag"><span class="dot"></span>LIVE RISK RADAR</span><span>UPDATED <b id="radAgo">—</b></span></div>
-      <p class="radsum" id="radSum">Reading the newest launches…</p>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <p class="radsum" id="radSum" style="margin:0">Reading the newest launches…</p>
+        <button type="button" class="btn ghost" id="radFarmToggle" aria-pressed="true" style="font-size:11px;padding:4px 10px">Hide launch farms</button>
+      </div>
       <div class="radar" id="radarList"></div>
     </div>
     <div class="card rv" style="transition-delay:.1s" id="walletCard">
@@ -32,7 +35,7 @@
       <p class="sub2" style="font-size:15px;margin-top:10px">Type /scan with any Elysium token and get the score right in the chat.</p>
       <div class="tg blur" aria-hidden="true">
         <div class="msg me">/scan 0x7a3c…91fe</div>
-        <div class="msg bot"><b>$MOONRA · 74 HIGH RISK</b><br>Creator: 5 of 6 rugged · Top 10 hold 58%</div>
+        <div class="msg bot"><b>$MOONRA · 74 HIGH RISK</b><br>Creator: 5 of 6 died · Top 10 hold 58%</div>
       </div>
       <div class="lock"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Unlocks at the community milestone</div>
     </div>

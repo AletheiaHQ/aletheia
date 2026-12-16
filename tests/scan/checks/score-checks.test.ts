@@ -9,13 +9,13 @@ const POOL = '0x' + 'e'.repeat(40);
 
 describe('scoreCreator', () => {
   const dead = { token: A(1), liquidityUsd: 120 }, gone = { token: A(2), liquidityUsd: null }, alive = { token: A(3), liquidityUsd: 9000 };
-  it('2 of 3 dead → high', () => expect(scoreCreator([dead, gone, alive])).toMatchObject({ id: 'creator', level: 'high', value: '2 of 3 rugged' }));
-  it('1 dead → caution', () => expect(scoreCreator([dead, alive])).toMatchObject({ level: 'caution', value: '1 of 2 rugged' }));
-  it('none dead → low', () => expect(scoreCreator([alive, alive])).toMatchObject({ level: 'low', value: '0 of 2 rugged' }));
+  it('2 of 3 dead → high', () => expect(scoreCreator([dead, gone, alive])).toMatchObject({ id: 'creator', level: 'high', value: '2 of 3 died' }));
+  it('1 dead → caution', () => expect(scoreCreator([dead, alive])).toMatchObject({ level: 'caution', value: '1 of 2 died' }));
+  it('none dead → low', () => expect(scoreCreator([alive, alive])).toMatchObject({ level: 'low', value: '0 of 2 died' }));
   it('first launch → caution', () => expect(scoreCreator([])).toMatchObject({ level: 'caution', value: 'first launch' }));
-  it('a serial launcher (10+ earlier tokens) is caution even with no rugs, and the evidence says how many', () => {
+  it('a serial launcher (10+ earlier tokens) is caution even with no dead launches, and the evidence says how many', () => {
     const r = scoreCreator(Array(12).fill(alive), 12);
-    expect(r).toMatchObject({ level: 'caution', value: 'serial launcher · 0 of 12 rugged' });
+    expect(r).toMatchObject({ level: 'caution', value: 'serial launcher · 0 of 12 died' });
     expect(r.evidence[0]).toBe('Serial launcher: 12 earlier tokens from this wallet.');
   });
   it('9 clean launches stay low', () => expect(scoreCreator(Array(9).fill(alive), 9).level).toBe('low'));
@@ -144,7 +144,7 @@ describe('bytecode helpers', () => {
 });
 
 describe('scoreSocials', () => {
-  it('none → high', () => expect(scoreSocials({ socials: [], websites: [] })).toMatchObject({ level: 'high', value: 'no socials listed' }));
+  it('none → caution (weak signal under 5% weight)', () => expect(scoreSocials({ socials: [], websites: [] })).toMatchObject({ level: 'caution', value: 'no socials listed' }));
   it('website and social → low', () => expect(scoreSocials({ socials: [{ type: 'twitter', url: 'https://x.com/a' }], websites: [{ url: 'https://a.io' }] })).toMatchObject({ level: 'low', value: 'X · website listed' }));
   it('one missing → caution', () => expect(scoreSocials({ socials: [{ type: 'telegram', url: 'https://t.me/a' }], websites: [] })).toMatchObject({ level: 'caution', value: 'Telegram listed · no website' }));
   it('no pair data → unknown', () => expect(scoreSocials(null).level).toBe('unknown'));

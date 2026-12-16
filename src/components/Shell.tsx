@@ -7,6 +7,7 @@ import { mount as mountLens } from '../widgets/lens';
 import loaderHtml from '../sections/loader.html?raw';
 import { Toasts } from './Toasts';
 import { ConnectModal } from './ConnectModal';
+import { api } from '../api/client';
 import { pagesFor, useSession } from '../wallet/session';
 import { signOut } from '../wallet/connect';
 import { short } from '../lib/address';
@@ -95,6 +96,45 @@ export function Pager() {
   );
 }
 
+/** Calm one-line status banner shown ONLY when RPC or the live engine is slow or paused (7.7.3 & 7.0 step 0 #4). */
+function ChainBanner() {
+  const [msg, setMsg] = useState<string | null>(null);
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return; // not in tests
+    let alive = true;
+    const poll = () => {
+      if (document.hidden) return;
+      api.health().then((h) => {
+        if (!alive) return;
+        if (!h) { setMsg('Live engine is unreachable right now; scans may fall back to browser RPC.'); return; }
+        const age = h.lastTickAgeSec ?? 0;
+        // S1: distinguish database outage from paused chain indexer
+        if (h.db === false) {
+          setMsg('Database temporarily unavailable; live chain scans still work.');
+        } else if (!h.ok || age > 120) {
+          const mins = Math.max(1, Math.round(age / 60));
+          setMsg(`Live data paused · last update ${mins} min ago`);
+        } else if (age > 30) {
+          setMsg(`Elysium indexer is catching up (${age} s behind); live feed may lag.`);
+        } else if (typeof h.rpcLatencyMs === 'number' && h.rpcLatencyMs > 2000) {
+          setMsg('Elysium RPC is slow right now; results may take longer.');
+        } else {
+          setMsg(null);
+        }
+      }).catch(() => {});
+    };
+    poll();
+    const id = window.setInterval(poll, 30_000);
+    return () => { alive = false; window.clearInterval(id); };
+  }, []);
+  if (!msg) return null;
+  return (
+    <div className="chain-banner" role="status" style={{ background: '#141418', borderBottom: '1px solid #ffffff1a', color: '#ffc96b', fontFamily: 'var(--mono)', fontSize: 12, padding: '7px 16px', textAlign: 'center', position: 'relative', zIndex: 9 }}>
+      {msg}
+    </div>
+  );
+}
+
 export function Shell({ children }: { children: ReactNode }) {
   const PAGES = usePages();
   const block = useBlock();
@@ -143,6 +183,7 @@ export function Shell({ children }: { children: ReactNode }) {
       <div className="grain" />
       <div className={'loader-wrap' + (loaded ? ' done' : '')} dangerouslySetInnerHTML={{ __html: loaded ? loaderHtml.replace('class="loader"', 'class="loader done"') : loaderHtml }} />
       <Nav block={block} />
+      <ChainBanner />
       <main key={pathname}>{children}</main>
       <Pager />
       <Footer />

@@ -78,7 +78,7 @@ export function storageAddress(word: string | null | undefined): string | null {
   return /^0x0{40}$/.test(addr) ? null : addr;
 }
 
-export type PoolHook = { kind: 'none' } | { kind: 'known'; launchpad: string } | { kind: 'custom'; address: string; dynamicFee: boolean };
+export type PoolHook = { kind: 'none' } | { kind: 'known'; launchpad: string; dynamicFee?: boolean } | { kind: 'custom'; address: string; dynamicFee: boolean };
 export interface UpgradeableProxy { kind: 'eip1967' | 'beacon'; target: string; admin?: string | null }
 
 export function scoreContract(input: {
@@ -91,7 +91,15 @@ export function scoreContract(input: {
   const r = scoreCode(input);
   const p = input.pool;
   if (!p || r.level === 'unknown') return r;
-  if (p.kind === 'known') { r.evidence.push(`Pool hook: ${p.launchpad}'s own hook.`); return r; }
+  if (p.kind === 'known') {
+    r.evidence.push(`Pool hook: ${p.launchpad}'s own hook.`);
+    if (p.dynamicFee) {
+      // B17: surface dynamic fee even on known launchpad hooks (e.g. $MONTRA)
+      if (!r.value.includes('dynamic fee')) r.value = `${r.value} · dynamic fee`;
+      r.evidence.push('Pool uses a dynamic fee (0x800000): the hook can adjust swap fees per trade.');
+    }
+    return r;
+  }
   if (p.kind === 'none') { r.evidence.push('The pool has no hook.'); return r; }
   r.evidence.push(`The pool trades through a custom hook (${short(p.address)})${p.dynamicFee ? ' with a dynamic fee' : ''}: it can take a fee on every swap. Its rules are not checked.`);
   if (r.level === 'low') {
@@ -111,7 +119,7 @@ function scoreCode(input: {
   upgradeable?: UpgradeableProxy | null;
 }): CheckResult {
   if (input.codeHashMatchesStandard === true) return { id: 'contract', level: 'low', value: 'standard launchpad token', evidence: ["Same code as the launchpad's standard token."] };
-  if (input.selectors === null) return { id: 'contract', level: 'unknown', value: 'code unreadable right now', evidence: [] };
+  if (input.selectors === null) return { id: 'contract', level: 'unknown', value: 'code unreadable right now', evidence: [], incomplete: true };
   const risky = input.selectors.filter((s) => RISKY_SELECTORS[s]).map((s) => RISKY_SELECTORS[s]);
   const evidence = ['Custom token code (not the launchpad standard).'];
   const up = input.upgradeable ?? null;
@@ -143,7 +151,7 @@ function poolOf(token: TokenInfo): PoolHook | undefined {
   if (token.hook === null) return { kind: 'none' };
   const hook = token.hook.toLowerCase();
   const lp = Object.values(LAUNCHPADS).find((l) => l.hook === hook);
-  return lp ? { kind: 'known', launchpad: lp.name } : { kind: 'custom', address: hook, dynamicFee: !!token.dynamicFee };
+  return lp ? { kind: 'known', launchpad: lp.name, dynamicFee: !!token.dynamicFee } : { kind: 'custom', address: hook, dynamicFee: !!token.dynamicFee };
 }
 
 export async function runContract(token: TokenInfo): Promise<CheckResult> {

@@ -8,6 +8,7 @@ export interface AskFacts {
   score: number | null;
   band: string | null;
   checks: { id: CheckId; level: Level; value: string; evidence: string[] }[];
+  creatorMeta?: { totalEarlier: number; diedCount: number; checkedCount?: number; launches24h?: number; launchFarm?: boolean; medianLifeMin?: number | null };
   holders?: { top: { address: string; pct: number }[]; poolPct: number | null; burnPct?: number | null; firstBlockBuyers: number; fromCreator: number };
 }
 
@@ -21,6 +22,7 @@ export function factsFrom(r: ScanReport): AskFacts | null {
   if (!r.token) return null;
   const t = r.token;
   const h = r.checks.find((c) => c.id === 'holders') as (ScanReport['checks'][number] & { holders?: { address: string; share: number }[]; poolShare?: number; burnShare?: number; firstBlockBuyers?: string[]; fromCreator?: string[] }) | undefined;
+  const cr = r.checks.find((c) => c.id === 'creator') as (ScanReport['checks'][number] & { totalEarlier?: number; diedCount?: number; checkedCount?: number; launches24h?: number; launchFarm?: boolean; medianLifeMin?: number | null }) | undefined;
   return {
     token: { address: t.address, name: cut(t.name, 40), symbol: cut(t.symbol, 32), launchpad: t.launchpad, createdBlock: t.createdBlock, creator: t.creator ?? null },
     score: r.score, band: r.band,
@@ -28,6 +30,14 @@ export function factsFrom(r: ScanReport): AskFacts | null {
       const c = r.checks.find((x) => x.id === id)!;
       return { id, level: c.level, value: cut(c.value, LIMITS.value), evidence: summaryFirst(c.evidence).slice(0, LIMITS.evidence).map((e) => cut(e, LIMITS.evidenceLen)) };
     }),
+    ...(cr && typeof cr.totalEarlier === 'number' && typeof cr.diedCount === 'number' ? { creatorMeta: {
+      totalEarlier: cr.totalEarlier,
+      diedCount: cr.diedCount,
+      ...(typeof cr.checkedCount === 'number' ? { checkedCount: cr.checkedCount } : {}),
+      ...(typeof cr.launches24h === 'number' ? { launches24h: cr.launches24h } : {}),
+      ...(typeof cr.launchFarm === 'boolean' ? { launchFarm: cr.launchFarm } : {}),
+      ...(cr.medianLifeMin !== undefined ? { medianLifeMin: cr.medianLifeMin } : {}),
+    } } : {}),
     ...(h?.holders ? { holders: {
       top: h.holders.slice(0, LIMITS.top).map((x) => ({ address: x.address, pct: Math.round(x.share * 10000) / 100 })),
       poolPct: typeof h.poolShare === 'number' ? Math.round(h.poolShare * 1000) / 10 : null,
@@ -66,13 +76,25 @@ export function factsText(f: AskFacts): string {
   }
   for (const c of f.checks) {
     lines.push(`${NAME[c.id]}: ${c.level.toUpperCase()} - ${c.value}.`);
-    // spell the creator's record out in words, so the model never has to count the token lines itself
-    const m = c.id === 'creator' ? /(\d+) of (\d+) rugged/.exec(c.value) : null;
-    if (m) {
-      const [, dead, known] = m.map(Number);
-      const all = Number(/(\d+)(?: or more)? earlier tokens from this wallet/.exec(c.evidence.join(' '))?.[1] ?? /· (\d+) launches/.exec(c.value)?.[1] ?? known);
-      const more = /or more earlier tokens/.test(c.evidence.join(' ')) ? ' or more' : '';
-      lines.push(`  * In words: the creator launched ${all}${more} earlier token${all === 1 ? '' : 's'}${all > known ? ` (${all - known} without liquidity data, not counted)` : ''}; of the ${known} with data, ${dead} lost their liquidity (rugged) and ${known - dead} are still trading.`);
+    // M6: spell the creator's record out in words from structured counts (or fallback regex) so the AI never counts manually
+    if (c.id === 'creator') {
+      if (f.creatorMeta) {
+        const cm = f.creatorMeta;
+        const allFmt = cm.totalEarlier.toLocaleString('en-US');
+        const checked = cm.checkedCount ?? cm.totalEarlier;
+        const farmBit = cm.launchFarm && cm.launches24h ? ` (${cm.launches24h} launches in the last 24 hours — flagged as a launch farm)` : '';
+        const sliceBit = cm.totalEarlier > checked ? `of the newest ${checked} checked on chain, ${cm.diedCount} died` : `${cm.diedCount} of ${checked} died`;
+        const lifeBit = cm.medianLifeMin ? ` with a median lifetime of ${cm.medianLifeMin} minutes` : '';
+        lines.push(`  * In words: the creator launched ${allFmt} earlier token${cm.totalEarlier === 1 ? '' : 's'}${farmBit}; ${sliceBit}${lifeBit}.`);
+      } else {
+        const m = /(\d+) of (\d+) (?:died|rugged)/.exec(c.value);
+        if (m) {
+          const [, dead, known] = m.map(Number);
+          const all = Number(/(\d[\d,]*)(?: or more)? earlier tokens from this wallet/.exec(c.evidence.join(' '))?.[1]?.replace(/,/g, '') ?? /· (\d+) launches/.exec(c.value)?.[1] ?? known);
+          const more = /or more earlier tokens/.test(c.evidence.join(' ')) ? ' or more' : '';
+          lines.push(`  * In words: the creator launched ${all.toLocaleString('en-US')}${more} earlier token${all === 1 ? '' : 's'}${all > known ? ` (${all - known} without liquidity data, not counted)` : ''}; of the ${known} with data, ${dead} died and ${known - dead} are still trading.`);
+        }
+      }
     }
     for (const e of c.evidence) lines.push(`  * ${e}`);
   }

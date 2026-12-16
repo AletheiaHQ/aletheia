@@ -70,7 +70,7 @@ describe('scanToken', () => {
     expect(r.checks.map((c) => c.id)).toEqual(['creator', 'holders', 'liquidity', 'contract', 'socials']);
     expect(seen.sort()).toEqual(['contract', 'creator', 'holders', 'liquidity', 'socials']);
     expect(r.token).toMatchObject({ symbol: 'MOONRA', launchpad: 'montra', createdBlock: 5 });
-    expect(r.score).toBe(34); expect(r.band).toBe('caution');
+    expect(r.score).toBe(35); expect(r.band).toBe('caution');
   });
   it('a check that never resolves becomes unknown after 15 s', async () => {
     vi.useFakeTimers();

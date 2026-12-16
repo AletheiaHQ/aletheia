@@ -15,27 +15,86 @@ export class RpcError extends Error {
  * The engine (server) may raise maxInFlight and set callUrl: a keyed endpoint for everything except eth_getLogs
  * (free keyed plans cap log ranges). A failed call retries on the public url. Tests shorten retryBaseMs.
  */
-export const rpcConfig: { url: string; callUrl: string | null; maxInFlight: number; retryBaseMs: number; retries: number } =
-  { url: RPC_URL, callUrl: null, maxInFlight: 4, retryBaseMs: 400, retries: 5 };
+export const rpcConfig: {
+  url: string;
+  callUrl: string | null;
+  maxInFlight: number;
+  retryBaseMs: number;
+  retries: number;
+  slotWaitMs: number;
+} = { url: RPC_URL, callUrl: null, maxInFlight: 4, retryBaseMs: 400, retries: 5, slotWaitMs: 15_000 };
+
 let inFlight = 0;
-const queue: (() => void)[] = [];
-async function slot(): Promise<() => void> {
-  if (inFlight >= rpcConfig.maxInFlight) await new Promise<void>((r) => queue.push(r));
+interface Waiter { resolve: () => void; timer: ReturnType<typeof setTimeout> }
+const queue: Waiter[] = [];
+const recentLatencies: number[] = [];
+
+export function rpcStats(): { inFlight: number; queued: number; maxInFlight: number } {
+  return { inFlight, queued: queue.length, maxInFlight: rpcConfig.maxInFlight };
+}
+
+export function rpcLatencyMs(): number | null {
+  if (!recentLatencies.length) return null;
+  const sorted = [...recentLatencies].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function recordLatency(ms: number) {
+  recentLatencies.push(ms);
+  if (recentLatencies.length > 25) recentLatencies.shift();
+}
+
+async function slot(waitMs = rpcConfig.slotWaitMs, signal?: AbortSignal): Promise<() => void> {
+  if (inFlight >= rpcConfig.maxInFlight) {
+    if (signal?.aborted) throw new RpcError('rpc aborted while waiting for slot', 'timeout');
+    await new Promise<void>((resolve, reject) => {
+      const w: Waiter = {
+        resolve: () => {
+          clearTimeout(w.timer);
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        timer: setTimeout(() => {
+          const i = queue.indexOf(w);
+          if (i >= 0) queue.splice(i, 1);
+          signal?.removeEventListener('abort', onAbort);
+          reject(new RpcError('rpc slot wait timed out', 'timeout'));
+        }, waitMs),
+      };
+      const onAbort = () => {
+        const i = queue.indexOf(w);
+        if (i >= 0) queue.splice(i, 1);
+        clearTimeout(w.timer);
+        reject(new RpcError('rpc aborted while waiting for slot', 'timeout'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      queue.push(w);
+    });
+  }
   inFlight++;
-  return () => { inFlight--; queue.shift()?.(); };
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    inFlight = Math.max(0, inFlight - 1);
+    queue.shift()?.resolve();
+  };
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Worth another try: rate limit, server error, network blip. Not a revert, not a bad range, not a timeout. */
 const retryable = (e: unknown) => e instanceof RpcError && (e.code === 'network' || (e.code === 'http' && /HTTP (429|5\d\d)/.test(e.message)));
 
-export async function rpc<T>(method: string, params: unknown[], opts: { timeoutMs?: number; signal?: AbortSignal; retries?: number } = {}): Promise<T> {
+export async function rpc<T>(method: string, params: unknown[], opts: { timeoutMs?: number; signal?: AbortSignal; retries?: number; slotWaitMs?: number } = {}): Promise<T> {
   const retries = opts.retries ?? rpcConfig.retries;
   for (let attempt = 0; ; attempt++) {
-    const release = await slot();
+    const release = await slot(opts.slotWaitMs ?? rpcConfig.slotWaitMs, opts.signal);
     // first try on the keyed endpoint (if any, and not for logs); every retry goes to the public one
     const keyed = attempt === 0 && !!rpcConfig.callUrl && method !== 'eth_getLogs';
+    const t0 = Date.now();
     try {
-      return await rpcOnce<T>(keyed ? rpcConfig.callUrl! : rpcConfig.url, method, params, opts);
+      const out = await rpcOnce<T>(keyed ? rpcConfig.callUrl! : rpcConfig.url, method, params, opts);
+      recordLatency(Date.now() - t0);
+      return out;
     } catch (e) {
       // a keyed endpoint failing for any reason but a real revert: try the public one straight away
       if (keyed && !(e instanceof RpcError && /revert/i.test(e.message)) && !opts.signal?.aborted) continue;
@@ -49,26 +108,73 @@ export async function rpc<T>(method: string, params: unknown[], opts: { timeoutM
 
 let nextId = 1;
 async function rpcOnce<T>(url: string, method: string, params: unknown[], opts: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? 8000;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 8000);
-  const onOuter = () => ctrl.abort();
-  opts.signal?.addEventListener('abort', onOuter);
-  try {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onOuter: (() => void) | undefined;
+
+  const hardTimeout = new Promise<never>((_res, rej) => {
+    const fail = () => {
+      ctrl.abort();
+      rej(new RpcError(`${method} timed out`, 'timeout'));
+    };
+    timer = setTimeout(fail, timeoutMs);
+    onOuter = fail;
+    if (opts.signal?.aborted) fail();
+    else opts.signal?.addEventListener('abort', fail, { once: true });
+  });
+
+  const work = (async (): Promise<T> => {
     let res: Response;
     try {
-      res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }), signal: ctrl.signal });
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
+        signal: ctrl.signal,
+      });
     } catch (e) {
       if (ctrl.signal.aborted) throw new RpcError(`${method} timed out`, 'timeout');
       throw new RpcError(`${method} failed: ${(e as Error).message}`, 'network');
     }
     if (!res.ok) throw new RpcError(`${method} HTTP ${res.status}`, 'http');
-    const body = await res.json() as { result?: T; error?: { code: number; message: string } };
+    let body: { result?: T; error?: { code: number; message: string } };
+    try {
+      body = (await res.json()) as { result?: T; error?: { code: number; message: string } };
+    } catch (e) {
+      if (ctrl.signal.aborted) throw new RpcError(`${method} timed out`, 'timeout');
+      throw new RpcError(`${method} invalid response: ${(e as Error).message}`, 'network');
+    }
     if (body.error) throw new RpcError(body.error.message, body.error.code);
     return body.result as T;
+  })();
+
+  try {
+    return await Promise.race([work, hardTimeout]);
   } finally {
     clearTimeout(timer);
-    opts.signal?.removeEventListener('abort', onOuter);
+    if (onOuter) opts.signal?.removeEventListener('abort', onOuter);
+    work.catch(() => {});
   }
+}
+
+const blockTsCache = new Map<number, number>();
+export async function blockTimestamp(blockNum: number): Promise<number> {
+  const hit = blockTsCache.get(blockNum);
+  if (hit !== undefined) return hit;
+  const b = await rpc<{ timestamp: string } | null>('eth_getBlockByNumber', ['0x' + blockNum.toString(16), false]);
+  if (!b?.timestamp) throw new RpcError(`block ${blockNum} missing timestamp`, 'network');
+  const ts = parseInt(b.timestamp, 16);
+  if (blockTsCache.size > 5_000) blockTsCache.clear();
+  blockTsCache.set(blockNum, ts);
+  return ts;
+}
+
+/** Linear timestamp interpolation using real timestamps at both ends of a block range (never a fixed block time). */
+export function interpolateBlockTs(block: number, fromBlock: number, fromTs: number, toBlock: number, toTs: number): number {
+  if (toBlock <= fromBlock) return toTs;
+  const frac = (block - fromBlock) / (toBlock - fromBlock);
+  return Math.round(fromTs + frac * (toTs - fromTs));
 }
 
 const hex = (n: number) => '0x' + n.toString(16);

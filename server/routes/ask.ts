@@ -1,6 +1,8 @@
 import { factsFrom } from '../../src/lib/askFacts';
 import { CHECK_IDS, type CheckId } from '../../src/lib/types';
+import { reportContentHash } from '../../src/scan/score';
 import { TIER_LIMITS } from '../../src/wallet/tier';
+import { isReportComplete } from '../engine/cache';
 import { buildAskPrompt, offTopic } from '../prompt';
 import { COOKIE, cookieOf, readSession } from '../session';
 import { BadRequest, extractTokenAddress, readJson } from '../validate';
@@ -45,12 +47,16 @@ export async function handleAsk(req: Request, method: string, path: string, ctx:
   let addr: string;
   let q: string;
   let h: { q: string; a: string }[];
+  let clientHash: string | null = null;
   try {
     const b = await readJson(req, 16 * 1024);
     addr = extractTokenAddress(b);
     q = typeof b.question === 'string' ? b.question.trim() : '';
     if (q.length < 1 || q.length > 200) throw new BadRequest('question must be 1-200 characters');
     h = parseHistory(b.history);
+    if (typeof b.reportHash === 'string' && /^[0-9a-f]{8,64}$/i.test(b.reportHash.trim())) {
+      clientHash = b.reportHash.trim().toLowerCase();
+    }
   } catch (e) {
     return handleParseError(e) ?? json({ error: 'bad_request' }, 400);
   }
@@ -75,9 +81,21 @@ export async function handleAsk(req: Request, method: string, path: string, ctx:
     const id = sess ? 'w:' + sess.wallet : ipId;
     const limit = sess ? TIER_LIMITS[liveTier].asks : ASK_LIMIT;
 
-    // Resolve server-authoritative scan report before reserving quota
-    const report = ctx.cache.get(addr) ?? (await ctx.scan(addr));
-    if (!report || !report.token || report.error) return json({ busy: true });
+    // Resolve server-authoritative complete scan report before reserving quota (B1 / B2 / S4)
+    let report = ctx.cache.get(addr) ?? (await ctx.scan(addr));
+    if (!report || !report.token || !isReportComplete(report)) return json({ busy: true });
+    let serverHash = report.reportHash ?? reportContentHash(report);
+    if (clientHash && serverHash !== clientHash) {
+      const refreshed = await ctx.scan(addr, { fresh: true }).catch(() => null);
+      if (refreshed && refreshed.token && isReportComplete(refreshed)) {
+        report = refreshed;
+        serverHash = report.reportHash ?? reportContentHash(report);
+      }
+      // S4: if the authoritative report still differs from what the visitor is viewing, tell the client so it updates the screen instead of answering from another report
+      if (serverHash !== clientHash) {
+        return json({ updated: true, report, reportHash: serverHash }, 409);
+      }
+    }
     const facts = factsFrom(report);
     if (!facts) return json({ busy: true });
 
@@ -133,7 +151,8 @@ export async function handleAsk(req: Request, method: string, path: string, ctx:
           const freeAllowed = await ctx.store.takeOffTopic(ipId, day, OFF_TOPIC_DAILY_MAX).catch(() => false);
           if (freeAllowed) {
             await ctx.store.uncountAsk(id, day).catch(() => {});
-            left = Math.max(0, limit - (slot.used - 1));
+            const actualUsed = await ctx.store.asksToday(id, day).catch(() => Math.max(0, slot.used - 1));
+            left = Math.max(0, limit - actualUsed);
           }
         }
         safeEnqueue(ctrl, {

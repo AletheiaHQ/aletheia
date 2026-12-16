@@ -6,7 +6,7 @@ export const rnd = (i, s) => { const x = Math.sin(i * 127.1 + s * 311.7) * 43758
 export const latLng = (v) => { const lat = 90 - Math.acos(v.y) * 180 / Math.PI, th = Math.atan2(v.z, v.x), lng = ((90 - th * 180 / Math.PI) + 540) % 360 - 180; return [lat, lng]; };
 /** Example tokens for the labelled "Example" animations (hero card cycle until the live scan lands, five-truths stage). */
 export const TOKENS = [
-  { name: '$MOONRA', addr: '0x7a3c…91fe', pad: 'MONTRA', score: 74, lvl: 'HIGH RISK', c: RISK.high, rows: [['Creator', '5 of 6 rugged', 'high'], ['Holders', 'top 10 · 58%', 'high'], ['Liquidity', 'locked', 'low'], ['Contract', 'no mint · no tax', 'low'], ['Socials', 'X made 2 days ago', 'mid']] },
+  { name: '$MOONRA', addr: '0x7a3c…91fe', pad: 'MONTRA', score: 74, lvl: 'HIGH RISK', c: RISK.high, rows: [['Creator', '5 of 6 died', 'high'], ['Holders', 'top 10 · 58%', 'high'], ['Liquidity', 'locked', 'low'], ['Contract', 'no mint · no tax', 'low'], ['Socials', 'X made 2 days ago', 'mid']] },
   { name: '$ORBIT', addr: '0x51e0…a0c3', pad: 'ASCEND', score: 21, lvl: 'LOW RISK', c: RISK.low, rows: [['Creator', 'first launch', 'mid'], ['Holders', 'top 10 · 19%', 'low'], ['Liquidity', 'locked', 'low'], ['Contract', 'no owner powers', 'low'], ['Socials', '8 months old', 'low']] },
   { name: '$KITTO', addr: '0x2b9f…9e72', pad: 'ELEOS', score: 51, lvl: 'CAUTION', c: RISK.mid, rows: [['Creator', '2 launches · 1 dead', 'mid'], ['Holders', 'top 10 · 41%', 'mid'], ['Liquidity', 'locked', 'low'], ['Contract', 'owner can pause', 'high'], ['Socials', 'active community', 'low']] },
 ];

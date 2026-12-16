@@ -75,6 +75,14 @@ CREATE TABLE IF NOT EXISTS creator_counts (
 );
 CREATE INDEX IF NOT EXISTS creator_counts_day_n ON creator_counts(day, n DESC);
 
+CREATE TABLE IF NOT EXISTS creator_hour_counts (
+  hour BIGINT NOT NULL,
+  creator TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  PRIMARY KEY (hour, creator)
+);
+CREATE INDEX IF NOT EXISTS creator_hour_counts_hour ON creator_hour_counts(hour);
+
 CREATE TABLE IF NOT EXISTS cron_state (
   k TEXT PRIMARY KEY,
   v BIGINT NOT NULL

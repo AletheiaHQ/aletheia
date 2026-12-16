@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { useWatchlist, watchStore, type WatchItem } from '../watch/watchlist';
+import { useCreatorWatchlist, useWatchlist, watchStore, type WatchItem } from '../watch/watchlist';
 import { startAlerts, type Alert, type Snap } from '../watch/alerts';
 import { radar } from '../scan/radar';
 import { dexPairs } from '../chain/dex';
 import { ethCall } from '../chain/rpc';
-import { isAddress, normalise, pad32 } from '../lib/address';
+import { isAddress, normalise, pad32, short } from '../lib/address';
 import { useSession } from '../wallet/session';
 import { tierLimits } from '../wallet/tier';
 import type { ScanReport } from '../lib/types';
@@ -28,8 +28,11 @@ async function snapshot(t: string): Promise<Snap | null> {
   const r = await radar().request(t); // a fresh scan at most every 10 minutes (radar cache)
   if (!r.token) return null;
   watchStore().record(t, point(r));
-  const pairs = await dexPairs(t).catch(() => []);
-  const liq = pairs.find((p) => p.liquidityUsd !== null)?.liquidityUsd ?? null;
+  let liq = r.token.twoSidedLiquidityUsd ?? r.token.quoteLiquidityUsd ?? null;
+  if (liq === null) {
+    const pairs = await dexPairs(t).catch(() => []);
+    liq = pairs.find((p) => p.liquidityUsd !== null)?.liquidityUsd ?? null;
+  }
   let creatorBalance: bigint | null = null, supply: bigint | null = null;
   if (r.token.creator) {
     try {
@@ -40,11 +43,12 @@ async function snapshot(t: string): Promise<Snap | null> {
   return { liquidityUsd: liq, band: r.band, creatorBalance, supply };
 }
 
-/** The watchlist card in Elysium Pulse. Saved on this device; alerts are a holder perk. */
+/** The watchlist card in Elysium Pulse. Saved on this device; alerts are free for every visitor. */
 export function Watchlist() {
-  const { tier, launched } = useSession();
+  const { tier } = useSession();
   const lim = tierLimits(tier);
   const wl = useWatchlist(lim.watch);
+  const cwl = useCreatorWatchlist();
   const [text, setText] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -56,13 +60,13 @@ export function Watchlist() {
     for (const it of watchStore().items) radar().request(it.address).then((r) => { if (r.token) watchStore().record(it.address, point(r)); }).catch(() => {});
   }, []);
 
+  // Watchlist alerts are free for every visitor (stored locally in localStorage).
   useEffect(() => {
-    if (!lim.alerts) return;
     return startAlerts(() => items.current.map((i) => i.address), snapshot, (t, a) => {
       const sym = items.current.find((i) => i.address === t)?.symbol ?? t.slice(0, 8);
       setAlerts((l) => [{ t, sym, a, at: Date.now() }, ...l].slice(0, 3));
     });
-  }, [lim.alerts]);
+  }, []);
 
   async function add(e: FormEvent) {
     e.preventDefault();
@@ -102,13 +106,24 @@ export function Watchlist() {
         <button className="btn ghost" type="submit" disabled={busy || !text.trim()}>Watch</button>
       </form>
       {msg && <p className="cnote">{msg}</p>}
-      {lim.alerts && (
-        <div className="alerts">
-          {alerts.length === 0 && <p className="cnote">Alerts appear here while the site is open: liquidity down 30% or more, a risk band change, or the creator selling 1% of supply.</p>}
-          {alerts.map((x) => <div key={x.at} className="al" style={{ ['--c' as string]: TONE[x.a.tone] }}><i /><span><b>${x.sym}</b> · {x.a.text}</span><small>{new Date(x.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small></div>)}
+      <div className="alerts">
+        {alerts.length === 0 && <p className="cnote">Alerts appear here while the site is open: liquidity down 30% or more, a risk band change, or the creator selling 1% of supply.</p>}
+        {alerts.map((x) => <div key={x.at} className="al" style={{ ['--c' as string]: TONE[x.a.tone] }}><i /><span><b>${x.sym}</b> · {x.a.text}</span><small>{new Date(x.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small></div>)}
+      </div>
+      {cwl.items.length > 0 && (
+        <div className="wl" style={{ marginTop: 10 }}>
+          <p className="cnote" style={{ marginBottom: 4 }}>Watched creators ({cwl.items.length} of {cwl.max}) — alerts fire as soon as they launch:</p>
+          {cwl.items.map((c) => (
+            <div key={c.address} className="wlr">
+              <Link to={'/intel?creator=' + c.address}><code>{short(c.address)}</code></Link>
+              <span className="cnote" style={{ margin: 0 }}>{c.label ? `from $${c.label}` : 'creator'}</span>
+              <span className="wlact">
+                <button type="button" className="wlx" aria-label={'Unwatch creator ' + short(c.address)} onClick={() => cwl.remove(c.address)}>×</button>
+              </span>
+            </div>
+          ))}
         </div>
       )}
-      {!lim.alerts && launched && <p className="cnote">Alerts unlock for holders.</p>}
       <p className="wfoot">{wl.saved ? 'Saved on this device. Scores refresh when you open this page.' : 'Not saved on this device (private window). The list lasts until you close the tab.'}</p>
     </div>
   );

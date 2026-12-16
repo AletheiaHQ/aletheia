@@ -1,9 +1,16 @@
-import type { Band, CheckId, CheckResult } from '../lib/types';
+import type { Band, CheckId, CheckResult, ScanReport } from '../lib/types';
 import { SCORE } from './config';
 
 export const bandOf = (s: number): Band => (s <= SCORE.bands.low ? 'low' : s <= SCORE.bands.caution ? 'caution' : 'high');
 
 const CRITICAL_CHECKS = new Set<CheckId>(['creator', 'holders', 'liquidity', 'contract']);
+const CHECK_LABEL: Record<CheckId, string> = {
+  creator: 'creator',
+  holders: 'holders',
+  liquidity: 'liquidity',
+  contract: 'contract',
+  socials: 'socials',
+};
 
 /** Weighted points of the known checks, renormalised, with deterministic risk floors; null with fewer than 3 known checks. */
 export function score(checks: CheckResult[]): { score: number | null; band: Band | null } {
@@ -26,4 +33,45 @@ export function score(checks: CheckResult[]): { score: number | null; band: Band
   if (criticalHighs >= 2) floor = Math.max(floor, SCORE.floors.twoCriticalHigh);
   const s = Math.max(Math.round(sum / w), floor);
   return { score: s, band: bandOf(s) };
+}
+
+/** Top 2 checks that pushed the risk score most (7.7.2: "Why this score" line). */
+export function whyScore(checks: CheckResult[]): string[] {
+  const ranked = checks
+    .filter((c) => c.level !== 'unknown')
+    .map((c) => ({
+      c,
+      pts: SCORE.points[c.level as Band],
+      impact: SCORE.weights[c.id] * SCORE.points[c.level as Band],
+    }))
+    .sort((a, b) => b.pts - a.pts || b.impact - a.impact);
+
+  const drivers = ranked.filter((x) => x.c.level === 'high' || x.c.level === 'caution').slice(0, 2);
+  const picked = drivers.length ? drivers : ranked.slice(0, 2);
+  return picked.map(({ c }) => `${CHECK_LABEL[c.id]}: ${c.value}`);
+}
+
+/** Canonical completeness check (M3 / B1): true iff the report had no transport/read failures. */
+export function isReportComplete(r: Pick<ScanReport, 'error' | 'token' | 'checks'>): boolean {
+  if (r.error) return false;
+  if (!r.token) return true;
+  return !r.checks.some((c) => c.incomplete === true);
+}
+
+/** Stable content hash (FNV-1a 64-bit hex) over the report's core facts, used to bind AI/Ask/OG to the exact on-screen report (B2 / E0.2). */
+export function reportContentHash(r: Pick<ScanReport, 'token' | 'checks' | 'score' | 'band'>): string {
+  const canonical = JSON.stringify({
+    a: r.token?.address?.toLowerCase() ?? null,
+    s: r.score,
+    b: r.band,
+    c: r.checks.map((c) => [c.id, c.level, c.value]),
+  });
+  let h1 = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < canonical.length; i++) {
+    h1 ^= BigInt(canonical.charCodeAt(i));
+    h1 = (h1 * prime) & mask;
+  }
+  return h1.toString(16).padStart(16, '0');
 }

@@ -5,6 +5,7 @@ import { AskPane } from '../components/AskPane';
 import { TokenFacts } from '../components/TokenFacts';
 import { api } from '../api/client';
 import { scanToken } from '../scan/scanToken';
+import { isReportComplete } from '../scan/score';
 import { radar } from '../scan/radar';
 import { creatorDossier, type Dossier } from '../intel/dossier';
 import { holderGraph, BOX } from '../intel/holderMap';
@@ -17,6 +18,7 @@ import type { HoldersResult } from '../scan/checks/holders';
 import type { Level, ScanReport } from '../lib/types';
 import { useSession } from '../wallet/session';
 import { tierLimits } from '../wallet/tier';
+import { useCreatorWatchlist } from '../watch/watchlist';
 
 /** Tool limits follow the visitor's tier; everyone is a Scout before launch. */
 function useLimits() {
@@ -32,18 +34,19 @@ async function getReport(address: string): Promise<ScanReport | 'own'> {
   const hit = radar().get(address); if (hit) return hit;
   const fromSrv = await api.scan(address);
   if (fromSrv?.ownToken) return 'own';
-  if (fromSrv?.report) { radar().put(address, fromSrv.report); return fromSrv.report; }
+  if (fromSrv?.report && isReportComplete(fromSrv.report)) { radar().put(address, fromSrv.report); return fromSrv.report; }
   const r = await scanToken(address); radar().put(address, r); return r;
 }
 
-function useReport(address: string | null) {
+function useReport(address: string | null): [ScanReport | 'own' | null, (r: ScanReport) => void] {
   const [r, setR] = useState<ScanReport | 'own' | null>(null);
   useEffect(() => { let alive = true; setR(null); if (address) getReport(address).then((x) => alive && setR(x)); return () => { alive = false; }; }, [address]);
-  return r;
+  return [r, (next: ScanReport) => { if (next.token) radar().put(next.token.address, next); setR(next); }];
 }
 
 function DossierPane({ report }: { report: ScanReport }) {
   const LIMITS = useLimits();
+  const cwl = useCreatorWatchlist();
   const [d, setD] = useState<Dossier | null | 'none' | 'error'>(null);
   const t = report.token!;
   useEffect(() => {
@@ -58,7 +61,7 @@ function DossierPane({ report }: { report: ScanReport }) {
   if (d === null) return <p className="intel-wait">Reading every launch by this creator…</p>;
   if (d === 'error') return <p className="intel-wait">Elysium is not answering right now. Try again in a moment.</p>;
   if (d === 'none') return <p className="intel-wait">This token was not launched through Montra, Ascend or Eleos, so its creator's history cannot be read.</p>;
-  const OUT = { rugged: ['high', 'RUGGED'], live: ['low', 'TRADING'], 'no pool': ['high', 'NO POOL'], unknown: ['', 'NO DATA'] } as const;
+  const OUT = { died: ['high', 'DIED'], live: ['low', 'TRADING'], 'no pool': ['high', 'NO POOL'], unknown: ['', 'NO DATA'] } as const;
   return (
     <div className="dos">
       <div>
@@ -66,12 +69,23 @@ function DossierPane({ report }: { report: ScanReport }) {
         {d.labels.length > 0 && <div className="dtags">{d.labels.map((l) => <span key={l} className={'dtag' + (l === 'FIRST LAUNCH' ? ' y' : '')}>{l}</span>)}</div>}
         <div className="dstats">
           <div><b>{d.counts.total}</b><span>LAUNCHES SHOWN</span></div>
-          <div><b style={{ color: 'var(--c1)' }}>{d.counts.rugged}</b><span>RUGGED</span></div>
+          <div><b style={{ color: 'var(--c1)' }}>{d.counts.died}</b><span>DIED</span></div>
           <div><b style={{ color: 'var(--c3)' }}>{d.counts.live}</b><span>STILL TRADING</span></div>
           <div><b style={{ color: 'var(--faint)' }}>{d.counts.unknown}</b><span>NO DATA</span></div>
         </div>
         <p className="pattern"><b>Pattern.</b> {d.pattern}</p>
-        <p className="lim">Shows the {LIMITS.dossier} newest launches by this wallet, this token included.</p>
+        <p className="lim">{d.totalFound && d.totalFound > d.counts.total ? `Showing ${d.counts.total} of ${d.totalFound} launches by this wallet, newest first.` : `Shows the ${LIMITS.dossier} newest launches by this wallet, this token included.`}</p>
+        {t.creator && (
+          <div style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className={'btn ghost watchbtn' + (cwl.has(t.creator) ? ' on' : '')}
+              onClick={() => (cwl.has(t.creator!) ? cwl.remove(t.creator!) : cwl.add(t.creator!, t.symbol))}
+            >
+              {cwl.has(t.creator) ? '★ Watching creator' : '☆ Watch creator'}
+            </button>
+          </div>
+        )}
       </div>
       <div className="tl">
         <div className="tlr hd"><span>TOKEN</span><span>PAD</span><span>LIQUIDITY</span><span style={{ textAlign: 'right' }}>OUTCOME</span></div>
@@ -113,6 +127,7 @@ function MapPane({ report }: { report: ScanReport }) {
       <div className="side">
         <h5>WHAT THE MAP SHOWS</h5>
         {g.findings.map((f, i) => <div key={i} className="find" style={{ ['--c' as string]: i === g.findings.length - 1 ? '#f3f2ee' : f.startsWith('Pool') ? GROUP_COLOR.pool : f.includes('creator') ? GROUP_COLOR.fedByCreator : GROUP_COLOR.cluster }}><i /><div><b>{f}</b></div></div>)}
+        {(h.poolShare ?? 0) >= 0.99 && <p className="lim" style={{ color: 'var(--c2)' }}>Pool holds {(h.poolShare! * 100).toFixed(2)}% of supply; wallets outside the pool hold dust (&lt;1% combined).</p>}
         <p className="lim">Top {LIMITS.mapDepth} wallets. Wallets that bought in the launch block are linked; wallets that got tokens straight from the creator are red. Funding links between wallets are not traced.</p>
       </div>
     </div>
@@ -123,7 +138,7 @@ function ComparePane({ a }: { a: ScanReport }) {
   const { launched, config } = useSession();
   const [other, setOther] = useState<string | null>(null);
   const otherOwn = launched && !!other && isOwnToken(other, config.token);
-  const bRaw = useReport(otherOwn ? null : other);
+  const [bRaw] = useReport(otherOwn ? null : other);
   const b = bRaw === 'own' ? null : bRaw;
   const isOwnOther = otherOwn || bRaw === 'own';
   const c = useMemo(() => (b?.token ? compareReports([a, b]) : null), [a, b]);
@@ -167,7 +182,7 @@ export default function IntelPage() {
   const q = params.get('t');
   const address = q && isAddress(q) ? normalise(q) : null;
   const own = launched && !!address && isOwnToken(address, config.token);
-  const rawReport = useReport(own ? null : address);
+  const [rawReport, setUpdatedReport] = useReport(own ? null : address);
   const isOwn = own || rawReport === 'own';
   const report = rawReport === 'own' ? null : rawReport;
   type Tab = 'ask' | 'dossier' | 'map' | 'compare';
@@ -194,7 +209,7 @@ export default function IntelPage() {
                 <>
                   <div className="ctx"><b>${report.token.symbol}</b><span>{short(report.token.address)} · {report.token.launchpad ? LAUNCHPADS[report.token.launchpad].name.toUpperCase() : 'ELYSIUM'}</span>
                     <Link className="sp" to={'/scan/' + report.token.address}><span className={'bchip ' + (report.band ?? '')}><i />{report.score ?? '—'} · {report.band ? BAND[report.band] : 'NO SCORE'}</span></Link></div>
-                  {tab === 'ask' && <AskPane key={report.token.address} report={report} />}
+                  {tab === 'ask' && <AskPane key={report.token.address} report={report} onReportUpdated={setUpdatedReport} />}
                   {tab === 'dossier' && <DossierPane report={report} />}
                   {tab === 'map' && <MapPane report={report} />}
                   {tab === 'compare' && <ComparePane key={report.token.address} a={report} />}

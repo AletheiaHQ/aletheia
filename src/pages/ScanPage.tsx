@@ -8,10 +8,11 @@ import { isAddress, isOwnToken, normalise, short } from '../lib/address';
 import { LAUNCHPADS } from '../chain/launchpads';
 import { CHECK_IDS, type CheckResult, type ScanReport, type Level } from '../lib/types';
 import { SCORE } from '../scan/config';
+import { whyScore, isReportComplete } from '../scan/score';
 import { saveCard } from '../card/renderCard';
 import { copyText } from '../components/copy';
 import { TokenFacts } from '../components/TokenFacts';
-import { useWatchlist } from '../watch/watchlist';
+import { useWatchlist, useCreatorWatchlist } from '../watch/watchlist';
 import { useSession } from '../wallet/session';
 import { tierLimits } from '../wallet/tier';
 
@@ -49,7 +50,7 @@ function Pending({ address, done }: { address: string; done: Partial<Record<Chec
             <i /><b>{NAME[id]}</b><span>{c ? c.value : 'reading…'}</span>
           </div>); })}
       </div>
-      <p className="disc" style={{ textAlign: 'left' }}>Reading the chain directly. A full scan takes up to 15 seconds.</p>
+      <p className="disc" style={{ textAlign: 'left' }}>Reading Elysium directly. Usually takes 5–15 seconds (busy tokens can take longer).</p>
     </div>
   );
 }
@@ -68,11 +69,13 @@ export default function ScanPage() {
   // Aletheia's own token is never scored, logged or summarised: it gets a facts page instead
   const own = serverOwn || (launched && valid && isOwnToken(address, config.token));
   const wl = useWatchlist(tierLimits(tier).watch);
-  // one line under the buttons saying what the last button did (every button answers, user 2026-12-02)
+  const cwl = useCreatorWatchlist();
+  // one line under the buttons saying what the last button did (every button answers)
   const [note, setNote] = useState<{ text: string; link?: [string, string]; pick?: string } | null>(null);
   const [saved, setSaved] = useState(false);
   const [run, setRun] = useState(0);
   const [cachedAt, setCachedAt] = useState<string | null>(null);
+  const [elapsedMs, setElapsedMs] = useState<number | null>(null);
 
   useEffect(() => { setServerOwn(false); }, [address]);
   useEffect(() => {
@@ -84,19 +87,21 @@ export default function ScanPage() {
     if (!valid || own) return;
     let alive = true;
     const ctrl = new AbortController();
-    setReport(null); setPartial({}); setSummary(null); setCachedAt(null);
+    const clickStart = Date.now();
+    setReport(null); setPartial({}); setSummary(null); setCachedAt(null); setElapsedMs(null);
     const cached = run === 0 ? radar().get(address) : undefined;
     const work = cached
       ? Promise.resolve({ report: cached as ScanReport | null, fromCache: true, ownToken: false })
       : api.scan(address, { fresh: run > 0, signal: ctrl.signal }).then((res) => {
           if (res?.ownToken) return { report: null, fromCache: false, ownToken: true };
-          if (res?.report) return { report: res.report, fromCache: !!res.cached, ownToken: false };
+          if (res?.report && isReportComplete(res.report)) return { report: res.report, fromCache: !!res.cached, ownToken: false };
           return scanToken(address, { onCheck: (c) => alive && setPartial((p) => ({ ...p, [c.id]: c })) }).then((r) => ({ report: r, fromCache: false, ownToken: false }));
         });
     work.then(({ report: r, fromCache, ownToken }) => {
       if (!alive) return;
       if (ownToken) { setServerOwn(true); return; }
       if (!r) return;
+      setElapsedMs(fromCache ? r.durationMs : Date.now() - clickStart);
       setReport(r);
       if (fromCache) setCachedAt(r.scannedAt); else radar().put(address, r);
       if (!r.token) { document.title = 'Report · Aletheia'; return; }
@@ -122,6 +127,8 @@ export default function ScanPage() {
   };
 
   const watching = valid && wl.has(address);
+  const creatorAddr = report?.token?.creator ?? null;
+  const watchingCreator = !!creatorAddr && cwl.has(creatorAddr);
   const toggleWatch = () => {
     if (!report?.token) return;
     const sym = '$' + report.token.symbol;
@@ -130,6 +137,18 @@ export default function ScanPage() {
     setNote(r === 'full'
       ? { text: 'Your watchlist is full (' + wl.slots + ' tokens). Remove one first.', link: ['/live#wlCard', 'Open watchlist →'] }
       : { text: sym + ' was added to your watchlist on this device.', link: ['/live#wlCard', 'Open watchlist →'] });
+  };
+  const toggleWatchCreator = () => {
+    if (!creatorAddr) return;
+    if (watchingCreator) {
+      cwl.remove(creatorAddr);
+      setNote({ text: `Stopped watching creator ${short(creatorAddr)}.` });
+      return;
+    }
+    const r = cwl.add(creatorAddr, report?.token?.symbol);
+    setNote(r === 'full'
+      ? { text: `Creator watchlist is full (${cwl.max} creators). Remove one first.` }
+      : { text: `Watching creator ${short(creatorAddr)} on this device. You will be alerted when they launch again.` });
   };
 
   let body;
@@ -153,7 +172,7 @@ export default function ScanPage() {
                 return <div key={c.id} className="bar" style={{ ['--bc' as string]: COLOR[c.level] }}><span>{NAME[c.id]}</span><div className="t"><i style={{ width: pts + '%', background: COLOR[c.level] }} /></div><b style={{ color: COLOR[c.level] }}>{c.level === 'unknown' ? '—' : pts}</b></div>;
               })}
             </div>
-            <div className="ractions"><button className="btn ghost" type="button" onClick={copy}>{copied ? 'Link copied ✓' : 'Copy link'}</button><button className="btn ghost" type="button" onClick={save} disabled={saving}>{saving ? 'Saving…' : saved ? 'Card saved ✓' : 'Save card'}</button><button className={'btn ghost watchbtn' + (watching ? ' on' : '')} type="button" onClick={toggleWatch} aria-pressed={watching} title={watching ? 'Remove from your watchlist' : 'Add to your watchlist'}>{watching ? '★ Watching' : '☆ Watch'}</button><button className="btn ghost" type="button" onClick={() => setRun((n) => n + 1)}>Rescan</button><Link className="btn" to={'/intel?t=' + address + '&tab=ask'}>Ask about it →</Link></div>
+            <div className="ractions"><button className="btn ghost" type="button" onClick={copy}>{copied ? 'Link copied ✓' : 'Copy link'}</button><button className="btn ghost" type="button" onClick={save} disabled={saving}>{saving ? 'Saving…' : saved ? 'Card saved ✓' : 'Save card'}</button><button className={'btn ghost watchbtn' + (watching ? ' on' : '')} type="button" onClick={toggleWatch} aria-pressed={watching} title={watching ? 'Remove from your watchlist' : 'Add to your watchlist'}>{watching ? '★ Watching' : '☆ Watch'}</button>{creatorAddr && <button className={'btn ghost watchbtn' + (watchingCreator ? ' on' : '')} type="button" onClick={toggleWatchCreator} aria-pressed={watchingCreator} title="Alert on this device when this creator launches again">{watchingCreator ? '★ Creator' : '☆ Watch creator'}</button>}<button className="btn ghost" type="button" onClick={() => setRun((n) => n + 1)}>Rescan</button><Link className="btn" to={'/intel?t=' + address + '&tab=ask'}>Ask about it →</Link></div>
             {note && <p className="actnote" role="status">{note.text}{note.pick && <input className="pickurl" readOnly value={note.pick} onFocus={(e) => e.currentTarget.select()} />} {note.link && <Link to={note.link[0]}>{note.link[1]}</Link>}</p>}
             {cachedAt && <p className="disc" style={{ textAlign: 'left' }}>Saved scan from {new Date(cachedAt).toLocaleTimeString()}. Rescan to read the chain again.</p>}
           </div>
@@ -161,6 +180,10 @@ export default function ScanPage() {
             <div className="rhead"><span>RISK SCORE</span><span>0 SAFE · 100 DANGER</span></div>
             <Ring score={report.score} band={report.band} />
             {report.score === null && <p className="nodata">Not enough data</p>}
+            {report.score !== null && (() => {
+              const reasons = (report.why && report.why.length ? report.why : whyScore(report.checks)).slice(0, 2);
+              return reasons.length > 0 ? <p className="whyline" style={{ fontSize: 12, color: 'var(--dim)', textAlign: 'center', margin: '6px 0 10px' }}>Mostly: {reasons.join(' · ')}</p> : null;
+            })()}
             <div className="verdicts">{(['low', 'caution', 'high'] as const).map((b) => <span key={b} className={'vd' + (report.band === b ? ' on' : '')} style={report.band === b ? { color: COLOR[b], borderColor: COLOR[b] + '66', background: COLOR[b] + '12' } : undefined}>{b.toUpperCase()}</span>)}</div>
             <p className="disc">A score is a signal, not a guarantee.<br />Not financial advice. Always do your own research.</p>
           </div>
@@ -180,7 +203,8 @@ export default function ScanPage() {
               <li>Launchpad: {lp ?? 'not launched through Montra, Ascend or Eleos'}</li>
               {t.createdBlock && <li>Pool created at block {t.createdBlock.toLocaleString('en-US')}</li>}
               {t.creator && <li>Creator: {t.creator}</li>}
-              <li>Scanned in {(report.durationMs / 1000).toFixed(1)} s, {new Date(report.scannedAt).toUTCString()}</li>
+              {report.readAtBlock && <li>Read at block {report.readAtBlock.toLocaleString('en-US')}</li>}
+              <li>Scanned in {((elapsedMs ?? report.durationMs) / 1000).toFixed(1)} s, {new Date(report.scannedAt).toUTCString()}</li>
             </ul>
           </div>
         </div>

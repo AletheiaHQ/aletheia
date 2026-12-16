@@ -10,10 +10,29 @@ const AV = <span className="av2"><svg width="14" height="13" viewBox="0 0 24 22"
 
 type Msg = { q: string; a: string | null; sources: CheckId[]; note?: boolean };
 
-/** Ask Aletheia: questions about one scanned token, answered by the AI from that scan only. */
-export function AskPane({ report }: { report: ScanReport }) {
+const askKey = (addr: string) => `aletheia.ask.v1.${addr.toLowerCase()}`;
+function loadSavedMsgs(addr?: string): Msg[] {
+  if (!addr) return [];
+  try {
+    const raw = sessionStorage.getItem(askKey(addr));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Msg[];
+    return Array.isArray(parsed) ? parsed.filter((m) => m && typeof m.q === 'string' && typeof m.a === 'string') : [];
+  } catch { return []; }
+}
+function saveMsgs(addr: string | undefined, msgs: Msg[]) {
+  if (!addr) return;
+  try {
+    const clean = msgs.filter((m) => m.a !== null).slice(-20);
+    sessionStorage.setItem(askKey(addr), JSON.stringify(clean));
+  } catch { /* ignore private mode */ }
+}
+
+/** Ask Aletheia: questions about one scanned token, answered by the AI from that scan only. Persists per tab session (B15). */
+export function AskPane({ report, onReportUpdated }: { report: ScanReport; onReportUpdated?: (r: ScanReport) => void }) {
   const { tier } = useSession();
-  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const tokenAddr = report.token?.address;
+  const [msgs, setMsgs] = useState<Msg[]>(() => loadSavedMsgs(tokenAddr));
   const [text, setText] = useState('');
   const [left, setLeft] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -22,6 +41,8 @@ export function AskPane({ report }: { report: ScanReport }) {
   const lit = msgs.length ? msgs[msgs.length - 1].sources : [];
   // questions this scan can actually answer
   const chips = [report.band === 'low' ? 'Why is the score low?' : report.band ? 'What are the biggest risks?' : 'Why is there no score?', 'What did the creator launch before?', 'Who holds the most?', 'How deep is the liquidity?', 'Is the contract standard?', 'Should I buy it?'];
+  useEffect(() => { setMsgs(loadSavedMsgs(tokenAddr)); }, [tokenAddr]);
+  useEffect(() => { saveMsgs(tokenAddr, msgs); }, [tokenAddr, msgs]);
   useEffect(() => { const el = thread.current; if (el) el.scrollTop = el.scrollHeight; }, [msgs]);
   useEffect(() => () => { abortRef.current?.abort(); }, []);
 
@@ -42,9 +63,12 @@ export function AskPane({ report }: { report: ScanReport }) {
       const copy = m.slice(0, -1);
       if (r === 'busy') return [...copy, { q, a: 'Aletheia is busy right now. Try again in a moment, or after 00:00 UTC if the daily AI budget is used up.', sources: [], note: true }];
       if (r === 'limit') return [...copy, { q, a: 'You have used today’s questions. They come back at 00:00 UTC.', sources: [], note: true }];
+      if ('updated' in r) return [...copy, { q, a: 'This scan was updated with fresh on-chain data — showing the latest report now. Ask again to query the updated scan.', sources: [], note: true }];
       return [...copy, { q, a: r.answer, sources: r.sources }];
     });
-    if (r === 'limit') setLeft(0); else if (r !== 'busy') setLeft(r.left);
+    if (r === 'limit') setLeft(0);
+    else if (r !== 'busy' && 'updated' in r) onReportUpdated?.(r.report);
+    else if (r !== 'busy') setLeft(r.left);
     setBusy(false);
   }
   const submit = (e: FormEvent) => { e.preventDefault(); ask(text); };

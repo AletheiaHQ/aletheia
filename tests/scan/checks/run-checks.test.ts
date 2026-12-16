@@ -34,7 +34,7 @@ describe('creator history with unreported liquidity', () => {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: b.id, result }));
     }) as any;
     const r = await runCreator(token);
-    expect(r).toMatchObject({ level: 'caution', value: '1 of 1 rugged · 3 launches' });
+    expect(r).toMatchObject({ level: 'caution', value: '1 of 1 died · 3 launches' });
     expect(r.evidence.join(' ')).toContain('2 earlier tokens left out');
   });
 });
@@ -73,7 +73,7 @@ describe('cross-launchpad creator forensics & survivor-bias guard', () => {
 
     const eleosToken: TokenInfo = { ...token, launchpad: 'eleos' };
     const r = await runCreator(eleosToken);
-    expect(r).toMatchObject({ level: 'high', value: '2 of 2 rugged' });
+    expect(r).toMatchObject({ level: 'high', value: '2 of 2 died' });
   });
 
   it('prevents survivor bias when 3+ earlier launches have no reported liquidity alongside 1 live token', async () => {

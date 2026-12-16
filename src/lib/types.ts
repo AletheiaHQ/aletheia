@@ -3,21 +3,33 @@ export type Level = 'low' | 'caution' | 'high' | 'unknown';
 export type Band = 'low' | 'caution' | 'high';
 export type CheckId = 'creator' | 'holders' | 'liquidity' | 'contract' | 'socials';
 export const CHECK_IDS: CheckId[] = ['creator', 'holders', 'liquidity', 'contract', 'socials'];
-export interface CheckResult { id: CheckId; level: Level; value: string; evidence: string[] }
-export interface TokenInfo { address: string; name: string; symbol: string; launchpad: Launchpad | null; createdBlock: number | null; creator?: string | null;
+export interface CheckResult { id: CheckId; level: Level; value: string; evidence: string[]; incomplete?: boolean }
+export interface TokenInfo {
+  address: string; name: string; symbol: string; launchpad: Launchpad | null; createdBlock: number | null; creator?: string | null;
   /** the Uniswap v4 hook on the token's first pool (null = none), and whether that pool uses a dynamic fee */
-  hook?: string | null; dynamicFee?: boolean }
+  hook?: string | null; dynamicFee?: boolean;
+  /** on-chain pool identifiers & market snapshot (Stage 0) */
+  poolId?: string | null; poolManager?: string | null; currency0?: string | null; currency1?: string | null;
+  initTick?: number | null; initTxHash?: string | null;
+  priceUsd?: number | null; marketCapUsd?: number | null; quoteLiquidityUsd?: number | null; twoSidedLiquidityUsd?: number | null;
+}
 export interface ScanReport {
   token: TokenInfo | null;          // null => not a token
   checks: CheckResult[];            // always 5, in CheckId order
   score: number | null;             // null when < 3 checks known
   band: Band | null;
+  /** Top 2 check reasons driving the score (7.7.2) */
+  why?: string[];
+  /** Content hash binding this exact report to AI summary, Ask, OG image and Share (B2 / E0.2) */
+  reportHash?: string;
+  /** Elysium head block at which this report was read */
+  readAtBlock?: number | null;
   scannedAt: string;                // ISO
   durationMs: number;
   /** set when the chain could not be read at all (RPC down or rate-limited); never confused with "not a token" */
   error?: 'unavailable';
 }
-export interface Launch { token: string; launchpad: Launchpad; creator: string; block: number; timestamp: number }
+export interface Launch { token: string; launchpad: Launchpad; creator: string; block: number; timestamp: number; launchFarm?: boolean; creatorLaunches24h?: number }
 export type Tier = 'scout' | 'bronze' | 'silver' | 'gold';
 export interface Session { wallet: string; tier: Tier; exp: number }
 export interface AskReply { answer: string; sources: CheckId[] }
@@ -26,6 +38,8 @@ export interface PulseData {
   /** 24 UTC hours, oldest first; hour = unix seconds at the start of the hour; launches from the chain, low/caution/high from scans */
   hours: PulseHour[];
   launches24h: number;
+  /** Rolling last-60-minute launch count (M7) */
+  launchesLastHour?: number;
   /** distinct tokens scanned with a score in the last 24 h */
   scanned: number;
   /** the risk split, or null while fewer than 20 tokens were scanned */
@@ -33,7 +47,10 @@ export interface PulseData {
   byLaunchpad: { launchpad: Launchpad; launches: number; low: number; caution: number; high: number }[];
   cleanest: { address: string; symbol: string; launchpad: Launchpad | null; score: number }[];
   busiestCreator: { address: string; launches: number; launchpad: Launchpad; lastToken: string } | null;
+  /** launches in 24h from creators with >= 20 launches/day (launch farms) */
+  farmLaunches24h?: number;
+  farmSharePct?: number | null;
   /** unix seconds when counting began, if that is inside the 24 h window (fresh deploy) */
   countingSince: number | null;
 }
-export interface Stats { scansToday: number; recent: { address: string; symbol: string; score: number | null; band: string | null; at: number }[] }
+export interface Stats { scansToday: number; autoScansToday?: number; recent: { address: string; symbol: string; score: number | null; band: string | null; at: number }[] }

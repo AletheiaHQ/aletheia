@@ -1,9 +1,5 @@
 import { useEffect } from 'react';
-import { recentLaunches } from '../chain/launches';
 import { LAUNCHPADS } from '../chain/launchpads';
-import { dexPairs } from '../chain/dex';
-import { ethCall } from '../chain/rpc';
-import { decodeString } from '../scan/scanToken';
 import { radar, createRadar } from '../scan/radar';
 import { walletHoldings, type Holding } from '../scan/wallet';
 import { api } from '../api/client';
@@ -21,28 +17,36 @@ const chip = (r: ScanReport | undefined) => {
   return `<span class="bchip ${r.band}"><i></i>${r.score} · ${BAND[r.band]}</span>`;
 };
 const RADAR_ROWS = 8;
+const FARM_KEY = 'aletheia.radar.hideFarms.v1';
 const ago = (ts: number) => { const s = Math.max(0, Math.round(Date.now() / 1000 - ts)); return s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + 'm' : Math.round(s / 3600) + 'h'; };
-async function symbolOf(token: string) { try { return decodeString(await ethCall(token, '0x95d89b41')) || short(token); } catch { return short(token); } }
+
+function readHideFarms(): boolean {
+  try {
+    const v = localStorage.getItem(FARM_KEY);
+    return v === null ? true : v === '1';
+  } catch { return true; }
+}
 
 /**
- * Live page: the radar lists the 8 newest launches and scores them (2 at a time), the wallet box checks a wallet's
- * Elysium holdings, and the "recently scanned" strip shows what visitors scanned (hidden if the API is down).
- * Everything comes from the chain or the Worker; there is no sample data.
+ * Live page: the radar is served 100% by the server engine via WS /ws and GET /v1/launches (zero browser RPC/DexScreener scans — B7).
+ * Includes "Hide launch farms" toggle (default ON — 7.3) and honest paused-engine status (7.0 step 0 #4).
  */
 export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: string) => void) {
   useEffect(() => {
     const page = ref.current; if (!page || typeof IntersectionObserver === 'undefined') return; // not in tests
     let alive = true;
     const $ = <T extends HTMLElement>(s: string) => page.querySelector<T>(s);
-    const list = $('#radarList'), sum = $('#radSum'), agoEl = $('#radAgo');
+    const list = $('#radarList'), sum = $('#radSum'), agoEl = $('#radAgo'), farmBtn = $('#radFarmToggle');
     const R = radar();
-    const RW = createRadar(); // the wallet check gets its own queue so it does not wait behind the radar
+    const RW = createRadar(); // the wallet check gets its own queue
     const money = (v: number | null) => (v === null ? '—' : v < 1 ? '<$1' : usd(v));
-    let rows: { l: Launch; sym: string; liq: string; wsScore?: number | null; wsBand?: ScanReport['band']; wsScanned?: boolean }[] = [];
+    let allRows: { l: Launch; sym: string; liq: string; wsScore?: number | null; wsBand?: ScanReport['band']; wsScanned?: boolean }[] = [];
+    let hideFarms = readHideFarms();
     let updated = 0;
+    let pausedText: string | null = null;
 
-    const fresh = new Set<string>(); // tokens that just arrived, highlighted for a moment
-    const rowChip = (row: (typeof rows)[number]) => {
+    const fresh = new Set<string>();
+    const rowChip = (row: (typeof allRows)[number]) => {
       const cached = R.get(row.l.token);
       if (cached) return chip(cached);
       if (row.wsScanned) {
@@ -51,49 +55,69 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
       }
       return '<span class="bchip wait"><i></i>SCANNING</span>';
     };
+
+    const visibleRows = () => (hideFarms ? allRows.filter((r) => !r.l.launchFarm) : allRows).slice(0, RADAR_ROWS);
+
     const paintRadar = () => {
       if (!list || !alive) return;
-      list.innerHTML = rows.map((row) => `<div class="rrow in${fresh.has(row.l.token) ? ' fresh' : ''}" data-t="${row.l.token}" style="cursor:pointer" title="Open the full report"><b>$${esc(row.sym)}<small>${LAUNCHPADS[row.l.launchpad].name.toUpperCase()}</small></b><span class="age">${ago(row.l.timestamp)}</span><span class="liq">${row.liq}</span>${rowChip(row)}</div>`).join('');
-      const scored = rows.map((row) => {
+      const hiddenCount = allRows.filter((r) => !!r.l.launchFarm).length;
+      if (farmBtn) {
+        farmBtn.setAttribute('aria-pressed', String(hideFarms));
+        farmBtn.textContent = hideFarms
+          ? `Hide launch farms${hiddenCount ? ` (${hiddenCount} hidden)` : ''}`
+          : `Showing launch farms (${hiddenCount})`;
+      }
+      const shown = visibleRows();
+      list.innerHTML = shown.map((row) => {
+        const farmTag = row.l.launchFarm ? ' <span class="bchip high" style="font-size:9px;padding:1px 5px">FARM</span>' : '';
+        return `<div class="rrow in${fresh.has(row.l.token) ? ' fresh' : ''}" data-t="${row.l.token}" style="cursor:pointer" title="Open the full report"><b>$${esc(row.sym)}<small>${LAUNCHPADS[row.l.launchpad].name.toUpperCase()}</small>${farmTag}</b><span class="age">${ago(row.l.timestamp)}</span><span class="liq">${row.liq}</span>${rowChip(row)}</div>`;
+      }).join('');
+      const scored = shown.map((row) => {
         const c = R.get(row.l.token);
         if (c && c.score !== null) return c.band;
         if (row.wsScanned && row.wsScore !== null && row.wsScore !== undefined && row.wsBand) return row.wsBand;
         return null;
       }).filter((b): b is NonNullable<ScanReport['band']> => !!b);
-      if (sum) sum.innerHTML = !rows.length ? 'No launches in the last few minutes.' : scored.length
-        ? `<b>${scored.filter((b) => b === 'high').length} of ${scored.length}</b> scanned launches flagged high risk`
-        : 'Scanning the newest launches…';
+      if (sum) {
+        if (pausedText) sum.innerHTML = `<span style="color:var(--c2)">${esc(pausedText)}</span>`;
+        else if (!shown.length) sum.innerHTML = hiddenCount && hideFarms ? `All ${hiddenCount} recent launches are from launch farms (hidden).` : 'Waiting for the newest launches from the engine…';
+        else sum.innerHTML = scored.length
+          ? `<b>${scored.filter((b) => b === 'high').length} of ${scored.length}</b> scanned launches flagged high risk`
+          : 'Engine scanning the newest launches…';
+      }
     };
+
+    const onFarmToggle = () => {
+      hideFarms = !hideFarms;
+      try { localStorage.setItem(FARM_KEY, hideFarms ? '1' : '0'); } catch { /* ignore */ }
+      paintRadar();
+    };
+    farmBtn?.addEventListener('click', onFarmToggle);
+
     const onRadarClick = (e: Event) => { const row = (e.target as HTMLElement).closest<HTMLElement>('[data-t]'); if (row) open(row.dataset.t!); };
     list?.addEventListener('click', onRadarClick);
 
-    const requested = new Set<string>();
-    let first = true, busy = false;
-
-    const addWsLaunches = (ls: WsLaunch[], highlight: boolean) => {
-      const known = new Set(rows.map((r) => r.l.token));
-      const added = ls.filter((l) => !known.has(l.token)).slice(0, RADAR_ROWS);
-      if (!added.length && rows.length) return;
-      for (const l of added) {
-        if (highlight) { fresh.add(l.token); window.setTimeout(() => { fresh.delete(l.token); paintRadar(); }, 4000); }
-        dexPairs(l.token).then((pairs) => {
-          const liq = pairs.find((p) => p.liquidityUsd !== null)?.liquidityUsd;
-          if (liq != null && alive) {
-            rows = rows.map((r) => (r.l.token === l.token ? { ...r, liq: usd(liq) } : r));
-            paintRadar();
-          }
-        }).catch(() => {});
+    const ingestServerLaunches = (ls: WsLaunch[], highlight: boolean) => {
+      const byTok = new Map(allRows.map((r) => [r.l.token.toLowerCase(), r]));
+      for (const l of ls) {
+        const k = l.token.toLowerCase();
+        const isNew = !byTok.has(k);
+        if (isNew && highlight) {
+          fresh.add(k);
+          window.setTimeout(() => { fresh.delete(k); paintRadar(); }, 4000);
+        }
+        const prev = byTok.get(k);
+        const liqVal = l.liquidityUsd ?? l.quoteLiquidityUsd ?? null;
+        byTok.set(k, {
+          l: { ...l, token: k },
+          sym: l.symbol || prev?.sym || short(k),
+          liq: liqVal != null ? money(liqVal) : (prev?.liq ?? '—'),
+          wsScore: l.scanned ? l.score : (prev?.wsScore ?? l.score),
+          wsBand: l.scanned ? l.band : (prev?.wsBand ?? l.band),
+          wsScanned: l.scanned || prev?.wsScanned || false,
+        });
       }
-      const nextRows = added.map((l) => ({
-        l,
-        sym: l.symbol || short(l.token),
-        liq: '—',
-        wsScore: l.score,
-        wsBand: l.band,
-        wsScanned: l.scanned,
-      }));
-      rows = [...nextRows, ...rows].sort((x, y) => y.l.block - x.l.block).slice(0, RADAR_ROWS);
-      first = false;
+      allRows = [...byTok.values()].sort((x, y) => y.l.block - x.l.block).slice(0, 40);
       updated = Date.now();
       paintRadar();
     };
@@ -101,47 +125,45 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
     const unsubWs = engineWs.subscribe((ev) => {
       if (!alive) return;
       if (ev.type === 'hello' && ev.launches.length) {
-        addWsLaunches(ev.launches, false);
+        ingestServerLaunches(ev.launches, false);
       } else if (ev.type === 'launch') {
-        addWsLaunches([ev.launch], true);
+        ingestServerLaunches([ev.launch], true);
       } else if (ev.type === 'scan' && ev.report) {
         R.put(ev.address, ev.report);
-        rows = rows.map((r) => (r.l.token.toLowerCase() === ev.address.toLowerCase()
-          ? { ...r, wsScore: ev.score, wsBand: ev.band, wsScanned: true }
+        const liqVal = ev.report.token?.twoSidedLiquidityUsd ?? ev.report.token?.quoteLiquidityUsd ?? null;
+        allRows = allRows.map((r) => (r.l.token.toLowerCase() === ev.address.toLowerCase()
+          ? { ...r, wsScore: ev.score, wsBand: ev.band, wsScanned: true, ...(liqVal != null ? { liq: money(liqVal) } : {}) }
           : r));
         updated = Date.now();
         paintRadar();
       }
     });
 
-    async function loadRadarFallback() {
-      if (document.hidden || busy || engineWs.connected()) return;
-      busy = true;
-      try {
-        const ls = await recentLaunches(first ? 6000 : 300).catch(() => null);
-        if (!alive || !ls) return;
-        const known = new Set(rows.map((r) => r.l.token));
-        const added = ls.filter((l) => !known.has(l.token)).slice(0, RADAR_ROWS);
-        if (added.length || first) {
-          const extra = await Promise.all(added.map(async (l) => {
-            const [sym, pairs] = await Promise.all([symbolOf(l.token), dexPairs(l.token).catch(() => [])]);
-            const liq = pairs.find((p) => p.liquidityUsd !== null)?.liquidityUsd;
-            return { l, sym, liq: liq != null ? usd(liq) : '—' };
-          }));
-          if (!alive) return;
-          if (!first) for (const x of extra) { fresh.add(x.l.token); window.setTimeout(() => { fresh.delete(x.l.token); paintRadar(); }, 4000); }
-          rows = [...extra, ...rows].sort((x, y) => y.l.block - x.l.block).slice(0, RADAR_ROWS);
-        }
-        first = false; updated = Date.now(); paintRadar();
-        for (const r of rows) if (!requested.has(r.l.token)) { requested.add(r.l.token); R.request(r.l.token).then(() => paintRadar()).catch(() => {}); }
-      } finally { busy = false; }
+    // Server-only HTTP fallback if WS hasn't pushed yet (never scans in browser — B7)
+    async function pollEngineLaunches() {
+      if (document.hidden) return;
+      const [res, h] = await Promise.all([api.launches(30), api.health()]);
+      if (!alive) return;
+      if (h && h.db !== false && (!h.ok || (h.lastTickAgeSec ?? 0) > 120)) {
+        const mins = Math.max(1, Math.round((h.lastTickAgeSec ?? 120) / 60));
+        pausedText = `Live data paused · last update ${mins} min ago`;
+      } else {
+        pausedText = null;
+      }
+      if (res?.launches?.length) {
+        ingestServerLaunches(res.launches as WsLaunch[], false);
+      } else {
+        paintRadar();
+      }
     }
+
     const tickAgo = window.setInterval(() => {
       if (agoEl && updated) { const s = Math.round((Date.now() - updated) / 1000); agoEl.textContent = s < 5 ? 'just now' : s < 60 ? s + 's ago' : Math.round(s / 60) + 'm ago'; }
-      list?.querySelectorAll<HTMLElement>('.rrow').forEach((el, i) => { const a = el.querySelector('.age'); if (a && rows[i]) a.textContent = ago(rows[i].l.timestamp); });
+      const shown = visibleRows();
+      list?.querySelectorAll<HTMLElement>('.rrow').forEach((el, i) => { const a = el.querySelector('.age'); if (a && shown[i]) a.textContent = ago(shown[i].l.timestamp); });
     }, 1000);
-    const initRadar = window.setTimeout(loadRadarFallback, 1500);
-    const refresh = window.setInterval(loadRadarFallback, 10_000);
+    const initPoll = window.setTimeout(pollEngineLaunches, 400);
+    const refresh = window.setInterval(pollEngineLaunches, 15_000);
 
     /* wallet check */
     const wv = $<HTMLInputElement>('#wv'), wbtn = $('#wbtn'), wsum = $('#wsum'), holds = $('#holds');
@@ -197,6 +219,6 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
     loadRecent();
     const recentId = window.setInterval(loadRecent, 30_000);
 
-    return () => { alive = false; unsubWs(); window.clearTimeout(initRadar); window.clearInterval(tickAgo); window.clearInterval(refresh); window.clearInterval(recentId); list?.removeEventListener('click', onRadarClick); holds?.removeEventListener('click', onHoldClick); wbtn?.removeEventListener('click', checkWallet); wv?.removeEventListener('keydown', onKey); };
+    return () => { alive = false; unsubWs(); window.clearTimeout(initPoll); window.clearInterval(tickAgo); window.clearInterval(refresh); window.clearInterval(recentId); list?.removeEventListener('click', onRadarClick); farmBtn?.removeEventListener('click', onFarmToggle); holds?.removeEventListener('click', onHoldClick); wbtn?.removeEventListener('click', checkWallet); wv?.removeEventListener('keydown', onKey); };
   }, [ref, open]);
 }

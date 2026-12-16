@@ -164,7 +164,7 @@ describe('server routes security & contracts', () => {
     const page = await dispatchRoute(new Request(`https://aletheia.test/scan/${ADDR}`), ctx);
     const text = await page!.text();
     expect(text).toContain('$A&amp;$&lt;1&gt; · 72 HIGH RISK · Aletheia');
-    expect(text).toContain('https://aletheia.test/og.png');
+    expect(text).toContain(`https://aletheia.test/og/${ADDR}.png`);
 
     const badDbCtx = makeCtx({ dbConfigured: true, store: { ...ctx.store, ping: async () => false } });
     const h = await dispatchRoute(new Request('https://aletheia.test/health'), badDbCtx);

@@ -1,5 +1,6 @@
 import { isAddress, normalise } from '../../src/lib/address';
 import type { ScanReport } from '../../src/lib/types';
+import { isReportComplete } from '../engine/cache';
 import type { LaunchRow } from '../types';
 import { isOwnToken, json, type RouteCtx } from './context';
 
@@ -12,6 +13,8 @@ export const launchView = (l: LaunchRow, r: ScanReport | undefined) => ({
   score: r?.score ?? null,
   band: r?.band ?? null,
   scanned: !!r,
+  liquidityUsd: r?.token?.twoSidedLiquidityUsd ?? r?.token?.quoteLiquidityUsd ?? null,
+  quoteLiquidityUsd: r?.token?.quoteLiquidityUsd ?? null,
 });
 
 const userLogDedup = new Map<string, number>();
@@ -21,7 +24,7 @@ export function resetScanDedup() {
 }
 
 function recordUserVisit(ctx: RouteCtx, ip: string, report: ScanReport, nowMs: number) {
-  if (!report.token || report.error) return;
+  if (!report.token || !isReportComplete(report) || report.score === null) return;
   if (isOwnToken(report.token.address, ctx.config)) return;
   const k = `${ip}:${report.token.address.toLowerCase()}`;
   const prev = userLogDedup.get(k);
@@ -44,7 +47,9 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
 
   if (method === 'GET' && path === '/health') {
     const db = await ctx.store.ping().catch(() => false);
-    const ok = !ctx.dbConfigured || db;
+    const tickAge = ctx.lastTickAgeSec ? ctx.lastTickAgeSec() : null;
+    const stale = tickAge !== null && tickAge > 120;
+    const ok = (!ctx.dbConfigured || db) && !stale;
     const f = ctx.freshness();
     return json({
       ok,
@@ -53,6 +58,8 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       head: f?.head ?? null,
       indexed: f?.indexed ?? null,
       lagBlocks: f ? f.head - f.indexed : null,
+      lastTickAgeSec: tickAge,
+      rpcLatencyMs: ctx.rpcLatencyMs ? ctx.rpcLatencyMs() : null,
       ...ctx.cache.size,
       queue: ctx.queueInfo(),
     }, ok ? 200 : 503);

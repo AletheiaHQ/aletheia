@@ -7,7 +7,7 @@ vi.mock('../../src/api/client', () => ({ api: { ask: askMock } }));
 import { AskPane } from '../../src/components/AskPane';
 
 const report: ScanReport = { token: { address: '0x' + 'a'.repeat(40), name: 'M', symbol: 'MOONRA', launchpad: 'montra', createdBlock: 1 }, checks: CHECK_IDS.map((id) => ({ id, level: id === 'creator' ? 'high' : 'low', value: id + ' value', evidence: [] })), score: 74, band: 'high', scannedAt: '', durationMs: 1 };
-beforeEach(() => askMock.mockReset());
+beforeEach(() => { askMock.mockReset(); sessionStorage.clear(); });
 
 describe('AskPane', () => {
   it('a chip asks; the answer shows and its sources light up', async () => {

@@ -1,5 +1,8 @@
 import { factsFrom, factsText, type AskFacts } from '../../src/lib/askFacts';
 import { isAddress, normalise } from '../../src/lib/address';
+import { reportContentHash } from '../../src/scan/score';
+import { isReportComplete } from '../engine/cache';
+import { renderTokenOgPng } from '../og';
 import { buildPrompt } from '../prompt';
 import { extractTokenAddress, readJson } from '../validate';
 import { handleParseError, isOwnToken, json, utcDay, type RouteCtx } from './context';
@@ -24,9 +27,13 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
 
   if (method === 'POST' && path === '/api/summary') {
     let addr: string;
+    let clientHash: string | null = null;
     try {
       const b = await readJson(req, 16 * 1024);
       addr = extractTokenAddress(b);
+      if (typeof b.reportHash === 'string' && /^[0-9a-f]{8,64}$/i.test(b.reportHash.trim())) {
+        clientHash = b.reportHash.trim().toLowerCase();
+      }
     } catch (e) {
       return handleParseError(e) ?? json({ error: 'bad_request' }, 400);
     }
@@ -37,14 +44,24 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
       if ((await ctx.store.hit('sum:' + ctx.clientIp(req), minute)) > SUMMARY_PER_MINUTE) {
         return json({ error: 'rate_limited' }, 429);
       }
-      const report = ctx.cache.get(addr) ?? (await ctx.scan(addr));
-      if (!report || !report.token || report.error) return json({ fallback: true });
+      let report = ctx.cache.get(addr) ?? (await ctx.scan(addr));
+      if (!report || !report.token || !isReportComplete(report)) return json({ fallback: true });
+      let serverHash = report.reportHash ?? reportContentHash(report);
+      // B2: if on-screen report hash disagrees with cached server report, refresh once so AI never contradicts the screen
+      if (clientHash && serverHash !== clientHash) {
+        const refreshed = await ctx.scan(addr, { fresh: true }).catch(() => null);
+        if (refreshed && refreshed.token && isReportComplete(refreshed)) {
+          report = refreshed;
+          serverHash = report.reportHash ?? reportContentHash(report);
+        }
+        if (serverHash !== clientHash) return json({ fallback: true, reportHash: serverHash });
+      }
       const facts = factsFrom(report);
       if (!facts) return json({ fallback: true });
 
       const key = await factsKey(facts);
       const cached = await ctx.store.getSummary(key);
-      if (cached && now() - cached.at < SUMMARY_TTL_MS) return json({ text: cached.text, cached: true });
+      if (cached && now() - cached.at < SUMMARY_TTL_MS) return json({ text: cached.text, cached: true, reportHash: serverHash });
 
       if (!ctx.ai.configured) return json({ fallback: true });
       if (!(await ctx.store.takeAiCall(utcDay(now()), ctx.config.aiDailyCalls))) return json({ fallback: true });
@@ -54,7 +71,7 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
       const text = raw ? oneParagraph(raw) : null;
       if (!text) return json({ fallback: true });
       await ctx.store.putSummary(key, text, now());
-      return json({ text, cached: false });
+      return json({ text, cached: false, reportHash: serverHash });
     } catch {
       return json({ fallback: true });
     }
@@ -69,11 +86,50 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
     try {
       const midnight = new Date(now());
       midnight.setUTCHours(0, 0, 0, 0);
-      const [scansToday, recent] = await Promise.all([ctx.store.scansSince(midnight.getTime()), ctx.store.recent(8)]);
-      return json({ scansToday, recent }, 200, { 'cache-control': 'public, max-age=30' });
+      const [scansToday, autoScansToday, recent] = await Promise.all([
+        ctx.store.scansSince(midnight.getTime()),
+        ctx.store.autoScansSince ? ctx.store.autoScansSince(midnight.getTime()) : Promise.resolve(0),
+        ctx.store.recent(8),
+      ]);
+      return json({ scansToday, autoScansToday, recent }, 200, { 'cache-control': 'public, max-age=30' });
     } catch {
       return json({ error: 'unavailable' }, 503);
     }
+  }
+
+  if (method === 'GET' && path === '/robots.txt') {
+    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
+    return new Response(`User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`, {
+      status: 200,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=3600' },
+    });
+  }
+
+  if (method === 'GET' && path === '/sitemap.xml') {
+    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
+    const pages = ['/', '/intel', '/live', '/docs'];
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages.map((p) => `  <url><loc>${esc(origin + p)}</loc></url>`).join('\n')}\n</urlset>\n`;
+    return new Response(xml, {
+      status: 200,
+      headers: { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'public, max-age=3600' },
+    });
+  }
+
+  // 7.7.1: Per-token dynamic PNG share card, rendered ONLY from a complete report
+  const ogMatch = method === 'GET' ? /^\/og\/([^/]+?)(?:\.png)?$/.exec(path) : null;
+  if (ogMatch) {
+    let rawAddr: string;
+    try { rawAddr = decodeURIComponent(ogMatch[1]); } catch { return json({ error: 'bad_request' }, 400); }
+    if (!isAddress(rawAddr)) return json({ error: 'invalid_address' }, 400);
+    const addr = normalise(rawAddr);
+    if (isOwnToken(addr, ctx.config)) return json({ error: 'not_found' }, 404);
+    const rep = ctx.cache.last(addr);
+    if (!rep || !rep.token || !isReportComplete(rep)) return json({ error: 'not_found' }, 404);
+    const png = renderTokenOgPng(rep, ctx.config.siteDomain || url.host);
+    return new Response(new Uint8Array(png), {
+      status: 200,
+      headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=300' },
+    });
   }
 
   if (method === 'GET' && path === '/api/health') {
@@ -93,22 +149,30 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
     const addr = normalise(rawAddr);
     let title: string;
     let desc: string;
+    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
+    let ogImg = `${origin}/og.png`;
     if (isOwnToken(addr, ctx.config)) {
       title = 'Aletheia Token · On-Chain Facts · Aletheia';
       desc = 'On-chain facts for the Aletheia token. Aletheia never scores its own token.';
     } else {
-      const last = await ctx.store.lastScan(addr).catch(() => null);
-      title = last ? `$${last.symbol} · ${last.score ?? '—'} ${last.band ? BAND[last.band] : 'NOT ENOUGH DATA'} · Aletheia` : 'Scan this token on Aletheia';
-      desc = last ? 'Creator, holders, liquidity, contract and socials, checked on Elysium. A score is a signal, not a guarantee.' : 'AI risk scan for new tokens on Elysium.';
+      const liveRep = ctx.cache.last(addr);
+      const completeRep = liveRep && liveRep.token && isReportComplete(liveRep) ? liveRep : null;
+      const stored = await ctx.store.lastScan(addr).catch(() => null);
+      const last = stored ?? (completeRep ? { symbol: completeRep.token!.symbol, score: completeRep.score, band: completeRep.band } : null);
+      const hasScore = last && last.score !== null && last.band;
+      title = hasScore ? `$${last.symbol} · ${last.score} ${BAND[last.band!]} · Aletheia` : 'Scan this token on Aletheia';
+      desc = hasScore
+        ? 'Creator, holders, liquidity, contract and socials, checked on Elysium. A score is a signal, not a guarantee.'
+        : 'AI risk scan for new tokens on Elysium.';
+      if (completeRep) ogImg = `${origin}/og/${addr}.png`;
     }
-    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
     const t = esc(title);
     const d = esc(desc);
     const html = baseHtml
       .replace(/<title>[^<]*<\/title>/, () => `<title>${t}</title>`)
       .replace(/(property="og:title" content=")[^"]*"/, (_m, p1: string) => `${p1}${t}"`)
       .replace(/(property="og:description" content=")[^"]*"/, (_m, p1: string) => `${p1}${d}"`)
-      .replace(/(property="og:image" content=")\/og\.png"/, (_m, p1: string) => `${p1}${esc(origin)}/og.png"`);
+      .replace(/(property="og:image" content=")\/og\.png"/, (_m, p1: string) => `${p1}${esc(ogImg)}"`);
     return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' } });
   }
 

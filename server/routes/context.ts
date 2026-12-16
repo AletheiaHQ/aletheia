@@ -18,6 +18,8 @@ export interface RouteCtx {
   cache: ReportCache;
   scan: (address: string, opts?: { fresh?: boolean }) => Promise<ScanReport | null>;
   freshness: () => Freshness | null;
+  lastTickAgeSec?: () => number | null;
+  rpcLatencyMs?: () => number | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   htmlTemplate: () => string;

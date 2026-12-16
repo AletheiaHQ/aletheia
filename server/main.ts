@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rpcConfig, ethCall } from '../src/chain/rpc';
+import { rpcConfig, rpcStats, rpcLatencyMs, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
 import { scanToken, decodeString } from '../src/scan/scanToken';
 import { short, pad32, isAddress } from '../src/lib/address';
@@ -14,9 +14,9 @@ import { loadConfig, type AppStore, type Freshness, type LaunchRow } from './typ
 import { createMemoryStore } from './db/memoryStore';
 import { createPgStore } from './db/pgStore';
 import { createAiClient } from './ai';
-import { createReportCache, createScanQueue } from './engine/cache';
+import { createReportCache, createScanQueue, isReportComplete } from './engine/cache';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
-import { bucketLaunches, groupCreatorsByDay } from './pulse';
+import { bucketLaunches, bucketCreatorHours, groupCreatorsByDay, createCreatorFarmTracker, createPulseWriter, FARM_THRESHOLD_24H } from './pulse';
 import { createUnifiedServer } from './http';
 import { isOwnToken } from './routes/context';
 import { BLOCK_TIME_S } from '../src/chain/launchpads';
@@ -43,7 +43,7 @@ async function main() {
   const config = loadConfig(process.env);
   rpcConfig.url = config.rpcUrl;
   rpcConfig.callUrl = config.rpcCallUrl;
-  rpcConfig.maxInFlight = config.rpcCallUrl ? 8 : 4;
+  rpcConfig.maxInFlight = config.rpcCallUrl ? 8 : 5;
 
   const dbConfigured = config.databaseUrl.length > 0;
   let store: AppStore;
@@ -92,12 +92,14 @@ async function main() {
   }
 
   let srv!: ReturnType<typeof createUnifiedServer>;
+  let watcher: ReturnType<typeof startWatcher> | null = null;
 
   const queue = createScanQueue(async (a, lane) => {
     const t0 = Date.now();
     const r = trimReport(await scanToken(a));
     cache.put(a, r);
-    if (!r.error && r.token) {
+    const complete = isReportComplete(r);
+    if (complete && r.token) {
       srv.scanned(a, r);
       if (lane === 'auto' && !isOwnToken(r.token.address, config)) {
         void store.logScan({
@@ -110,10 +112,13 @@ async function main() {
           at: Date.now(),
         }).catch(() => {});
       }
+    } else if (!complete && r.token && lane === 'user') {
+      // Incomplete server scan: never cache; retry quietly in background (B1)
+      setTimeout(() => { queue.request(a, 'auto')?.catch(() => {}); }, 10_000).unref();
     }
-    log('scanned', { token: a, lane, ms: Date.now() - t0, score: r.score, error: r.error ?? null });
+    log('scanned', { token: a, lane, ms: Date.now() - t0, score: r.score, complete, error: r.error ?? null });
     return r;
-  }, { concurrency: config.concurrency });
+  }, { autoConcurrency: config.concurrency, userConcurrency: Math.max(config.concurrency, 2), jobTimeoutMs: 35_000 });
 
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidate = path.resolve(here, '..', '..', 'dist');
@@ -132,9 +137,11 @@ async function main() {
         if (hit) return Promise.resolve(hit);
       }
       const p = queue.request(a, 'user');
-      return p ?? Promise.resolve(null);
+      return p ? p.catch(() => null) : Promise.resolve(null);
     },
     freshness: () => fresh,
+    lastTickAgeSec: () => watcher?.lastTickAgeSec() ?? 0,
+    rpcLatencyMs: () => rpcLatencyMs(),
     queueInfo: () => queue.waiting,
     tierOf,
   });
@@ -171,52 +178,124 @@ async function main() {
   }
 
   const lastBlockState = await store.getState('last_block').catch(() => null);
+  // R3: Hydrate rolling 24h creator launch counts per hour so each pre-restart hour drops out as it leaves the 24h window
+  const startupAtSec = Math.floor(Date.now() / 1000);
+  const sinceHour = Math.floor(startupAtSec / 3600) * 3600 - 23 * 3600;
+  const initialCreatorHours = store.creatorHourCountsSince
+    ? await store.creatorHourCountsSince(sinceHour).catch(() => [])
+    : [];
+  if (initialCreatorHours.length) {
+    log('creator_window_hydrated', { rows: initialCreatorHours.length });
+  }
+  const farmTracker = createCreatorFarmTracker(initialCreatorHours, { threshold: FARM_THRESHOLD_24H });
+  // R2: Bounded FIFO writer keeps the live feed running during DB outages and drains missed batches in order on recovery
+  const pulseWriter = createPulseWriter(store, {
+    maxPending: 200,
+    onError: (e, pending) => log('pulse_batch_error', { error: String((e as Error)?.message ?? e), pending }),
+  });
+
   // Warm RAM launch cache on restart so Home ticker & /live radar aren't empty when last_block is near head
   if (lastBlockState !== null) {
     void warmLaunchCache({ cache, lookback: 6000, symbolOf })
-      .then((warmed) => { if (warmed.length) log('cache_warmed', { launches: warmed.length }); })
+      .then((warmed) => {
+        if (!warmed.length) return;
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const l of warmed) {
+          if (l.creator) {
+            const n24 = farmTracker.count24h(l.creator, nowSec);
+            l.creatorLaunches24h = n24;
+            l.launchFarm = n24 >= FARM_THRESHOLD_24H;
+          }
+        }
+        log('cache_warmed', { launches: warmed.length });
+      })
       .catch(() => {});
   }
-  const watcher = startWatcher({
+
+  watcher = startWatcher({
     initialLastBlock: lastBlockState,
+    tickTimeoutMs: 30_000,
+    watchdogMs: 60_000,
+    maxWatchdogRestarts: 3,
     onLaunches: async (rows: Launch[], meta) => {
       // Persist Pulse launch & creator counts atomically even if rows is empty (advances last_block)
       const chainLaunches = rows.map((l) => ({
         launchpad: l.launchpad,
         block: l.block,
+        timestamp: l.timestamp,
         creator: l.creator || null,
         token: l.token || null,
       }));
       const { counts } = bucketLaunches(chainLaunches, meta.head, meta.ts);
       const creatorsByDay = groupCreatorsByDay(chainLaunches, meta.head, meta.ts);
-      await store.recordPulseBatch({
+      const creatorHours = bucketCreatorHours(chainLaunches, meta.head, meta.ts);
+      const oldestTs = rows.length ? Math.min(...rows.map((r) => r.timestamp)) : Math.floor(meta.ts - (meta.head - meta.from) * BLOCK_TIME_S);
+      const batchRes = await pulseWriter.write({
         counts,
         creatorsByDay,
+        creatorHours,
+        fromBlock: meta.from,
         lastBlock: meta.to,
-        since: Math.floor(meta.ts - (meta.head - meta.from) * BLOCK_TIME_S),
-      }).catch((e) => log('pulse_batch_error', { error: String((e as Error)?.message ?? e) }));
+        since: oldestTs,
+      });
 
-      if (!rows.length) return;
+      // R2: If the store rejected a duplicate or overlapping batch, return its lastBlock immediately without double-counting in farmTracker
+      if (batchRes && !batchRes.applied) {
+        return { lastBlock: batchRes.lastBlock };
+      }
+
+      if (!rows.length) return batchRes ? { lastBlock: batchRes.lastBlock } : undefined;
+      const countsByCreator = new Map<string, number>();
+      const nowSec = Math.max(meta.ts, Math.floor(Date.now() / 1000));
+      for (const l of rows) {
+        if (l.creator) countsByCreator.set(l.creator.toLowerCase(), farmTracker.record(l.creator, l.timestamp, nowSec));
+      }
       // Pulse counts every launch above; live feed & symbol lookups only need the newest 30 per batch (1 Multicall3 call)
       const newest = rows.slice(0, 30);
       const symMap = await resolveSymbols(newest.map((l) => l.token));
-      const withSym: LaunchRow[] = newest.map((l) => ({ ...l, symbol: symMap.get(l.token.toLowerCase()) ?? short(l.token) }));
+      const withSym: LaunchRow[] = newest.map((l) => {
+        const n24 = l.creator ? (countsByCreator.get(l.creator.toLowerCase()) ?? 1) : 1;
+        return {
+          ...l,
+          symbol: symMap.get(l.token.toLowerCase()) ?? short(l.token),
+          creatorLaunches24h: n24,
+          launchFarm: n24 >= FARM_THRESHOLD_24H,
+        };
+      });
       const added = cache.addLaunches(withSym);
       for (const l of added) srv.launch(l);
       if (added.length) log('launches', { n: added.length, totalBatch: rows.length, newest: added[0].token });
       if (config.autoScan) {
-        for (const l of added.slice(0, 15)) {
+        // Catch-up guard (7.0 step 0 #5): only auto-scan launches from the last hour;
+        // B22: throttle repeat auto-scans from already-flagged launch farms so legitimate tokens & user scans stay fast
+        const cutoffSec = meta.ts - 3600;
+        const recentNonFarm = added.filter((x) => x.timestamp >= cutoffSec && !x.launchFarm).slice(0, 8);
+        const recentFarm = added.filter((x) => x.timestamp >= cutoffSec && x.launchFarm).slice(0, 1);
+        for (const l of [...recentNonFarm, ...recentFarm]) {
           if (!isOwnToken(l.token, config)) queue.request(l.token, 'auto')?.catch(() => {});
         }
       }
+      return batchRes ? { lastBlock: batchRes.lastBlock } : undefined;
     },
     onHead: (h) => {
+      if (pulseWriter.pending > 0) void pulseWriter.flush();
       const changed = !fresh || fresh.head !== h.head;
       fresh = { head: h.head, indexed: h.indexed, ts: h.ts };
       if (changed) srv.head(fresh);
     },
     onError: (e) => log('watch_error', { error: String((e as Error)?.message ?? e).slice(0, 200) }),
+    onWatchdog: (restarts, ageMs) => log('watcher_watchdog_restart', { restarts, ageSec: Math.round(ageMs / 1000), rpc: rpcStats(), queue: queue.waiting }),
+    onFatal: (reason) => {
+      log('watcher_watchdog_fatal', { reason, rpc: rpcStats(), queue: queue.waiting });
+      process.exit(1);
+    },
   });
+
+  // Log RPC slot utilization & queue length once a minute (7.0 step 0 #1)
+  const rpcLogTimer = setInterval(() => {
+    log('rpc_stats', { ...rpcStats(), latencyMs: rpcLatencyMs(), queue: queue.waiting, lastTickAgeSec: watcher?.lastTickAgeSec() ?? null });
+  }, 60_000);
+  rpcLogTimer.unref();
 
   // Prune expired hits, nonces, summaries, and old pulse buckets every 30 minutes
   const pruneTimer = setInterval(() => {
@@ -226,7 +305,8 @@ async function main() {
 
   const shutdown = async () => {
     log('shutting_down');
-    watcher.stop();
+    watcher?.stop();
+    clearInterval(rpcLogTimer);
     clearInterval(pruneTimer);
     await srv.close().catch(() => {});
     await store.close().catch(() => {});

@@ -1,6 +1,6 @@
 // Newest launches on Montra, Ascend and Eleos, read from the chain (docs/launchpads.md).
 import type { Launch, Launchpad } from '../lib/types';
-import { rpc, getLogs, blockNumber } from './rpc';
+import { rpc, getLogs, blockNumber, blockTimestamp, interpolateBlockTs } from './rpc';
 import { LAUNCHPADS, INITIALIZE_TOPIC, TRANSFER_TOPIC, BLOCK_TIME_S, launchpadOfInit, type RpcLog } from './launchpads';
 import { fromWord } from '../lib/address';
 
@@ -49,14 +49,27 @@ export async function recentLaunches(sinceBlocks = 600): Promise<Launch[]> {
 export { headInfo };
 
 /**
- * Launches between two blocks (inclusive), newest first; timestamps from the head block.
+ * Launches between two blocks (inclusive), newest first; timestamps interpolated from real block timestamps
+ * at both ends of the range (never relying on a fixed block time constant — 4.1).
  * strict: a launchpad that fails makes the whole call fail, so the engine retries the same range instead of losing it.
  */
 export async function launchesInRange(from: number, to: number, head: number, headTs: number, opts: { strict?: boolean } = {}): Promise<Launch[]> {
   const soft = <T,>(p: Promise<T[]>) => (opts.strict ? p : p.catch(() => [] as T[]));
-  const parts = await Promise.all([soft(launcherEvents('montra', from, to)), soft(launcherEvents('eleos', from, to)), soft(ascendLaunches(from, to, !!opts.strict))]);
+  const fromTsP = to > from + 10 ? blockTimestamp(from).catch(() => null) : Promise.resolve(null);
+  const [parts, fromTs] = await Promise.all([
+    Promise.all([soft(launcherEvents('montra', from, to)), soft(launcherEvents('eleos', from, to)), soft(ascendLaunches(from, to, !!opts.strict))]),
+    fromTsP,
+  ]);
+  const toTsP = fromTs !== null && to < head - 50 ? blockTimestamp(to).catch(() => headTs) : Promise.resolve(headTs);
+  const toTs = await toTsP;
+  const endBlock = to < head - 50 ? to : head;
   return parts.flat()
-    .map((l) => ({ ...l, timestamp: headTs - (head - l.block) * BLOCK_TIME_S }))
+    .map((l) => ({
+      ...l,
+      timestamp: fromTs !== null && toTs > fromTs
+        ? interpolateBlockTs(l.block, from, fromTs, endBlock, toTs)
+        : headTs - (head - l.block) * BLOCK_TIME_S,
+    }))
     .sort((a, b) => b.block - a.block);
 }
 
