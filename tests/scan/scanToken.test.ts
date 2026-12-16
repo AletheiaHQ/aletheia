@@ -10,12 +10,14 @@ vi.mock('../../src/scan/launchInfo', () => ({ findLaunch: vi.fn(async () => ({ l
 const ok = (id: CheckResult['id'], level: CheckResult['level'] = 'low'): CheckResult => ({ id, level, value: id, evidence: [] });
 const checks = {
   runCreator: vi.fn(async () => ok('creator', 'high')), runHolders: vi.fn(async () => ok('holders')),
+  runExit: vi.fn(async () => ({ check: ok('exit'), exit: { state: 'quoted', sizes: [], feePct: 1, maxImpactPct: 1, transferBlocked: false, simulatedBlock: 10, simulatedBlockTs: 1_800_000_000, simulatedAt: Date.now() } })),
   runLiquidity: vi.fn(async () => ok('liquidity')), runContract: vi.fn(async () => ok('contract')), runSocials: vi.fn(async () => ok('socials')),
 };
 vi.mock('../../src/scan/checks/creator', () => ({ runCreator: (...a: any[]) => (checks.runCreator as any)(...a) }));
 vi.mock('../../src/scan/checks/holders', () => ({ runHolders: (...a: any[]) => (checks.runHolders as any)(...a) }));
+vi.mock('../../src/scan/checks/exit', () => ({ runExit: (...a: any[]) => (checks.runExit as any)(...a) }));
 vi.mock('../../src/scan/checks/liquidity', () => ({ runLiquidity: (...a: any[]) => (checks.runLiquidity as any)(...a) }));
-vi.mock('../../src/scan/checks/contract', () => ({ runContract: (...a: any[]) => (checks.runContract as any)(...a) }));
+vi.mock('../../src/scan/checks/contract', () => ({ runContract: (...a: any[]) => (checks.runContract as any)(...a), applyHookXRay: (c: any) => c }));
 vi.mock('../../src/scan/checks/socials', () => ({ runSocials: (...a: any[]) => (checks.runSocials as any)(...a) }));
 
 import { scanToken, decodeString } from '../../src/scan/scanToken';
@@ -64,13 +66,13 @@ describe('scanToken', () => {
     rpcMock.ethCall.mockRejectedValue(new RpcError('eth_call timed out', 'timeout'));
     expect((await scanToken(ADDR)).error).toBe('unavailable');
   });
-  it('happy path: 5 checks in order, onCheck called 5 times, score computed', async () => {
+  it('happy path: 6 checks in order, onCheck called 6 times, score computed', async () => {
     const seen: string[] = [];
     const r = await scanToken(ADDR, { onCheck: (c) => seen.push(c.id) });
-    expect(r.checks.map((c) => c.id)).toEqual(['creator', 'holders', 'liquidity', 'contract', 'socials']);
-    expect(seen.sort()).toEqual(['contract', 'creator', 'holders', 'liquidity', 'socials']);
+    expect(r.checks.map((c) => c.id)).toEqual(['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials']);
+    expect(seen.sort()).toEqual(['contract', 'creator', 'exit', 'holders', 'liquidity', 'socials']);
     expect(r.token).toMatchObject({ symbol: 'MOONRA', launchpad: 'montra', createdBlock: 5 });
-    expect(r.score).toBe(35); expect(r.band).toBe('caution');
+    expect(r.score).toBe(31); expect(r.band).toBe('caution');
   });
   it('a check that never resolves becomes unknown after 15 s', async () => {
     vi.useFakeTimers();

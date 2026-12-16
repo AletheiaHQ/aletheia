@@ -3,7 +3,8 @@ import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { ScanReport, Tier } from '../src/lib/types';
+import type { ScanReport, Tier, TokenInfo } from '../src/lib/types';
+import type { SingleSellQuoteResult } from '../src/chain/quote';
 import type { AiClient } from './ai';
 import type { ReportCache } from './engine/cache';
 import { dispatchRoute, type RouteCtx } from './routes/context';
@@ -47,6 +48,9 @@ export interface UnifiedServerDeps {
   ai: AiClient;
   cache: ReportCache;
   scan: (address: string, opts?: { fresh?: boolean }) => Promise<ScanReport | null>;
+  refreshExit?: (address: string, current: ScanReport) => Promise<ScanReport>;
+  quoteSell?: (token: TokenInfo, usdIn: number) => Promise<SingleSellQuoteResult>;
+  onReportUpdated?: (address: string, report: ScanReport) => void;
   freshness: () => Freshness | null;
   lastTickAgeSec?: () => number | null;
   rpcLatencyMs?: () => number | null;
@@ -87,17 +91,75 @@ const SECURITY_HEADERS: Record<string, string> = {
   ].join('; '),
 };
 
-async function writeWebResponse(webRes: Response, res: http.ServerResponse) {
-  const headers: Record<string, string | string[]> = { ...SECURITY_HEADERS };
+function isHttpsRequest(req: http.IncomingMessage): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
+  if (xfProto === 'https') return true;
+  return Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+}
+
+function responseHeaders(req: http.IncomingMessage, extra: Record<string, string | string[]> = {}): Record<string, string | string[]> {
+  return {
+    ...SECURITY_HEADERS,
+    ...(isHttpsRequest(req) ? { 'strict-transport-security': 'max-age=31536000' } : {}),
+    ...extra,
+  };
+}
+
+const GZIP_MIN_BYTES = 1024;
+
+function isGzippableContentType(ct: string): boolean {
+  const mime = ct.split(';')[0].trim().toLowerCase();
+  return mime === 'text/html' || mime === 'application/json';
+}
+
+function appendVary(headers: Record<string, string | string[]>, token: string) {
+  const existingKey = Object.keys(headers).find((k) => k.toLowerCase() === 'vary');
+  if (!existingKey) {
+    headers['vary'] = token;
+    return;
+  }
+  const cur = Array.isArray(headers[existingKey]) ? headers[existingKey].join(', ') : headers[existingKey];
+  if (!cur.toLowerCase().split(',').map((s) => s.trim()).includes(token.toLowerCase())) {
+    headers[existingKey] = `${cur}, ${token}`;
+  }
+}
+
+async function writeWebResponse(webRes: Response, req: http.IncomingMessage, res: http.ServerResponse) {
+  const headers: Record<string, string | string[]> = responseHeaders(req);
   webRes.headers.forEach((v, k) => {
     if (k.toLowerCase() === 'set-cookie') return;
-    headers[k] = v;
+    headers[k.toLowerCase()] = v;
   });
   const cookies = typeof webRes.headers.getSetCookie === 'function' ? webRes.headers.getSetCookie() : [];
   if (cookies.length) headers['set-cookie'] = cookies;
 
+  const ct = String(headers['content-type'] ?? '');
+  const alreadyEncoded = 'content-encoding' in headers;
+  const gzippable = !alreadyEncoded && isGzippableContentType(ct);
+
+  // E3: Compress HTML and JSON responses above 1 KB when the client accepts gzip, and always send vary: accept-encoding
+  if (gzippable && webRes.body) {
+    const raw = Buffer.from(await webRes.arrayBuffer());
+    if (raw.length > GZIP_MIN_BYTES) {
+      appendVary(headers, 'accept-encoding');
+      const acceptEnc = String(req.headers['accept-encoding'] ?? '');
+      if (/\bgzip\b/i.test(acceptEnc)) {
+        const gz = zlib.gzipSync(raw);
+        headers['content-encoding'] = 'gzip';
+        headers['content-length'] = String(gz.length);
+        res.writeHead(webRes.status, headers);
+        res.end(req.method === 'HEAD' ? undefined : gz);
+        return;
+      }
+    }
+    headers['content-length'] = String(raw.length);
+    res.writeHead(webRes.status, headers);
+    res.end(req.method === 'HEAD' ? undefined : raw);
+    return;
+  }
+
   res.writeHead(webRes.status, headers);
-  if (!webRes.body) {
+  if (!webRes.body || req.method === 'HEAD') {
     res.end();
     return;
   }
@@ -114,11 +176,20 @@ async function writeWebResponse(webRes: Response, res: http.ServerResponse) {
   }
 }
 
+interface StaticCacheEntry {
+  raw: Buffer;
+  gz: Buffer | null;
+  mime: string;
+  cacheControl: string;
+}
+
 export function createUnifiedServer(deps: UnifiedServerDeps) {
   const rootDir = path.resolve(deps.distDir);
   const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep;
   const indexPath = path.join(rootDir, 'index.html');
   let cachedIndex: string | null = null;
+  const staticCache = new Map<string, StaticCacheEntry>();
+  const STATIC_CACHE_MAX = 500;
   const htmlTemplate = () => {
     if (cachedIndex !== null) return cachedIndex;
     try { cachedIndex = fs.readFileSync(indexPath, 'utf8'); } catch { cachedIndex = '<!doctype html><html><head><title>Aletheia</title></head><body></body></html>'; }
@@ -128,12 +199,12 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
   const serveStatic = (req: http.IncomingMessage, res: http.ServerResponse, pathname: string): boolean => {
     let decoded: string;
     try { decoded = decodeURIComponent(pathname); } catch {
-      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(400, responseHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));
       res.end(JSON.stringify({ error: 'bad_request' }));
       return true;
     }
     if (decoded.includes('\0')) {
-      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(400, responseHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));
       res.end(JSON.stringify({ error: 'bad_request' }));
       return true;
     }
@@ -141,7 +212,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
     const target = path.resolve(rootDir, rel);
     if (target !== rootDir && !target.startsWith(rootPrefix)) {
-      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(400, responseHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));
       res.end(JSON.stringify({ error: 'bad_request' }));
       return true;
     }
@@ -154,31 +225,43 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     }
 
     if (!fileToServe) return false;
-    const ext = path.extname(fileToServe).toLowerCase();
-    const mime = MIME[ext] ?? 'application/octet-stream';
-    const isHashedAsset = pathname.startsWith('/assets/');
-    const cacheControl = fileToServe === indexPath
-      ? 'no-cache'
-      : isHashedAsset
-        ? 'public, max-age=31536000, immutable'
-        : 'public, max-age=300';
+    let entry = staticCache.get(fileToServe);
+    if (!entry) {
+      const ext = path.extname(fileToServe).toLowerCase();
+      const mime = MIME[ext] ?? 'application/octet-stream';
+      const isHashedAsset = pathname.startsWith('/assets/');
+      const cacheControl = fileToServe === indexPath
+        ? 'no-cache'
+        : isHashedAsset
+          ? 'public, max-age=31536000, immutable'
+          : 'public, max-age=300';
+      const raw = fs.readFileSync(fileToServe);
+      const gz = COMPRESSIBLE.has(ext) && raw.length > 1024 ? zlib.gzipSync(raw) : null;
+      entry = { raw, gz, mime, cacheControl };
+      if (staticCache.size >= STATIC_CACHE_MAX) {
+        const oldest = staticCache.keys().next().value;
+        if (oldest !== undefined) staticCache.delete(oldest);
+      }
+      staticCache.set(fileToServe, entry);
+    }
 
-    const raw = fs.readFileSync(fileToServe);
     const acceptEnc = String(req.headers['accept-encoding'] ?? '');
-    if (COMPRESSIBLE.has(ext) && raw.length > 1024 && acceptEnc.includes('gzip')) {
-      const gz = zlib.gzipSync(raw);
-      res.writeHead(200, {
-        ...SECURITY_HEADERS,
-        'content-type': mime,
+    if (entry.gz && acceptEnc.includes('gzip')) {
+      res.writeHead(200, responseHeaders(req, {
+        'content-type': entry.mime,
         'content-encoding': 'gzip',
-        'cache-control': cacheControl,
+        'cache-control': entry.cacheControl,
         vary: 'accept-encoding',
-      });
-      res.end(gz);
+      }));
+      res.end(entry.gz);
       return true;
     }
-    res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': mime, 'cache-control': cacheControl });
-    res.end(raw);
+    res.writeHead(200, responseHeaders(req, {
+      'content-type': entry.mime,
+      'cache-control': entry.cacheControl,
+      ...(entry.gz ? { vary: 'accept-encoding' } : {}),
+    }));
+    res.end(req.method === 'HEAD' ? undefined : entry.raw);
     return true;
   };
 
@@ -186,7 +269,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     const method = (req.method ?? 'GET').toUpperCase();
     const rawUrl = req.url ?? '/';
     if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
-      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(400, responseHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));
       res.end(JSON.stringify({ error: 'bad_request' }));
       return;
     }
@@ -196,7 +279,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     try {
       url = new URL(rawUrl, `${proto}://${host}`);
     } catch {
-      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(400, responseHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));
       res.end(JSON.stringify({ error: 'bad_request' }));
       return;
     }
@@ -225,6 +308,12 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         ai: deps.ai,
         cache: deps.cache,
         scan: deps.scan,
+        refreshExit: deps.refreshExit,
+        quoteSell: deps.quoteSell,
+        onReportUpdated: (a, r) => {
+          deps.onReportUpdated?.(a, r);
+          broadcast({ type: 'scan', address: a.toLowerCase(), report: r, score: r.score, band: r.band, forcedHigh: r.forcedHigh ?? null, forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []) });
+        },
         freshness: deps.freshness,
         lastTickAgeSec: deps.lastTickAgeSec,
         rpcLatencyMs: deps.rpcLatencyMs,
@@ -237,7 +326,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
 
       const routeRes = await dispatchRoute(webReq, ctx);
       if (routeRes) {
-        await writeWebResponse(routeRes, res);
+        await writeWebResponse(routeRes, req, res);
         return;
       }
 
@@ -245,11 +334,11 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         if (serveStatic(req, res, url.pathname)) return;
       }
 
-      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(404, responseHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));
       res.end(JSON.stringify({ error: 'not_found' }));
     } catch {
       if (!res.headersSent) {
-        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+        res.writeHead(500, responseHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));
         res.end(JSON.stringify({ error: 'internal_error' }));
       } else if (!res.writableEnded) {
         res.end();
@@ -305,7 +394,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     server,
     broadcast,
     launch: (l: LaunchRow) => broadcast({ type: 'launch', launch: launchView(l, undefined) }),
-    scanned: (address: string, r: ScanReport) => broadcast({ type: 'scan', address: address.toLowerCase(), report: r, score: r.score, band: r.band, forcedHigh: r.forcedHigh ?? null }),
+    scanned: (address: string, r: ScanReport) => broadcast({ type: 'scan', address: address.toLowerCase(), report: r, score: r.score, band: r.band, forcedHigh: r.forcedHigh ?? null, forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []) }),
     head: (f: Freshness) => broadcast({ type: 'head', freshness: f }),
     get clients() { return wss.clients.size; },
     close,

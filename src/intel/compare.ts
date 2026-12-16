@@ -1,9 +1,9 @@
-// Compare: the same five checks side by side, and one sentence on the biggest difference.
+// Compare: the same six checks side by side, and one sentence on the biggest difference.
 import type { CheckId, Level, ScanReport } from '../lib/types';
 import { CHECK_IDS } from '../lib/types';
 import { SCORE } from '../scan/config';
 
-const NAME: Record<CheckId, string> = { creator: 'creator', holders: 'holders', liquidity: 'liquidity', contract: 'contract', socials: 'socials' };
+const NAME: Record<CheckId, string> = { creator: 'creator', holders: 'holders', exit: 'exit', liquidity: 'liquidity', contract: 'contract + hook', socials: 'socials' };
 const pts = (l: Level) => (l === 'unknown' ? null : SCORE.points[l]);
 
 export function compareReports(reports: ScanReport[]): { rows: { check: CheckId; cells: { value: string; level: Level }[] }[]; sentence: string } {
@@ -19,7 +19,7 @@ export function compareReports(reports: ScanReport[]): { rows: { check: CheckId;
       best = { id: row.check, weightedGap, gap };
     }
   }
-  if (!best) return { rows, sentence: 'These tokens score the same on all five checks.' };
+  if (!best) return { rows, sentence: 'These tokens score the same on all six checks.' };
   const row = rows.find((r) => r.check === best!.id)!;
   const parts = reports.map((r, i) => `$${r.token?.symbol ?? '?'} ${row.cells[i].value}`).join(', ');
   return { rows, sentence: `The biggest difference is the ${NAME[best.id]}: ${parts}.` };

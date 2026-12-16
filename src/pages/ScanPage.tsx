@@ -1,14 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { scanToken } from '../scan/scanToken';
+import { refreshExitOnReport } from '../scan/scanToken';
+import { scanServerFirst, RATE_LIMIT_WAIT_MESSAGE } from '../scan/serverFirst';
 import { templateSummary } from '../scan/template';
 import { api } from '../api/client';
 import { radar } from '../scan/radar';
 import { isAddress, isOwnToken, normalise, short } from '../lib/address';
 import { LAUNCHPADS } from '../chain/launchpads';
-import { CHECK_IDS, type CheckResult, type ScanReport, type Level } from '../lib/types';
+import { CHECK_IDS, type CheckResult, type ExitSimulation, type HookXRay, type ScanReport, type Level } from '../lib/types';
 import { SCORE } from '../scan/config';
-import { whyScore, isReportComplete } from '../scan/score';
+import { whyScore, isReportComplete, forcedHighList } from '../scan/score';
+import { formatExitUsd, exitSizeStatusText } from '../scan/checks/exit';
 import { saveCard } from '../card/renderCard';
 import { copyText } from '../components/copy';
 import { TokenFacts } from '../components/TokenFacts';
@@ -16,14 +18,143 @@ import { useWatchlist, useCreatorWatchlist } from '../watch/watchlist';
 import { useSession } from '../wallet/session';
 import { tierLimits } from '../wallet/tier';
 
-const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
+const NAME: Record<CheckResult['id'], string> = {
+  creator: 'Creator',
+  holders: 'Holders',
+  exit: 'Exit',
+  liquidity: 'Liquidity',
+  contract: 'Contract + hook',
+  socials: 'Socials',
+};
 const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
 const BAND_TEXT = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 const RING = 704; // circumference of the r=112 gauge ring
+const EXPLORER_ADDR = (a: string) => `https://elysium.kinetiq.xyz/address/${a}`;
 
-function Ring({ score, band }: { score: number | null; band: ScanReport['band'] }) {
+function formatSimAge(exit: ExitSimulation, cacheAgeSec: number | null, nowMs: number): string {
+  const fromTs = exit.simulatedBlockTs !== null ? Math.max(0, Math.floor(nowMs / 1000 - exit.simulatedBlockTs)) : null;
+  const fromAt = Math.max(0, Math.floor((nowMs - exit.simulatedAt) / 1000));
+  const sec = Math.max(cacheAgeSec ?? 0, fromTs ?? fromAt);
+  const when = sec < 5 ? 'just now' : sec < 60 ? `${sec}s ago` : sec < 3600 ? `${Math.floor(sec / 60)}m ago` : `${Math.floor(sec / 3600)}h ago`;
+  const blk = exit.simulatedBlock !== null ? ` at block #${exit.simulatedBlock.toLocaleString('en-US')}` : '';
+  return `Simulated ${when}${blk}. Real results change with every trade.`;
+}
+
+function ExitDetail({
+  exit,
+  cacheAgeSec,
+  nowMs,
+}: {
+  exit: ExitSimulation;
+  cacheAgeSec: number | null;
+  nowMs: number;
+}) {
+  return (
+    <div className="exit-box">
+      {exit.sizes.length > 0 && (
+        <div className="exit-table" role="table" aria-label="Simulated sell sizes">
+          <div className="exit-tr exit-th" role="row">
+            <span role="columnheader">Sell</span>
+            <span role="columnheader">Est. return</span>
+            <span role="columnheader">{exit.feePct === null ? 'Price impact and fees' : 'Impact'}</span>
+          </div>
+          {exit.sizes.map((s) => (
+            <div key={s.usdIn} className="exit-tr" role="row">
+              <span role="cell">${s.usdIn.toLocaleString('en-US')}</span>
+              <span role="cell" className={s.status === 'quoted' ? 'ok' : 'muted'}>
+                {s.status === 'quoted' && s.usdOut !== null
+                  ? formatExitUsd(s.usdOut)
+                  : exitSizeStatusText(s.status)}
+              </span>
+              <span role="cell" className="muted">
+                {s.status === 'quoted' && s.impactPct !== null ? `${s.impactPct}%` : '—'}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="exit-meta">{formatSimAge(exit, cacheAgeSec, nowMs)}</p>
+    </div>
+  );
+}
+
+function HookPanel({
+  hx,
+  copied,
+  onCopy,
+}: {
+  hx: HookXRay;
+  copied: boolean;
+  onCopy: (addr: string) => void;
+}) {
+  return (
+    <details className="hook-panel">
+      <summary>
+        <span>Hook details · {hx.name}</span>
+        <span className="pl" aria-hidden="true" />
+      </summary>
+      <div className="hook-body">
+        <div className="hook-kv">
+          <span>Address</span>
+          <b>
+            {hx.address ? (
+              <span className="hook-addr">
+                <code>{short(hx.address)}</code>
+                <button type="button" className="hook-btn" onClick={() => onCopy(hx.address!)}>
+                  {copied ? 'Copied ✓' : 'Copy'}
+                </button>
+                <a className="hook-link" href={EXPLORER_ADDR(hx.address)} target="_blank" rel="noopener noreferrer">
+                  Explorer ↗
+                </a>
+              </span>
+            ) : (
+              'None'
+            )}
+          </b>
+        </div>
+        <div className="hook-kv">
+          <span>Hook</span>
+          <b>{hx.isCustom ? 'custom' : hx.name}</b>
+        </div>
+        <div className="hook-kv">
+          <span>Dynamic fee</span>
+          <b>{hx.dynamicFee ? 'yes' : 'no'}</b>
+        </div>
+        <div className="hook-kv">
+          <span>Upgradeable</span>
+          <b>{hx.upgradeable === true ? 'yes' : hx.upgradeable === false ? 'no' : 'unknown'}</b>
+        </div>
+        <div className="hook-kv">
+          <span>Measured fee</span>
+          <b>{hx.measuredSellFeePct !== null ? `${hx.measuredSellFeePct}%` : 'not simulated'}</b>
+        </div>
+        <div className="hook-kv">
+          <span>LP lock</span>
+          <b>{hx.lockSummary}</b>
+        </div>
+        <div className="hook-perms">
+          <span className="hook-plabel">Permissions (what this hook can do)</span>
+          {hx.permissions.length > 0 ? (
+            <ul>
+              {hx.permissions.map((p) => (
+                <li key={p.name}>
+                  <code>{p.name}</code>: {p.label}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="hook-none">No hook permissions active.</p>
+          )}
+        </div>
+      </div>
+    </details>
+  );
+}
+
+function Ring({ score, band, partial, hasForcedHigh }: { score: number | null; band: ScanReport['band']; partial?: boolean; hasForcedHigh?: boolean }) {
   const [shown, setShown] = useState(0);
-  const c = band ? COLOR[band] : COLOR.unknown;
+  const neutral = Boolean(partial && band === 'low' && !hasForcedHigh);
+  const c = neutral ? COLOR.unknown : (band ? COLOR[band] : COLOR.unknown);
   useEffect(() => {
     if (score === null) return;
     const t0 = performance.now(); let raf = 0;
@@ -35,12 +166,12 @@ function Ring({ score, band }: { score: number | null; band: ScanReport['band'] 
     <div className="ring">
       <svg width="220" height="220" viewBox="0 0 260 260"><circle cx="130" cy="130" r="112" fill="none" stroke="#ffffff0d" strokeWidth="6" />
         <circle cx="130" cy="130" r="112" fill="none" stroke={c} strokeWidth="6" strokeLinecap="round" strokeDasharray={RING} strokeDashoffset={offset} style={{ transition: 'stroke-dashoffset 1.4s cubic-bezier(.22,1,.36,1)', filter: `drop-shadow(0 0 8px ${c}88)` }} /></svg>
-      <div className="v"><div><b style={{ color: c }}>{score === null ? '—' : shown}</b><small style={{ color: c }}>{band ? BAND_TEXT[band] : 'NO SCORE'}</small></div></div>
+      <div className="v"><div><b style={{ color: c }}>{score === null ? '—' : shown}</b>{partial && <span className="partial-tag">PARTIAL</span>}<small style={{ color: c }}>{band ? BAND_TEXT[band] : 'NO SCORE'}</small></div></div>
     </div>
   );
 }
 
-function Pending({ address, done }: { address: string; done: Partial<Record<CheckResult['id'], CheckResult>> }) {
+function Pending({ address, done, waitingSlot }: { address: string; done: Partial<Record<CheckResult['id'], CheckResult>>; waitingSlot?: boolean }) {
   return (
     <div className="card scanwait">
       <div className="rhead"><span>SCANNING · ELYSIUM</span><span>{short(address)}</span></div>
@@ -50,6 +181,7 @@ function Pending({ address, done }: { address: string; done: Partial<Record<Chec
             <i /><b>{NAME[id]}</b><span>{c ? c.value : 'reading…'}</span>
           </div>); })}
       </div>
+      {waitingSlot && <p className="disc" role="status" style={{ textAlign: 'left', color: 'var(--c2)' }}>{RATE_LIMIT_WAIT_MESSAGE}</p>}
       <p className="disc" style={{ textAlign: 'left' }}>Reading Elysium directly. Usually takes 5–15 seconds (busy tokens can take longer).</p>
     </div>
   );
@@ -63,7 +195,11 @@ export default function ScanPage() {
   const [partial, setPartial] = useState<Partial<Record<CheckResult['id'], CheckResult>>>({});
   const [summary, setSummary] = useState<{ text: string; ai: boolean } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [hookCopied, setHookCopied] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [refreshingExit, setRefreshingExit] = useState(false);
+  const [exitCacheAgeSec, setExitCacheAgeSec] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const { tier, launched, config } = useSession();
   const [serverOwn, setServerOwn] = useState(false);
   // Aletheia's own token is never scored, logged or summarised: it gets a facts page instead
@@ -76,8 +212,13 @@ export default function ScanPage() {
   const [run, setRun] = useState(0);
   const [cachedAt, setCachedAt] = useState<string | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
+  const [waitingSlot, setWaitingSlot] = useState(false);
 
   useEffect(() => { setServerOwn(false); }, [address]);
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 5_000);
+    return () => window.clearInterval(id);
+  }, []);
   useEffect(() => {
     if (own) document.title = 'Token Facts · Aletheia';
     else document.title = 'Report · Aletheia';
@@ -88,26 +229,25 @@ export default function ScanPage() {
     let alive = true;
     const ctrl = new AbortController();
     const clickStart = Date.now();
-    setReport(null); setPartial({}); setSummary(null); setCachedAt(null); setElapsedMs(null);
-    const cached = run === 0 ? radar().get(address) : undefined;
-    const work = cached
-      ? Promise.resolve({ report: cached as ScanReport | null, fromCache: true, ownToken: false })
-      : api.scan(address, { fresh: run > 0, signal: ctrl.signal }).then((res) => {
-          if (res?.ownToken) return { report: null, fromCache: false, ownToken: true };
-          if (res?.report && isReportComplete(res.report)) return { report: res.report, fromCache: !!res.cached, ownToken: false };
-          return scanToken(address, { onCheck: (c) => alive && setPartial((p) => ({ ...p, [c.id]: c })) }).then((r) => ({ report: r, fromCache: false, ownToken: false }));
-        });
-    work.then(({ report: r, fromCache, ownToken }) => {
+    setReport(null); setPartial({}); setSummary(null); setCachedAt(null); setElapsedMs(null); setExitCacheAgeSec(null); setWaitingSlot(false);
+    const work = scanServerFirst(address, {
+      fresh: run > 0,
+      signal: ctrl.signal,
+      onCheck: (c) => alive && setPartial((p) => ({ ...p, [c.id]: c })),
+      onWait: (w) => alive && setWaitingSlot(w),
+    });
+    work.then(({ report: r, cached: fromCache, ownToken }) => {
       if (!alive) return;
       if (ownToken) { setServerOwn(true); return; }
       if (!r) return;
       setElapsedMs(fromCache ? r.durationMs : Date.now() - clickStart);
       setReport(r);
-      if (fromCache) setCachedAt(r.scannedAt); else radar().put(address, r);
+      setNowMs(Date.now());
+      if (fromCache) setCachedAt(r.scannedAt);
       if (!r.token) { document.title = 'Report · Aletheia'; return; }
       document.title = `$${r.token.symbol} · ${r.score ?? '—'} · Aletheia`;
       setSummary({ text: templateSummary(r), ai: false });
-      if (r.score !== null) api.summary(r).then((s) => { if (alive && 'text' in s) setSummary({ text: s.text, ai: true }); });
+      if (r.score !== null && isReportComplete(r)) api.summary(r).then((s) => { if (alive && 'text' in s) setSummary({ text: s.text, ai: true }); });
     });
     return () => { alive = false; ctrl.abort(); };
   }, [address, valid, run, own]);
@@ -116,6 +256,53 @@ export default function ScanPage() {
     const url = location.origin + '/scan/' + address;
     if (await copyText(url)) { setCopied(true); setNote(null); setTimeout(() => setCopied(false), 1800); }
     else setNote({ text: 'Your browser blocked copying. Select the link and copy it yourself:', pick: url });
+  };
+
+  const copyHookAddr = async (addr: string) => {
+    if (await copyText(addr)) { setHookCopied(true); setTimeout(() => setHookCopied(false), 1800); }
+  };
+
+  const refreshExit = async () => {
+    if (!report?.token || refreshingExit) return;
+    setRefreshingExit(true);
+    try {
+      const res = await api.refreshExit(report.token.address);
+      if (res?.failed) {
+        if (res.report) setReport(res.report);
+        setExitCacheAgeSec(res.exitCacheAgeSec);
+        setNowMs(Date.now());
+        setNote({ text: res.message ?? `refresh failed, showing the result from ${res.exitCacheAgeSec} s ago` });
+        return;
+      }
+      const next = res?.report ?? (await refreshExitOnReport(report));
+      if (next) {
+        const nextExitFailed = next.exit?.state === 'failed' || next.checks.some((c) => c.id === 'exit' && c.incomplete === true);
+        if (!res && nextExitFailed && report.exit && report.exit.state !== 'failed') {
+          const prevAt = report.exit.simulatedAt || Date.parse(report.scannedAt) || Date.now();
+          const ageSec = Math.max(0, Math.floor((Date.now() - prevAt) / 1000));
+          setNote({ text: `refresh failed, showing the result from ${ageSec} s ago` });
+          return;
+        }
+        setReport(next);
+        if (isReportComplete(next)) radar().put(report.token.address, next);
+        setExitCacheAgeSec(res ? res.exitCacheAgeSec : 0);
+        setNowMs(Date.now());
+        if (next.token) {
+          document.title = `$${next.token.symbol} · ${next.score ?? '—'} · Aletheia`;
+          setSummary({ text: templateSummary(next), ai: false });
+          if (next.score !== null && isReportComplete(next)) api.summary(next).then((s) => { if ('text' in s) setSummary({ text: s.text, ai: true }); });
+        }
+        setNote({
+          text: res?.cached && res.exitCacheAgeSec > 0
+            ? `Exit updated from shared 30 s cache (simulated ${res.exitCacheAgeSec}s ago).`
+            : 'Exit simulation refreshed on chain.',
+        });
+      }
+    } catch {
+      setNote({ text: 'Could not refresh exit simulation right now. Try again in a moment.' });
+    } finally {
+      setRefreshingExit(false);
+    }
   };
 
   const save = async () => {
@@ -133,7 +320,10 @@ export default function ScanPage() {
     if (!report?.token) return;
     const sym = '$' + report.token.symbol;
     if (watching) { wl.remove(address); setNote({ text: sym + ' was removed from your watchlist.' }); return; }
-    const r = wl.add(report.token.address, report.token.symbol, { at: Date.now(), score: report.score, band: report.band });
+    const initPoint = isReportComplete(report)
+      ? { at: Date.now(), score: report.score, band: report.band, scoreVersion: report.scoreVersion ?? null }
+      : undefined;
+    const r = wl.add(report.token.address, report.token.symbol, initPoint);
     setNote(r === 'full'
       ? { text: 'Your watchlist is full (' + wl.slots + ' tokens). Remove one first.', link: ['/live#wlCard', 'Open watchlist →'] }
       : { text: sym + ' was added to your watchlist on this device.', link: ['/live#wlCard', 'Open watchlist →'] });
@@ -154,11 +344,14 @@ export default function ScanPage() {
   let body;
   if (own) body = <TokenFacts address={address} />;
   else if (!valid) body = <div className="card msg"><h3>That is not a valid Elysium address</h3><p>An address starts with 0x and has 40 more characters.</p></div>;
-  else if (!report) body = <Pending address={address} done={partial} />;
+  else if (!report) body = <Pending address={address} done={partial} waitingSlot={waitingSlot} />;
   else if (report.error) body = <div className="card msg"><h3>Elysium is not answering right now</h3><p>The public RPC is busy or down. Nothing was scored.</p><div className="ractions"><button className="btn" onClick={() => setRun((n) => n + 1)}>Try again</button></div></div>;
   else if (!report.token) body = <div className="card msg"><h3>This address is not a token on Elysium</h3><p>It has no token contract. If it is a wallet, you can see which of its Elysium tokens carry risk.</p><div className="ractions"><Link className="btn" to={'/live?wallet=' + address + '#walletCard'}>Check this wallet →</Link></div></div>;
   else {
     const t = report.token, lp = t.launchpad ? LAUNCHPADS[t.launchpad].name : null;
+    const fhs = forcedHighList(report);
+    const partialScan = !isReportComplete(report);
+    const neutralLow = partialScan && report.band === 'low' && fhs.length === 0;
     body = (
       <>
         <div className="report">
@@ -178,23 +371,52 @@ export default function ScanPage() {
           </div>
           <div className="card gauge in">
             <div className="rhead"><span>RISK SCORE</span><span>0 SAFE · 100 DANGER</span></div>
-            <Ring score={report.score} band={report.band} />
+            <Ring score={report.score} band={report.band} partial={partialScan} hasForcedHigh={fhs.length > 0} />
+            {partialScan && <p className="partial-note">Some checks could not be read. Rescan in a moment.</p>}
             {report.score === null && <p className="nodata">Not enough data</p>}
-            {report.forcedHigh && <p className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '6px 0 4px', fontWeight: 600 }}>Forced HIGH: {report.forcedHigh.reason}</p>}
+            {fhs.map((fh) => (
+              <p key={fh.code} className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '6px 0 2px', fontWeight: 600 }}>
+                Forced HIGH: {fh.reason}
+              </p>
+            ))}
             {report.score !== null && (() => {
               const reasons = (report.why && report.why.length ? report.why : whyScore(report.checks)).slice(0, 2);
               return reasons.length > 0 ? <p className="whyline" style={{ fontSize: 12, color: 'var(--dim)', textAlign: 'center', margin: '6px 0 10px' }}>Mostly: {reasons.join(' · ')}</p> : null;
             })()}
-            <div className="verdicts">{(['low', 'caution', 'high'] as const).map((b) => <span key={b} className={'vd' + (report.band === b ? ' on' : '')} style={report.band === b ? { color: COLOR[b], borderColor: COLOR[b] + '66', background: COLOR[b] + '12' } : undefined}>{b.toUpperCase()}</span>)}</div>
+            <div className="verdicts">{(['low', 'caution', 'high'] as const).map((b) => {
+              const vc = neutralLow && b === 'low' ? COLOR.unknown : COLOR[b];
+              return <span key={b} className={'vd' + (report.band === b ? ' on' : '')} style={report.band === b ? { color: vc, borderColor: vc + '66', background: vc + '12' } : undefined}>{b.toUpperCase()}</span>;
+            })}</div>
             <p className="disc">A score is a signal, not a guarantee.<br />Not financial advice. Always do your own research.</p>
           </div>
         </div>
         <div className="evidence">
           {report.checks.map((c) => (
             <div key={c.id} className="card ev" style={{ ['--c' as string]: COLOR[c.level] }}>
-              <div className="evh"><b>{NAME[c.id]}</b><span className="bchip"><i />{c.level === 'unknown' ? 'UNKNOWN' : c.level.toUpperCase()}</span></div>
+              <div className="evh">
+                <b>{NAME[c.id]}</b>
+                <div className="evh-r">
+                  {c.id === 'exit' && (
+                    <button
+                      type="button"
+                      className="ev-refresh"
+                      onClick={refreshExit}
+                      disabled={refreshingExit}
+                    >
+                      {refreshingExit ? 'Refreshing…' : 'Refresh Exit'}
+                    </button>
+                  )}
+                  <span className="bchip"><i />{c.level === 'unknown' ? 'UNKNOWN' : c.level.toUpperCase()}</span>
+                </div>
+              </div>
               <p className="evv">{c.value}</p>
+              {c.id === 'exit' && report.exit && (
+                <ExitDetail exit={report.exit} cacheAgeSec={exitCacheAgeSec} nowMs={nowMs} />
+              )}
               {c.evidence.length > 0 && <ul>{c.evidence.map((e, i) => <li key={i}>{e}</li>)}</ul>}
+              {c.id === 'contract' && report.hookXRay && (
+                <HookPanel hx={report.hookXRay} copied={hookCopied} onCopy={copyHookAddr} />
+              )}
             </div>
           ))}
           <div className="card ev raw">

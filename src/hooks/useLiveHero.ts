@@ -2,16 +2,16 @@ import { useCallback, useEffect, useRef } from 'react';
 import { recentLaunches, launchesInWindow } from '../chain/launches';
 import { LAUNCHPADS } from '../chain/launchpads';
 import { ethCall } from '../chain/rpc';
-import { scanToken, decodeString } from '../scan/scanToken';
-import { radar } from '../scan/radar';
-import { api } from '../api/client';
+import { decodeString } from '../scan/scanToken';
+import { scanServerFirst, RATE_LIMIT_WAIT_MESSAGE } from '../scan/serverFirst';
+import { isReportComplete, forcedHighList } from '../scan/score';
 import { engineWs, type WsLaunch } from '../api/ws';
 import { short } from '../lib/address';
 import type { CheckResult, Launch, ScanReport } from '../lib/types';
 
 const COLOR = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', none: '#8a8984' };
 const ROW_LEVEL = { low: 'low', caution: 'mid', high: 'high', unknown: 'unknown' } as const;
-const NAMES: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
+const NAMES: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
 const IDS = Object.keys(NAMES) as CheckResult['id'][];
 const ago = (ts: number) => { const s = Math.max(0, Math.round(Date.now() / 1000 - ts)); return s < 60 ? s + 's ago' : Math.round(s / 60) + 'm ago'; };
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
@@ -35,13 +35,16 @@ export function cardFromReport(r: ScanReport, address: string): HeroCard {
       rows: IDS.map((id) => [NAMES[id], r.error ? 'unavailable' : '—', 'unknown']) };
   }
   const band = r.band;
+  const partial = !isReportComplete(r);
+  const neutralLow = partial && band === 'low' && forcedHighList(r).length === 0;
+  const bandLabel = band === 'high' ? 'HIGH RISK' : band === 'caution' ? 'CAUTION' : band === 'low' ? 'LOW RISK' : 'NOT ENOUGH DATA';
   return {
     name: '$' + r.token.symbol,
     addr: short(address),
     pad: r.token.launchpad ? LAUNCHPADS[r.token.launchpad].name.toUpperCase() : 'ELYSIUM',
     score: r.score,
-    lvl: band === 'high' ? 'HIGH RISK' : band === 'caution' ? 'CAUTION' : band === 'low' ? 'LOW RISK' : 'NOT ENOUGH DATA',
-    c: band ? COLOR[band] : COLOR.none,
+    lvl: partial && band ? `PARTIAL · ${bandLabel}` : bandLabel,
+    c: neutralLow ? COLOR.none : (band ? COLOR[band] : COLOR.none),
     rows: r.checks.map((c) => [NAMES[c.id], c.value, ROW_LEVEL[c.level]]),
   };
 }
@@ -80,14 +83,16 @@ export function useLiveHero(ref: React.RefObject<HTMLElement>, onOpen: (token: s
     let alive = true;
     const card = page.querySelector<HTMLElement>('#gcard');
     const onCard = () => { if (currentRef.current) onOpen(currentRef.current); };
+    const onCardKey = (e: KeyboardEvent) => { if (currentRef.current && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(currentRef.current); } };
     card?.addEventListener('click', onCard);
+    card?.addEventListener('keydown', onCardKey);
     const hud = page.querySelector<HTMLElement>('.hudl span');
     const track = page.querySelector<HTMLElement>('#track');
 
     const paintTicker = (items: { symbol: string; launchpad: Launch['launchpad']; timestamp: number }[]) => {
       if (!track || !items.length) return;
       const top = items.slice(0, 12);
-      const html = top.map((l) => `<span><b>$${esc(l.symbol)}</b> · <span>${LAUNCHPADS[l.launchpad].name}</span> · ${ago(l.timestamp)}</span>`).join('');
+      const html = top.map((l) => `<span><b>$${esc(l.symbol)}</b> · <span>${esc(LAUNCHPADS[l.launchpad]?.name ?? 'Elysium')}</span> · ${esc(ago(l.timestamp))}</span>`).join('');
       track.innerHTML = html + html;
     };
 
@@ -116,26 +121,28 @@ export function useLiveHero(ref: React.RefObject<HTMLElement>, onOpen: (token: s
     launchesInWindow(6000).then((n) => { if (alive && hud) hud.textContent = `${n.total.toLocaleString('en-US')} launches · last 10 min`; }).catch(() => { if (hud) hud.textContent = 'launch count unavailable'; });
     const id = window.setInterval(tickerFallback, 20_000);
     const initTimer = window.setTimeout(tickerFallback, 1500);
-    return () => { alive = false; unsub(); window.clearInterval(id); window.clearTimeout(initTimer); card?.removeEventListener('click', onCard); };
+    return () => { alive = false; unsub(); window.clearInterval(id); window.clearTimeout(initTimer); card?.removeEventListener('click', onCard); card?.removeEventListener('keydown', onCardKey); };
   }, [ref, onOpen]);
 
   return useCallback(async (address: string): Promise<ScanReport | null> => {
     const run = ++runRef.current;
     currentRef.current = null;
     const card = ref.current?.querySelector<HTMLElement>('#gcard');
-    if (card) { card.style.cursor = 'default'; card.title = ''; }
+    if (card) { card.style.cursor = 'default'; card.title = ''; card.removeAttribute('tabindex'); card.removeAttribute('role'); }
     showRef.current(scanningCard(address));
-    const cached = radar().get(address);
-    const fromSrv = cached ? null : await api.scan(address);
-    if (fromSrv?.ownToken) {
+    const { report, ownToken } = await scanServerFirst(address, {
+      onWait: (w) => {
+        if (run !== runRef.current) return;
+        showRef.current(w ? { ...scanningCard(address), name: 'Waiting…', addr: RATE_LIMIT_WAIT_MESSAGE, lvl: 'WAITING FOR SLOT' } : scanningCard(address));
+      },
+    });
+    if (ownToken) {
       if (run === runRef.current) onOpen(address);
       return null;
     }
-    const report = cached ?? fromSrv?.report ?? await scanToken(address);
-    radar().put(address, report);
-    if (run !== runRef.current) return null; // a newer scan started
+    if (!report || run !== runRef.current) return null; // a newer scan started
     showRef.current(cardFromReport(report, address));
-    if (report.token && card) { currentRef.current = address; card.style.cursor = 'pointer'; card.title = 'Open the full report'; }
+    if (report.token && card) { currentRef.current = address; card.style.cursor = 'pointer'; card.title = 'Open the full report'; card.tabIndex = 0; card.setAttribute('role', 'link'); }
     return report;
   }, [ref, onOpen]);
 }

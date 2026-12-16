@@ -1,8 +1,9 @@
-import type { CheckResult, TokenInfo } from '../../lib/types';
+import type { CheckResult, HookXRay, TokenInfo } from '../../lib/types';
 import { RISKY_SELECTORS } from '../config';
 import { LAUNCHPADS } from '../../chain/launchpads';
 import { getCode, getStorageAt, ethCall } from '../../chain/rpc';
 import { fromWord, short } from '../../lib/address';
+import { inspectHook, hasHookPermission, hasReturnsDelta } from '../hook';
 
 export const EIP1967_IMPL_SLOT = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
 export const EIP1967_BEACON_SLOT = '0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50';
@@ -87,8 +88,14 @@ export function scoreContract(input: {
   ownerRenounced: boolean | null;
   pool?: PoolHook;
   upgradeable?: UpgradeableProxy | null;
+  hookXRay?: HookXRay | null;
+  poolFee?: number | null;
 }): CheckResult {
   const r = scoreCode(input);
+  const hx = input.hookXRay;
+  if (hx && r.level !== 'unknown') {
+    return applyHookXRay(r, hx, input.poolFee ?? null);
+  }
   const p = input.pool;
   if (!p || r.level === 'unknown') return r;
   if (p.kind === 'known') {
@@ -108,6 +115,69 @@ export function scoreContract(input: {
   } else if (r.level === 'caution' && p.dynamicFee) {
     r.level = 'high';
     r.value = r.value + ' · dynamic-fee hook';
+  }
+  return r;
+}
+
+/** Applies Hook X-ray findings (permissions, dynamic fee, upgradeable hook, returns-delta over-fee) to a Contract CheckResult. */
+export function applyHookXRay(base: CheckResult, hx: HookXRay, poolFee: number | null = null): CheckResult {
+  const r: CheckResult = { ...base, evidence: [...base.evidence] };
+  if (r.level === 'unknown') return r;
+  if (!hx.address) {
+    r.evidence.push('The pool has no hook.');
+    return r;
+  }
+
+  if (!hx.isCustom) {
+    r.evidence.push(`Pool hook: ${hx.name} (${short(hx.address)}, immutable).`);
+    if (hx.dynamicFee) {
+      if (!r.value.includes('dynamic fee')) r.value = `${r.value} · dynamic fee`;
+      r.evidence.push('Pool uses a dynamic fee (0x800000): the hook can adjust swap fees per trade.');
+    }
+    if (hx.measuredSellFeePct !== null) {
+      r.evidence.push(`Measured sell fee in simulation: ${hx.measuredSellFeePct}%.`);
+      if (hasReturnsDelta(hx.permissions) && hx.measuredSellFeePct > 10) {
+        r.level = 'high';
+        if (!r.value.includes('high hook fee')) r.value = `${r.value} · high hook fee`;
+      }
+    }
+    return r;
+  }
+
+  // Custom hook flags (§8.1 #8)
+  const hasBefore = hasHookPermission(hx.permissions, 'beforeSwap');
+  const hasDelta = hasReturnsDelta(hx.permissions);
+  r.evidence.push(`Pool trades through a custom hook (${short(hx.address)})${hx.dynamicFee ? ' with a dynamic fee' : ''}.`);
+  if (hasBefore && hx.dynamicFee) {
+    r.evidence.push('Fee can change on every trade.');
+  }
+  if (hx.upgradeable === true) {
+    r.evidence.push(`Hook contract is upgradeable${hx.upgradeableKind ? ` (${hx.upgradeableKind})` : ''}: its swap logic can be changed.`);
+  } else if (hx.upgradeable === null) {
+    r.evidence.push('Hook upgradeability could not be checked right now.');
+  }
+
+  if (r.level === 'low') {
+    r.level = 'caution';
+    r.value = r.value === 'standard launchpad token'
+      ? (hx.upgradeable ? 'upgradeable custom hook' : 'custom pool hook')
+      : `${r.value} · custom pool hook`;
+  } else if (hx.upgradeable && !r.value.includes('upgradeable')) {
+    r.value = `${r.value} · upgradeable hook`;
+  }
+
+  if (hasDelta && hx.measuredSellFeePct !== null) {
+    const statedPct = !hx.dynamicFee && poolFee !== null && poolFee >= 0 ? poolFee / 10_000 : null;
+    const overStated = statedPct !== null ? hx.measuredSellFeePct > statedPct + 0.5 : hx.measuredSellFeePct > 10;
+    if (overStated) {
+      r.level = 'high';
+      if (!r.value.includes('returns-delta fee')) r.value = `${r.value} · returns-delta fee`;
+      r.evidence.push(
+        statedPct !== null
+          ? `Hook uses swap return-delta and took ${hx.measuredSellFeePct}% in simulation (above the pool's stated ${statedPct}% fee).`
+          : `Hook uses swap return-delta and took ${hx.measuredSellFeePct}% in simulation.`,
+      );
+    }
   }
   return r;
 }
@@ -154,9 +224,19 @@ function poolOf(token: TokenInfo): PoolHook | undefined {
   return lp ? { kind: 'known', launchpad: lp.name, dynamicFee: !!token.dynamicFee } : { kind: 'custom', address: hook, dynamicFee: !!token.dynamicFee };
 }
 
-export async function runContract(token: TokenInfo): Promise<CheckResult> {
+export interface ContractRunResult extends CheckResult {
+  isStandardToken?: boolean | null;
+  hookXRay?: HookXRay;
+  /** Base token-code check before hook fee adjustment so Exit fee can be folded in without re-running RPC. */
+  baseCodeCheck?: CheckResult;
+}
+
+export async function runContract(token: TokenInfo): Promise<ContractRunResult> {
   try {
-    const code = await getCode(token.address);
+    const [code, hookXRay] = await Promise.all([
+      getCode(token.address),
+      inspectHook(token, null),
+    ]);
     const lp = token.launchpad ? LAUNCHPADS[token.launchpad] : null;
     let matches: boolean | null = false;
     if (lp && lp.standard.kind !== 'none') {
@@ -164,7 +244,11 @@ export async function runContract(token: TokenInfo): Promise<CheckResult> {
       matches = lp.standard.kind === 'exact' ? ref.toLowerCase() === code.toLowerCase() : sameBytesRatio(ref.toLowerCase(), code.toLowerCase()) >= lp.standard.minSame;
     }
     const pool = poolOf(token);
-    if (matches) return scoreContract({ codeHashMatchesStandard: true, selectors: [], ownerRenounced: null, pool });
+    if (matches) {
+      const baseCodeCheck = scoreCode({ codeHashMatchesStandard: true, selectors: [], ownerRenounced: null });
+      const final = scoreContract({ codeHashMatchesStandard: true, selectors: [], ownerRenounced: null, pool, hookXRay, poolFee: token.fee ?? null });
+      return { ...final, isStandardToken: true, hookXRay, baseCodeCheck };
+    }
 
     let runtime = code;
     let upgradeable: UpgradeableProxy | null = null;
@@ -198,7 +282,10 @@ export async function runContract(token: TokenInfo): Promise<CheckResult> {
       if (o && o.length >= 66) ownerRenounced = /^0x0{40}$/.test(fromWord(o));
     } catch { ownerRenounced = null; }
 
-    return scoreContract({ codeHashMatchesStandard: false, selectors: pushSelectors(runtime), ownerRenounced, pool, upgradeable });
+    const selectors = pushSelectors(runtime);
+    const baseCodeCheck = scoreCode({ codeHashMatchesStandard: false, selectors, ownerRenounced, upgradeable });
+    const final = scoreContract({ codeHashMatchesStandard: false, selectors, ownerRenounced, pool, upgradeable, hookXRay, poolFee: token.fee ?? null });
+    return { ...final, isStandardToken: false, hookXRay, baseCodeCheck };
   } catch {
     return scoreContract({ codeHashMatchesStandard: null, selectors: null, ownerRenounced: null });
   }

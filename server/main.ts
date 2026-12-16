@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rpcConfig, rpcStats, rpcLatencyMs, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
-import { scanToken, decodeString } from '../src/scan/scanToken';
+import { scanToken, refreshExitOnReport, decodeString } from '../src/scan/scanToken';
 import { CURRENT_SCORE_VERSION } from '../src/scan/config';
 import { short, pad32, isAddress } from '../src/lib/address';
 import { tierFromBalance } from '../src/wallet/tier';
@@ -141,6 +141,7 @@ async function main() {
       const p = queue.request(a, 'user');
       return p ? p.catch(() => null) : Promise.resolve(null);
     },
+    refreshExit: async (_a, cur) => trimReport(await refreshExitOnReport(cur)),
     freshness: () => fresh,
     lastTickAgeSec: () => watcher?.lastTickAgeSec() ?? 0,
     rpcLatencyMs: () => rpcLatencyMs(),

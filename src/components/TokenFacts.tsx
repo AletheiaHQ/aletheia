@@ -9,7 +9,7 @@ import { copyText } from './copy';
 import type { HoldersResult } from '../scan/checks/holders';
 import type { CheckResult, ScanReport } from '../lib/types';
 
-const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
+const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
 
 /** Exact bigint supply formatting across any ERC-20 decimals (including 0 and 1). */
 export function formatSupply(supply: bigint, decimals: number): string {

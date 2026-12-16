@@ -38,17 +38,20 @@ export function createReportCache({
       const e = reports.get(address.toLowerCase());
       return e?.r.token ? e.r : undefined;
     },
-    put(address: string, r: ScanReport) {
+    put(address: string, r: ScanReport, opts?: { preserveAt?: boolean }) {
       if (!isReportComplete(r)) return;
       const k = address.toLowerCase();
+      const prev = reports.get(k);
       let ttl = r.token ? ttlMs : negativeTtlMs;
       // Tokens younger than 24h stay fresh for 60s (E0.4)
       if (r.token) {
         const launch = launches.find((l) => l.token.toLowerCase() === k);
         if (launch && now() / 1000 - launch.timestamp < 86_400) ttl = Math.min(ttl, youngTtlMs);
       }
+      const at = opts?.preserveAt && prev ? prev.at : now();
+      const keptTtl = opts?.preserveAt && prev ? prev.ttl : ttl;
       reports.delete(k);
-      reports.set(k, { at: now(), ttl, r });
+      reports.set(k, { at, ttl: keptTtl, r });
       while (reports.size > maxReports) reports.delete(reports.keys().next().value!);
     },
     addLaunches(rows: LaunchRow[]): LaunchRow[] {

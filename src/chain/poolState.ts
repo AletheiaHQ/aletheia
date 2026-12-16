@@ -323,7 +323,7 @@ export interface PoolHint {
 export async function readOnChainMarketResult(
   tokenAddress: string,
   hint: PoolHint,
-  opts: { supply?: bigint | null; decimals?: number; burnShare?: number } = {},
+  opts: { supply?: bigint | null; decimals?: number; burnShare?: number; block?: number | 'latest' } = {},
 ): Promise<OnChainMarketResult> {
   const tAddr = tokenAddress.toLowerCase();
   const c0 = hint.currency0.toLowerCase();
@@ -332,6 +332,7 @@ export async function readOnChainMarketResult(
   const quoteAddr = tokenIs1 ? c0 : c1;
   const qMeta = quoteLabel(quoteAddr);
   const tokDec = opts.decimals ?? 18;
+  const blockTag = opts.block ?? 'latest';
 
   const base = poolBaseSlot(hint.poolId);
   let mcFailed = false;
@@ -339,7 +340,7 @@ export async function readOnChainMarketResult(
     multicall3([
       { target: hint.poolManager, callData: EXTSLOAD_SELECTOR + base.slice(2) },
       { target: hint.poolManager, callData: EXTSLOAD_SELECTOR + addSlot(base, 3n).slice(2) },
-    ]).catch(() => {
+    ], 150, blockTag).catch(() => {
       mcFailed = true;
       return [] as { success: boolean; returnData: string }[];
     }),
@@ -438,7 +439,7 @@ export async function readOnChainMarketResult(
       twoSidedLiquidityUsd,
       marketCapUsd,
       priceSource: quoteUsdInfo?.source ?? 'unavailable',
-      block: null,
+      block: typeof opts.block === 'number' ? opts.block : null,
       singleSidedLaunch,
     },
   };
@@ -448,7 +449,7 @@ export async function readOnChainMarketResult(
 export async function readOnChainMarket(
   tokenAddress: string,
   hint: PoolHint,
-  opts: { supply?: bigint | null; decimals?: number; burnShare?: number } = {},
+  opts: { supply?: bigint | null; decimals?: number; burnShare?: number; block?: number | 'latest' } = {},
 ): Promise<OnChainMarket | null> {
   const res = await readOnChainMarketResult(tokenAddress, hint, opts);
   if (res.status === 'ok') return res.market;

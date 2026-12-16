@@ -1,12 +1,59 @@
 export type Launchpad = 'montra' | 'ascend' | 'eleos';
 export type Level = 'low' | 'caution' | 'high' | 'unknown';
 export type Band = 'low' | 'caution' | 'high';
-export type CheckId = 'creator' | 'holders' | 'liquidity' | 'contract' | 'socials';
-export const CHECK_IDS: CheckId[] = ['creator', 'holders', 'liquidity', 'contract', 'socials'];
+export type CheckId = 'creator' | 'holders' | 'exit' | 'liquidity' | 'contract' | 'socials';
+export const CHECK_IDS: CheckId[] = ['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials'];
 export interface CheckResult { id: CheckId; level: Level; value: string; evidence: string[]; incomplete?: boolean }
 export interface ForcedHigh {
   code: 'first_block_snipe' | 'cannot_sell' | 'transfers_blocked';
   reason: string;
+}
+export interface HookPermission {
+  bit: number;
+  name: string;
+  label: string;
+}
+export interface HookXRay {
+  address: string | null;
+  name: string;
+  isCustom: boolean;
+  permissions: HookPermission[];
+  dynamicFee: boolean;
+  upgradeable: boolean | null;
+  upgradeableKind?: 'eip1967' | 'beacon' | 'delegatecall' | null;
+  upgradeableTarget?: string | null;
+  measuredSellFeePct: number | null;
+  lockSummary: string;
+}
+export type ExitSizeStatus = 'quoted' | 'exceeds_pool' | 'contract_revert' | 'error';
+export interface ExitSizeQuote {
+  usdIn: number;
+  status: ExitSizeStatus;
+  usdOut: number | null;
+  impactPct: number | null;
+  tokensIn?: string;
+  quoteOut?: string;
+  reason?: string;
+}
+export type ExitState = 'quoted' | 'no_buyers' | 'pool_empty' | 'cannot_sell' | 'transfers_blocked' | 'unsupported' | 'failed';
+export interface ExitSimulation {
+  state: ExitState;
+  sizes: ExitSizeQuote[];
+  feePct: number | null;
+  maxImpactPct: number | null;
+  transferBlocked: boolean | null;
+  transferTestedCount?: number;
+  transferPassedCount?: number;
+  transferRevertedCount?: number;
+  transferTaxUnmeasured?: boolean;
+  probeError?: boolean;
+  simulatedBlock: number | null;
+  simulatedBlockTs: number | null;
+  simulatedAt: number;
+  reason?: string;
+  controlVerified?: boolean;
+  confirmedBlock2?: number | null;
+  rawRevert?: string;
 }
 export interface PoolDescriptor {
   poolId: string;
@@ -21,9 +68,12 @@ export interface TokenInfo {
   address: string; name: string; symbol: string; launchpad: Launchpad | null; createdBlock: number | null; creator?: string | null;
   /** the Uniswap v4 hook on the token's first pool (null = none), and whether that pool uses a dynamic fee */
   hook?: string | null; dynamicFee?: boolean;
-  /** on-chain pool identifiers & market snapshot (Stage 0) */
+  /** on-chain pool identifiers & market snapshot (Stage 0 / B2) */
   poolId?: string | null; poolManager?: string | null; currency0?: string | null; currency1?: string | null;
+  fee?: number | null; tickSpacing?: number | null;
   initTick?: number | null; initTxHash?: string | null;
+  /** ERC-20 total supply (raw decimal string) and decimals for on-demand exit refresh & quotes */
+  supply?: string | null; decimals?: number;
   /** Launch block timestamp in epoch seconds when available (V3) */
   createdAtTs?: number | null;
   /** Any secondary Uniswap v4 pools for this token across all watched PoolManagers (B1.2) */
@@ -32,16 +82,22 @@ export interface TokenInfo {
 }
 export interface ScanReport {
   token: TokenInfo | null;          // null => not a token
-  checks: CheckResult[];            // always 5 in B1, in CheckId order
+  checks: CheckResult[];            // always 6 in Stage 1 B2, in CheckId order
   score: number | null;             // null when < 3 checks known (unless forcedHigh is set)
   band: Band | null;
-  /** Forced HIGH override (B1.3): score is max(score, 65) and reason is displayed under the score on every surface */
+  /** Most serious Forced HIGH override (backwards-compatible singular field) */
   forcedHigh?: ForcedHigh | null;
+  /** All applicable Forced HIGH overrides, ordered most serious first (cannot_sell, transfers_blocked, first_block_snipe) */
+  forcedHighs?: ForcedHigh[];
+  /** Exit simulation details for the Exit row, Refresh Exit and Ask (B2) */
+  exit?: ExitSimulation | null;
+  /** Hook X-ray details for the Contract + hook expandable panel (B2) */
+  hookXRay?: HookXRay | null;
   /** Net % of total supply bought in the launch pool's creation block (B1.1), or null when unreadable / non-pool */
   firstBlockBuyPct?: number | null;
   /** True when the launch-block Swap log read failed (B1.1: incomplete, never 0%) */
   firstBlockIncomplete?: boolean;
-  /** Scoring schema version (B1.4) so old and new scores never mix in Pulse / stats */
+  /** Scoring schema version (B1.4 / B2 = 2) so old and new scores never mix in Pulse / stats */
   scoreVersion?: number;
   /** Top 2 check reasons driving the score (7.7.2) */
   why?: string[];

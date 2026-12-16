@@ -14,6 +14,7 @@ import {
   SHARED_POOL_MANAGER,
   SWAP_TOPIC,
 } from '../../src/chain/poolState';
+import { MONTRA_QUOTER, ELEOS_QUOTER } from '../../src/chain/quote';
 import { scanToken } from '../../src/scan/scanToken';
 import { score, isReportComplete } from '../../src/scan/score';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
@@ -244,6 +245,7 @@ function installRecordedScenario(opts: {
             const b = liveBal.get(holder) ?? 0n;
             return ok(packUint(b > 0n ? b : 0n));
           }
+          if (data.startsWith('0xa9059cbb')) return ok(packUint(1n));
         }
         if (data.startsWith('0x6352211e')) {
           const tokenId = BigInt('0x' + data.slice(10, 74)).toString();
@@ -278,6 +280,9 @@ function installRecordedScenario(opts: {
               if (opts.otherPoolSlot0?.[slot]) return { success: true, returnData: opts.otherPoolSlot0[slot] };
               // Launch pool liquidity slot (base + 3) vs slot0 (base)
               return { success: true, returnData: packSlot0(opts.launchTick ?? 160000) };
+            }
+            if (ct === MONTRA_QUOTER || ct === ELEOS_QUOTER) {
+              return { success: true, returnData: packUint(10n ** 18n) };
             }
             return { success: true, returnData: packUint(0n) };
           });

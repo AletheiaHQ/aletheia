@@ -17,6 +17,7 @@ import decompHtml from '../sections/decomp.html?raw';
 import { HomeReport } from '../components/HomeReport';
 import { getLastScan, setLastScan } from '../scan/lastScan';
 import { radar } from '../scan/radar';
+import { isReportComplete, forcedHighList } from '../scan/score';
 import { CHECK_IDS, type ScanReport } from '../lib/types';
 import finalHtml from '../sections/final.html?raw';
 
@@ -39,11 +40,13 @@ function useScanSlots(ref: React.RefObject<HTMLDivElement>) {
 const LV = { low: 'low', caution: 'mid', high: 'high', unknown: 'unknown' } as const;
 const COL = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b' } as const;
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
-/** A real report in the shape the five-truths stage draws. */
+/** A real report in the shape the six-truths stage draws. */
 function toStage(r: ScanReport) {
+  const partial = !isReportComplete(r);
+  const neutralLow = partial && r.band === 'low' && forcedHighList(r).length === 0;
   return {
-    name: '$' + r.token!.symbol, score: r.score, lvl: r.band ? BAND[r.band] : 'NOT ENOUGH DATA', c: r.band ? COL[r.band] : '#8a8984',
-    rows: CHECK_IDS.map((id) => { const c = r.checks.find((x) => x.id === id)!; return [id, c.value, LV[c.level]]; }),
+    name: '$' + r.token!.symbol, score: r.score, lvl: r.band ? (partial ? 'PARTIAL · ' + BAND[r.band] : BAND[r.band]) : 'NOT ENOUGH DATA', c: neutralLow ? '#8a8984' : (r.band ? COL[r.band] : '#8a8984'),
+    rows: CHECK_IDS.map((id) => { const c = r.checks.find((x) => x.id === id); return [id, c?.value ?? '—', LV[c?.level ?? 'unknown']]; }),
   };
 }
 
@@ -56,7 +59,7 @@ export default function Home() {
   const scanInHero = useLiveHero(ref, go);
   const [report, setReport] = useState<ScanReport | null>(null);
   const [scanning, setScanning] = useState(false);
-  // one scan feeds the hero card, the five-truths stage and the report section; before it, all three wait
+  // one scan feeds the hero card, the six-truths stage and the report section; before it, all three wait
   // instant = coming back to Home: show the saved result as it was, without replaying the animation
   const scan = useCallback(async (a: string, instant = false) => {
     setScanning(true); setReport(null);
@@ -66,7 +69,7 @@ export default function Home() {
     setScanning(false);
     if (!r) return;
     setReport(r);
-    if (r.token && !r.error) { stage?.__show?.(toStage(r), instant); setLastScan(a, r); }
+    if (r.token && !r.error) { stage?.__show?.(toStage(r), instant); if (isReportComplete(r)) setLastScan(a, r); }
   }, [scanInHero]);
   // the last scan on Home stays until another token is scanned (leaving the page and coming back keeps it)
   useEffect(() => {

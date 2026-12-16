@@ -10,7 +10,7 @@ import { handleParseError, isOwnToken, json, utcDay, type RouteCtx } from './con
 
 export const SUMMARY_TTL_MS = 10 * 60 * 1000;
 export const SUMMARY_PER_MINUTE = 20;
-const SUMMARY_PROMPT_VERSION = 'p2';
+const SUMMARY_PROMPT_VERSION = 'p3';
 
 export const oneParagraph = (s: string) =>
   s.replace(/\b(HIGH|CAUTION|LOW|UNKNOWN)\s*[-:–]\s*/g, '').replace(/\s*\n+\s*/g, ' ').replace(/\s{2,}/g, ' ').trim();
@@ -22,6 +22,54 @@ async function factsKey(facts: AskFacts): Promise<string> {
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 const BAND: Record<string, string> = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' };
+
+const PAGE_META: Record<string, { title: string; desc: string }> = {
+  '/': {
+    title: 'Aletheia · Truth before you trade',
+    desc: 'AI risk scanner for new tokens on Elysium. Paste an address, get six on-chain checks: creator history, holders, simulated exit quotes, liquidity, contract + hook and socials.',
+  },
+  '/live': {
+    title: 'Live Radar & Elysium Pulse · Aletheia',
+    desc: 'Real-time Elysium launch radar, 24-hour Pulse risk split, read-only wallet check, and device watchlist across Montra, Ascend and Eleos.',
+  },
+  '/intel': {
+    title: 'Token Intel · Ask, Dossier, Holder Map & Compare · Aletheia',
+    desc: 'Ask Aletheia about any Elysium token, inspect creator launch history, map top holders, or compare two tokens side by side.',
+  },
+  '/docs': {
+    title: 'Methodology & Docs · Aletheia',
+    desc: 'Every scoring rule, exit simulation check, hook permission flag, and risk floor written out in plain English.',
+  },
+};
+
+function upsertMeta(html: string, attr: 'name' | 'property', key: string, value: string): string {
+  const escaped = esc(value);
+  const re = new RegExp(`(<meta\\s+${attr}="${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s+content=")[^"]*("[^>]*>)`, 'i');
+  if (re.test(html)) {
+    return html.replace(re, (_m, p1: string, p2: string) => `${p1}${escaped}${p2}`);
+  }
+  const tag = `  <meta ${attr}="${key}" content="${escaped}">\n`;
+  return html.includes('</head>') ? html.replace('</head>', () => `${tag}</head>`) : html + tag;
+}
+
+function renderPageMeta(baseHtml: string, opts: { title: string; desc: string; pageUrl: string; image: string }): string {
+  const t = esc(opts.title);
+  let html = /<title>[^<]*<\/title>/i.test(baseHtml)
+    ? baseHtml.replace(/<title>[^<]*<\/title>/i, () => `<title>${t}</title>`)
+    : baseHtml.replace('</head>', () => `  <title>${t}</title>\n</head>`);
+  html = upsertMeta(html, 'name', 'description', opts.desc);
+  html = upsertMeta(html, 'property', 'og:type', 'website');
+  html = upsertMeta(html, 'property', 'og:site_name', 'Aletheia');
+  html = upsertMeta(html, 'property', 'og:url', opts.pageUrl);
+  html = upsertMeta(html, 'property', 'og:title', opts.title);
+  html = upsertMeta(html, 'property', 'og:description', opts.desc);
+  html = upsertMeta(html, 'property', 'og:image', opts.image);
+  html = upsertMeta(html, 'name', 'twitter:card', 'summary_large_image');
+  html = upsertMeta(html, 'name', 'twitter:title', opts.title);
+  html = upsertMeta(html, 'name', 'twitter:description', opts.desc);
+  html = upsertMeta(html, 'name', 'twitter:image', opts.image);
+  return html;
+}
 
 export async function handleApi(req: Request, url: URL, method: string, path: string, ctx: RouteCtx): Promise<Response | null> {
   const now = ctx.now ?? Date.now;
@@ -116,7 +164,7 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
     });
   }
 
-  // 7.7.1: Per-token dynamic PNG share card, rendered ONLY from a complete report
+  // 7.7.1 + A5: Per-token dynamic PNG share card, rendered ONLY from a complete report (RAM cache or persisted snapshot)
   const ogMatch = method === 'GET' ? /^\/og\/([^/]+?)(?:\.png)?$/.exec(path) : null;
   if (ogMatch) {
     let rawAddr: string;
@@ -124,7 +172,10 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
     if (!isAddress(rawAddr)) return json({ error: 'invalid_address' }, 400);
     const addr = normalise(rawAddr);
     if (isOwnToken(addr, ctx.config)) return json({ error: 'not_found' }, 404);
-    const rep = ctx.cache.last(addr);
+    let rep = ctx.cache.last(addr);
+    if (!rep || !rep.token || !isReportComplete(rep) || (rep.scoreVersion ?? CURRENT_SCORE_VERSION) !== CURRENT_SCORE_VERSION) {
+      rep = (await ctx.store.getReportSnapshot?.(addr, CURRENT_SCORE_VERSION).catch(() => null)) ?? undefined;
+    }
     if (!rep || !rep.token || !isReportComplete(rep)) return json({ error: 'not_found' }, 404);
     const png = renderTokenOgPng(rep, ctx.config.siteDomain || url.host);
     return new Response(new Uint8Array(png), {
@@ -139,41 +190,64 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
     return json({ ok, db, ai: ctx.ai.configured }, ok ? 200 : 503);
   }
 
+  // A2: Dynamic per-page share preview metadata with absolute og:image and Twitter cards on /, /live, /intel, /docs
+  if (method === 'GET' && Object.prototype.hasOwnProperty.call(PAGE_META, path)) {
+    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
+    const meta = PAGE_META[path];
+    const html = renderPageMeta(ctx.htmlTemplate(), {
+      title: meta.title,
+      desc: meta.desc,
+      pageUrl: `${origin}${path}`,
+      image: `${origin}/og.png`,
+    });
+    return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
+  }
+
   const scanMatch = method === 'GET' ? /^\/scan\/([^/]+)$/.exec(path) : null;
   if (scanMatch) {
     let rawAddr: string;
     try { rawAddr = decodeURIComponent(scanMatch[1]); } catch { return json({ error: 'bad_request' }, 400); }
     const baseHtml = ctx.htmlTemplate();
+    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
     if (!isAddress(rawAddr)) {
-      return new Response(baseHtml, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
+      const html = renderPageMeta(baseHtml, {
+        title: 'Scan a token · Aletheia',
+        desc: 'AI risk scan for new tokens on Elysium.',
+        pageUrl: `${origin}${path}`,
+        image: `${origin}/og.png`,
+      });
+      return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
     }
     const addr = normalise(rawAddr);
     let title: string;
     let desc: string;
-    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
     let ogImg = `${origin}/og.png`;
     if (isOwnToken(addr, ctx.config)) {
       title = 'Aletheia Token · On-Chain Facts · Aletheia';
       desc = 'On-chain facts for the Aletheia token. Aletheia never scores its own token.';
     } else {
       const liveRep = ctx.cache.last(addr);
-      const completeRep = liveRep && liveRep.token && isReportComplete(liveRep) && liveRep.scoreVersion === CURRENT_SCORE_VERSION ? liveRep : null;
+      let completeRep = liveRep && liveRep.token && isReportComplete(liveRep) && (liveRep.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION ? liveRep : null;
+      if (!completeRep && ctx.store.getReportSnapshot) {
+        completeRep = await ctx.store.getReportSnapshot(addr, CURRENT_SCORE_VERSION).catch(() => null);
+      }
       const stored = await ctx.store.lastScan(addr, CURRENT_SCORE_VERSION).catch(() => null);
-      const last = stored ?? (completeRep ? { symbol: completeRep.token!.symbol, score: completeRep.score, band: completeRep.band } : null);
+      const last = stored ?? (completeRep
+        ? { symbol: completeRep.token!.symbol, score: completeRep.score, band: completeRep.band }
+        : null);
       const hasScore = last && last.score !== null && last.band;
       title = hasScore ? `$${last.symbol} · ${last.score} ${BAND[last.band!]} · Aletheia` : 'Scan this token on Aletheia';
       desc = hasScore
-        ? 'Creator, holders, liquidity, contract and socials, checked on Elysium. A score is a signal, not a guarantee.'
+        ? 'Creator, holders, exit, liquidity, contract + hook and socials, checked on Elysium. A score is a signal, not a guarantee.'
         : 'AI risk scan for new tokens on Elysium.';
       if (completeRep) ogImg = `${origin}/og/${addr}.png`;
     }
-    const t = esc(title);
-    const d = esc(desc);
-    const html = baseHtml
-      .replace(/<title>[^<]*<\/title>/, () => `<title>${t}</title>`)
-      .replace(/(property="og:title" content=")[^"]*"/, (_m, p1: string) => `${p1}${t}"`)
-      .replace(/(property="og:description" content=")[^"]*"/, (_m, p1: string) => `${p1}${d}"`)
-      .replace(/(property="og:image" content=")\/og\.png"/, (_m, p1: string) => `${p1}${esc(ogImg)}"`);
+    const html = renderPageMeta(baseHtml, {
+      title,
+      desc,
+      pageUrl: `${origin}/scan/${addr}`,
+      image: ogImg,
+    });
     return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' } });
   }
 

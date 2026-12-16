@@ -1,14 +1,16 @@
 import type { CheckResult, TokenInfo } from '../../lib/types';
 import { HOLDERS, usd } from '../config';
-import { getLogs, getLogsBackward, ethCall, blockNumber, type Deadline } from '../../chain/rpc';
+import { rpc, getLogs, getLogsBackwardWithStatus, ethCall, blockNumber, type Deadline, type RpcLog } from '../../chain/rpc';
 import { balancesOf } from '../../chain/multicall';
 import { TRANSFER_TOPIC, BURN_ADDRESSES, LAUNCHPADS } from '../../chain/launchpads';
 import { fromWord, short } from '../../lib/address';
 import type { DexPair } from '../../chain/dex';
 import type { OnChainMarket } from '../../chain/poolState';
-import { readSecondaryPools, type SecondaryPoolHolding } from '../otherPools';
+import { floatToWei } from '../../chain/quote';
+import { readSecondaryPools, V4_POSITION_MANAGER, type SecondaryPoolHolding } from '../otherPools';
 
 const BURN_SET = new Set(BURN_ADDRESSES.map((a) => a.toLowerCase()));
+const MIN_TRUNCATED_SAMPLE = 100;
 
 /**
  * B1.2: Only the manager of the token's OWN launch pool (plus its hook/launcher and burn addresses)
@@ -97,26 +99,70 @@ export function scoreHolders(input: {
   secondaryPools?: SecondaryPoolHolding[];
   secondaryPoolManagers?: string[];
   secondaryIncomplete?: boolean;
+  secondaryNotes?: string[];
+  /** G1: dedicated launch-block Transfer logs (fromBlock === toBlock === createdBlock). */
+  launchBlockTransfers?: Transfer[];
+  /** G1: true when the dedicated launch-block Transfer read failed. */
+  launchBlockFailed?: boolean;
+  /** G1: true when truncated early/recent sampling was cut short (empty early after retry or <100 wallets due to deadline). */
+  samplingIncomplete?: boolean;
+  samplingNotes?: string[];
 }): HoldersResult {
-  if (input.truncated && !input.balances) return { id: 'holders', level: 'unknown', value: 'too many transfers to read in time', evidence: [], incomplete: true };
-  if (input.supply <= 0n) return { id: 'holders', level: 'unknown', value: 'supply unreadable', evidence: [], incomplete: true };
   const ex = new Set(input.exclude.map((a) => a.toLowerCase()));
   const secondaryPms = new Set([
     ...(input.secondaryPools ?? []).map((sp) => sp.poolManager.toLowerCase()),
     ...(input.secondaryPoolManagers ?? []).map((a) => a.toLowerCase()),
   ]);
+  const creator = input.creator?.toLowerCase();
+
+  // G1: Always derive firstBlockBuyers from dedicated launch-block logs when provided (else fallback to transfers)
+  const firstBlock = new Set<string>();
+  const firstBlockSource = input.launchBlockTransfers ?? input.transfers;
+  for (const t of firstBlockSource) {
+    const to = t.to.toLowerCase();
+    if (t.block === input.createdBlock && !ex.has(to) && !secondaryPms.has(to) && to !== creator) firstBlock.add(to);
+  }
+  const provenFirstBlockHigh = firstBlock.size > HOLDERS.maxFirstBlockBuyers;
+  const anyIncomplete = Boolean(input.secondaryIncomplete || input.launchBlockFailed || input.samplingIncomplete);
+
+  const unreadableResult = (fallbackValue: string, extraEv: string[] = []): HoldersResult => {
+    // G1.4: An incomplete Holders result keeps a HIGH it has already proven (e.g. >20 first-block buyers)
+    if (provenFirstBlockHigh) {
+      return {
+        id: 'holders',
+        level: 'high',
+        value: `${firstBlock.size} buyers in the first block`,
+        evidence: [`${firstBlock.size} buyers in the first block`, ...extraEv],
+        firstBlockBuyers: [...firstBlock],
+        incomplete: true,
+      };
+    }
+    return { id: 'holders', level: 'unknown', value: fallbackValue, evidence: extraEv, incomplete: true };
+  };
+
+  if (input.truncated && !input.balances) return unreadableResult('too many transfers to read in time');
+  // F2: sampled/truncated history with zero readable balances or zero sampled wallets is unreadable, never 0 holders
+  if (input.balances && (input.balances.size === 0 || input.sampled === 0)) {
+    return unreadableResult('holders unreadable right now');
+  }
+  if (input.supply <= 0n) return unreadableResult('supply unreadable');
+
   const bal = new Map<string, bigint>();
   const holderLabels = new Map<string, string>();
-  const firstBlock = new Set<string>(), fromCreator = new Set<string>();
-  const creator = input.creator?.toLowerCase();
+  const fromCreator = new Set<string>();
   for (const t of input.transfers) {
     const from = t.from.toLowerCase(), to = t.to.toLowerCase();
     if (!input.balances) {
       bal.set(from, (bal.get(from) ?? 0n) - t.value);
       bal.set(to, (bal.get(to) ?? 0n) + t.value);
     }
-    if (t.block === input.createdBlock && !ex.has(to) && !secondaryPms.has(to) && to !== creator) firstBlock.add(to);
     if (creator && from === creator && !ex.has(to) && !secondaryPms.has(to)) fromCreator.add(to);
+  }
+  if (input.launchBlockTransfers) {
+    for (const t of input.launchBlockTransfers) {
+      const from = t.from.toLowerCase(), to = t.to.toLowerCase();
+      if (creator && from === creator && !ex.has(to) && !secondaryPms.has(to)) fromCreator.add(to);
+    }
   }
   if (input.balances) for (const [a, v] of input.balances) bal.set(a.toLowerCase(), v);
   const share = (v: bigint) => Number((v * 1_000_000n) / input.supply) / 1_000_000;
@@ -163,6 +209,15 @@ export function scoreHolders(input: {
     if (ex.has(pm)) continue;
     const rem = bal.get(pm) ?? 0n;
     if (rem > 0n && share(rem) < 0.0001) bal.set(pm, 0n);
+  }
+  if (input.secondaryNotes?.length) {
+    secondaryEvidence.push(...input.secondaryNotes);
+  }
+  if (input.samplingNotes?.length) {
+    secondaryEvidence.push(...input.samplingNotes);
+  }
+  if (input.launchBlockFailed) {
+    secondaryEvidence.push('Launch-block transfers could not be read.');
   }
   if (input.secondaryIncomplete) {
     secondaryEvidence.push('Could not read all secondary pools for this token.');
@@ -214,11 +269,32 @@ export function scoreHolders(input: {
       organicVolume: false,
       roundTripWallets: roundTrips,
       transferCount: txCount,
-      ...(input.secondaryIncomplete ? { incomplete: true } : {}),
+      ...(anyIncomplete ? { incomplete: true } : {}),
     };
   }
 
   if (holders.length === 0) {
+    // F2 + G1.4: "too early: 0 holders" is ONLY allowed after a full, untruncated transfer history; keep proven HIGH if any
+    if (input.truncated || input.balances !== undefined) {
+      return unreadableResult('holders unreadable right now', secondaryEvidence);
+    }
+    if (provenFirstBlockHigh) {
+      return {
+        id: 'holders',
+        level: 'high',
+        value: `${firstBlock.size} buyers in the first block`,
+        evidence: [`${firstBlock.size} buyers in the first block`, ...secondaryEvidence],
+        holders,
+        firstBlockBuyers: [...firstBlock],
+        fromCreator: [...fromCreator],
+        poolShare: pool,
+        burnShare: burn,
+        organicVolume: true,
+        roundTripWallets: roundTrips,
+        transferCount: txCount,
+        ...(anyIncomplete ? { incomplete: true } : {}),
+      };
+    }
     return {
       id: 'holders',
       level: 'unknown',
@@ -232,7 +308,7 @@ export function scoreHolders(input: {
       organicVolume: true,
       roundTripWallets: roundTrips,
       transferCount: txCount,
-      ...(input.secondaryIncomplete ? { incomplete: true } : {}),
+      ...(anyIncomplete ? { incomplete: true } : {}),
     };
   }
 
@@ -264,6 +340,11 @@ export function scoreHolders(input: {
     evidence.unshift(`Only ${holders.length} ${holders.length === 1 ? 'wallet holds' : 'wallets hold'} this token outside the pool — too early to score holder spread.`);
   }
 
+  // G1.4: An incomplete Holders result keeps a proven HIGH (and caution) but must NEVER turn into a clean LOW
+  if (anyIncomplete && level === 'low') {
+    level = 'unknown';
+  }
+
   return {
     id: 'holders',
     level,
@@ -277,7 +358,7 @@ export function scoreHolders(input: {
     organicVolume: true,
     roundTripWallets: roundTrips,
     transferCount: txCount,
-    ...(input.secondaryIncomplete ? { incomplete: true } : {}),
+    ...(anyIncomplete ? { incomplete: true } : {}),
   };
 }
 
@@ -285,35 +366,106 @@ const toTransfers = (logs: { topics: string[]; data: string; blockNumber: string
   from: fromWord(l.topics[1]), to: fromWord(l.topics[2]), value: BigInt(l.data === '0x' ? 0 : l.data), block: parseInt(l.blockNumber, 16),
 }));
 
-export async function readTransfers(token: string, fromBlock: number, maxLogs = HOLDERS.exactLogs, deadline?: Deadline): Promise<{ transfers: Transfer[]; truncated: boolean }> {
-  const { logs, truncated } = await getLogs({ address: token, topics: [TRANSFER_TOPIC], fromBlock, toBlock: 'latest' }, { maxLogs, chunk: 500_000, deadline });
-  return { transfers: toTransfers(logs), truncated };
+export async function readTransfers(token: string, fromBlock: number, maxLogs = HOLDERS.exactLogs, deadline?: Deadline): Promise<{ transfers: Transfer[]; truncated: boolean; timedOut: boolean }> {
+  const { logs, truncated, timedOut } = await getLogs({ address: token, topics: [TRANSFER_TOPIC], fromBlock, toBlock: 'latest' }, { maxLogs, chunk: 500_000, deadline });
+  return { transfers: toTransfers(logs), truncated, timedOut };
 }
 
 export async function runHolders(
   token: TokenInfo,
-  opts: { pairs?: Promise<DexPair[]>; onChainMarket?: Promise<OnChainMarket | null> } = {},
+  opts: {
+    pairs?: Promise<DexPair[]>;
+    onChainMarket?: Promise<OnChainMarket | null>;
+    /** G2: fired as soon as early or recent transfers yield candidate recipients (newest first, without waiting for pool reads). */
+    onCandidates?: (candidates: string[]) => void;
+    deadlineMs?: number;
+  } = {},
 ): Promise<HoldersResult> {
+  const exclude = launchPoolExclusions(token);
+  const skipCand = new Set<string>([
+    ...exclude,
+    V4_POSITION_MANAGER.toLowerCase(),
+    ...(token.otherPools ?? []).map((p) => p.poolManager.toLowerCase()),
+    ...(token.creator ? [token.creator.toLowerCase()] : []),
+  ]);
+  let candidatesEmitted = false;
+  const emitCandidatesFrom = (ts: Transfer[]) => {
+    if (candidatesEmitted || !opts.onCandidates || !ts.length) return;
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (let i = ts.length - 1; i >= 0 && out.length < 24; i--) {
+      const to = ts[i].to.toLowerCase();
+      if (skipCand.has(to) || seen.has(to)) continue;
+      seen.add(to);
+      out.push(to);
+    }
+    if (out.length > 0) {
+      candidatesEmitted = true;
+      opts.onCandidates(out);
+    }
+  };
+  const finishCandidates = () => {
+    if (!candidatesEmitted) {
+      candidatesEmitted = true;
+      opts.onCandidates?.([]);
+    }
+  };
+
   try {
     const t0 = Date.now(), from = token.createdBlock ?? 0;
+    const scanDeadline = opts.deadlineMs ?? t0 + 13_500;
     const sleep = (ms: number) => new Promise<null>((r) => setTimeout(() => r(null), Math.max(0, ms)));
+
+    // G1.1: Dedicated launch-block Transfer read (fromBlock === toBlock === createdBlock), independent of early deadline
+    const launchBlockP: Promise<{ transfers: Transfer[]; failed: boolean }> =
+      token.createdBlock !== null && token.createdBlock !== undefined
+        ? rpc<RpcLog[]>('eth_getLogs', [{
+            address: token.address,
+            topics: [TRANSFER_TOPIC],
+            fromBlock: '0x' + token.createdBlock.toString(16),
+            toBlock: '0x' + token.createdBlock.toString(16),
+          }])
+            .then((logs) => ({ transfers: toTransfers(logs), failed: false }))
+            .catch(() => ({ transfers: [] as Transfer[], failed: true }))
+        : Promise.resolve({ transfers: [] as Transfer[], failed: false });
+
     // the full history if it is short; a busy token stops at exactLogs or at the deadline, whichever comes first
     let earlyDone = false, earlyDeadline = t0 + 3_000;
-    const early = readTransfers(token.address, from, HOLDERS.exactLogs, () => earlyDeadline).finally(() => { earlyDone = true; });
+    const early = readTransfers(token.address, from, HOLDERS.exactLogs, () => earlyDeadline)
+      .then((res) => {
+        // G2: On full untruncated history, early.transfers ends at head (newest), so emit immediately!
+        // On truncated busy history, wait for recentP (~0.5-1.5s) so Exit tests CURRENT holders instead of stale launch-day buyers.
+        if (!res.truncated) emitCandidatesFrom(res.transfers);
+        return { ...res, failed: false };
+      })
+      .catch(() => ({ transfers: [] as Transfer[], truncated: true, timedOut: true, failed: true }))
+      .finally(() => { earlyDone = true; });
     const supplyP = ethCall(token.address, '0x18160ddd');
+    supplyP.catch(() => {});
     // busy check: hundreds of transfers in the last 5 minutes means a full replay can't finish in time
     const busyP = blockNumber()
       .then((head) => getLogs({ address: token.address, topics: [TRANSFER_TOPIC], fromBlock: Math.max(from, head - 3000), toBlock: head }, { maxLogs: HOLDERS.busyProbe, chunk: 3000 }))
       .then((r) => r.truncated).catch(() => false);
-    const recentP = (async () => {
+    const recentP: Promise<{ transfers: Transfer[]; timedOut: boolean; failed: boolean }> = (async () => {
       const busy = await Promise.race([busyP, sleep(1_200)]);
-      if (busy === true) earlyDeadline = Math.min(earlyDeadline, Date.now() + 1_000); // the early read only needs the first buyers
+      if (busy === true) earlyDeadline = Math.min(earlyDeadline, Date.now() + 2_200); // give early enough time for -32005 halvings
       else {
         // quiet (or no answer yet): give the full replay until 1.2 s; if it finished, nothing more is needed
         await Promise.race([early.catch(() => null), sleep(t0 + 1_200 - Date.now())]);
-        if (earlyDone && !(await early).truncated) return [];
+        const eRes = earlyDone ? await early : null;
+        if (eRes && !eRes.truncated && !eRes.failed) return { transfers: [], timedOut: false, failed: false };
       }
-      return toTransfers(await getLogsBackward({ address: token.address, topics: [TRANSFER_TOPIC] }, { maxLogs: HOLDERS.recentLogs, chunk: 3000, stopAt: from, deadline: Date.now() + 2_500 }));
+      try {
+        const res = await getLogsBackwardWithStatus(
+          { address: token.address, topics: [TRANSFER_TOPIC] },
+          { maxLogs: HOLDERS.recentLogs, chunk: 3_000, maxChunk: 48_000, stopAt: from, deadline: Math.min(Date.now() + 3_200, scanDeadline - 2_000) },
+        );
+        const ts = toTransfers(res.logs);
+        emitCandidatesFrom(ts);
+        return { transfers: ts, timedOut: res.timedOut, failed: false };
+      } catch {
+        return { transfers: [], timedOut: true, failed: true };
+      }
     })();
     recentP.catch(() => {});
 
@@ -333,14 +485,139 @@ export async function runHolders(
     })();
 
     const secondaryP = token.otherPools?.length
-      ? supplyP
-          .then((h) => readSecondaryPools(token.address, token.otherPools!, BigInt(h), { launchPoolManager: token.poolManager }))
-          .catch(() => ({ holdings: [] as SecondaryPoolHolding[], incomplete: true }))
-      : Promise.resolve({ holdings: [] as SecondaryPoolHolding[], incomplete: false });
+      ? Promise.all([
+          supplyP,
+          opts.onChainMarket ? opts.onChainMarket.catch(() => null) : Promise.resolve(null),
+        ])
+          .then(([h, oc]) => {
+            const launchPoolTokens = oc && Number.isFinite(oc.tokenHuman) && oc.tokenHuman >= 0
+              ? floatToWei(oc.tokenHuman, token.decimals ?? 18)
+              : null;
+            return readSecondaryPools(token.address, token.otherPools!, BigInt(h), {
+              launchPoolManager: token.poolManager,
+              launchPoolTokens,
+              deadlineMs: Math.min(t0 + 12_000, scanDeadline),
+            });
+          })
+          .catch(() => ({ holdings: [] as SecondaryPoolHolding[], incomplete: true, checkedCount: 0, totalCount: token.otherPools!.length, logCalls: 0, notes: [] as string[] }))
+      : Promise.resolve({ holdings: [] as SecondaryPoolHolding[], incomplete: false, checkedCount: 0, totalCount: 0, logCalls: 0, notes: [] as string[] });
 
-    const [{ transfers, truncated }, supplyHex, market, secondary] = await Promise.all([early, supplyP, marketP, secondaryP]);
+    // Await early & launchBlock before waiting on secondary so G2 candidates & G1.2 retry never stall on secondary pools
+    const [earlyInit, launchBlockRes] = await Promise.all([early, launchBlockP]);
+    let transfers = earlyInit.transfers;
+    const truncated = earlyInit.truncated;
+    let earlyTimedOut = earlyInit.timedOut;
+    let earlyFailed = earlyInit.failed;
+
+    // G1.2: When history is cut off and early read returned nothing, give it ONE targeted retry inside scan budget
+    if (truncated && transfers.length === 0) {
+      const retryBudgetMs = Math.min(2_500, scanDeadline - Date.now() - 1_500);
+      if (retryBudgetMs > 300) {
+        try {
+          const retryRes = await getLogs(
+            { address: token.address, topics: [TRANSFER_TOPIC], fromBlock: from, toBlock: 'latest' },
+            { maxLogs: 2_000, chunk: 2_000, deadline: Date.now() + retryBudgetMs },
+          );
+          const retryTs = toTransfers(retryRes.logs);
+          if (retryTs.length > 0) {
+            transfers = retryTs;
+            earlyTimedOut = retryRes.timedOut;
+            earlyFailed = false;
+          } else {
+            earlyFailed = true;
+            earlyTimedOut = true;
+          }
+        } catch {
+          earlyFailed = true;
+          earlyTimedOut = true;
+        }
+      } else {
+        earlyFailed = true;
+        earlyTimedOut = true;
+      }
+    }
+
+    // Wait for recentP on truncated tokens (fast: ~0.5-1.5s) and emit Exit candidates BEFORE waiting on secondaryP!
+    const recentRes = truncated ? await recentP : { transfers: [] as Transfer[], timedOut: false, failed: false };
+    emitCandidatesFrom(recentRes.transfers);
+    emitCandidatesFrom(transfers);
+    emitCandidatesFrom(launchBlockRes.transfers);
+    finishCandidates();
+
+    if (!truncated && !earlyFailed) {
+      recentP.catch(() => {});
+      const [supplyHex, market, secondary] = await Promise.all([supplyP, marketP, secondaryP]);
+      const supply = BigInt(supplyHex);
+      return scoreHolders({
+        createdBlock: token.createdBlock ?? -1,
+        exclude,
+        supply,
+        creator: token.creator,
+        market,
+        secondaryPools: secondary.holdings,
+        secondaryPoolManagers: (token.otherPools ?? []).map((p) => p.poolManager),
+        secondaryIncomplete: secondary.incomplete,
+        secondaryNotes: secondary.notes,
+        launchBlockTransfers: token.createdBlock !== null && token.createdBlock !== undefined ? launchBlockRes.transfers : undefined,
+        launchBlockFailed: launchBlockRes.failed,
+        transfers,
+        truncated: false,
+        totalTransfers: transfers.length,
+      });
+    }
+
+    // Busy token: start balancesOf IN PARALLEL with secondaryP (no longer serialized after up to 10s of secondary pools!)
+    const recent = recentRes.transfers;
+    const samplingNotes: string[] = [];
+    if (earlyFailed) samplingNotes.push('Early transfer history could not be read.');
+    if (recentRes.failed) samplingNotes.push('Recent transfer history could not be read.');
+
+    const sampledWallets = new Set<string>();
+    const take = (ts: Transfer[], cap: number) => {
+      for (const t of ts) {
+        for (const w of [t.to, t.from]) {
+          const low = w.toLowerCase();
+          if (low === '0x0000000000000000000000000000000000000000') continue;
+          if (sampledWallets.size < cap) sampledWallets.add(low);
+        }
+      }
+    };
+    take(launchBlockRes.transfers, Math.floor(HOLDERS.maxSampled * 0.2));
+    take(transfers, Math.floor(HOLDERS.maxSampled * 0.4));
+    take([...recent].reverse(), HOLDERS.maxSampled);
+
+    const exSet = new Set([
+      ...exclude.map((a) => a.toLowerCase()),
+      ...(token.otherPools ?? []).map((p) => p.poolManager.toLowerCase()),
+    ]);
+    let sampledHolderWallets = 0;
+    for (const w of sampledWallets) if (!exSet.has(w)) sampledHolderWallets++;
+
+    const seen = new Set<string>(sampledWallets);
+    for (const e of exclude) seen.add(e.toLowerCase());
+    for (const p of token.otherPools ?? []) seen.add(p.poolManager.toLowerCase());
+    if (token.creator) seen.add(token.creator.toLowerCase());
+    seen.delete('0x0000000000000000000000000000000000000000');
+
+    const balancesP = sampledWallets.size > 0
+      ? balancesOf(token.address, [...seen])
+      : Promise.resolve(new Map<string, bigint>());
+    balancesP.catch(() => {});
+
+    const [supplyHex, market, secondary, balances] = await Promise.all([supplyP, marketP, secondaryP, balancesP]);
+
+    // Fetch balanceOf for any secondary pool LP owner not already in `balances` (typically 0-2 wallets)
+    const missingOwners = [...new Set(
+      secondary.holdings
+        .map((sp) => sp.owner?.toLowerCase())
+        .filter((o): o is string => !!o && !balances.has(o)),
+    )];
+    if (missingOwners.length > 0 && Date.now() < scanDeadline) {
+      const extra = await balancesOf(token.address, missingOwners).catch(() => new Map<string, bigint>());
+      for (const [k, v] of extra) balances.set(k, v);
+    }
+
     const supply = BigInt(supplyHex);
-    const exclude = launchPoolExclusions(token);
     const base = {
       createdBlock: token.createdBlock ?? -1,
       exclude,
@@ -350,26 +627,61 @@ export async function runHolders(
       secondaryPools: secondary.holdings,
       secondaryPoolManagers: (token.otherPools ?? []).map((p) => p.poolManager),
       secondaryIncomplete: secondary.incomplete,
+      secondaryNotes: secondary.notes,
+      launchBlockTransfers: token.createdBlock !== null && token.createdBlock !== undefined ? launchBlockRes.transfers : undefined,
+      launchBlockFailed: launchBlockRes.failed,
     };
-    if (!truncated) { recentP.catch(() => {}); return scoreHolders({ ...base, transfers, truncated: false, totalTransfers: transfers.length }); }
-    // busy token: read real balances for the wallets in its earliest and newest transfers
-    const recent = await recentP;
-    // early buyers first (a share of the slots), then the newest wallets, so neither crowds the other out
-    const seen = new Set<string>();
-    const take = (ts: Transfer[], cap: number) => { for (const t of ts) for (const w of [t.to, t.from]) if (seen.size < cap) seen.add(w.toLowerCase()); };
-    take(transfers, Math.floor(HOLDERS.maxSampled * 0.4));
-    take([...recent].reverse(), HOLDERS.maxSampled);
-    for (const e of exclude) seen.add(e.toLowerCase());
-    for (const sp of secondary.holdings) {
-      seen.add(sp.poolManager.toLowerCase());
-      if (sp.owner) seen.add(sp.owner.toLowerCase());
+
+    // F2 + G1.4: history was cut off and no wallet could be sampled from transfers
+    if (sampledWallets.size === 0) {
+      return scoreHolders({
+        ...base,
+        transfers: [],
+        truncated: true,
+        balances: new Map(),
+        sampled: 0,
+        samplingIncomplete: true,
+        samplingNotes,
+      });
     }
-    if (token.creator) seen.add(token.creator.toLowerCase()); // always read the creator's own balance
-    seen.delete('0x0000000000000000000000000000000000000000');
-    const balances = await balancesOf(token.address, [...seen]);
+
+    let succeededSampled = 0;
+    for (const w of sampledWallets) if (balances.has(w)) succeededSampled++;
+
+    // F2 + G1.4: sampled wallets exist but none of their balanceOf calls succeeded
+    if (balances.size === 0 || succeededSampled === 0) {
+      return scoreHolders({
+        ...base,
+        transfers: [...transfers, ...recent],
+        truncated: true,
+        balances: new Map(),
+        sampled: 0,
+        samplingIncomplete: true,
+        samplingNotes,
+      });
+    }
+
+    // G1.3: On truncated history, <100 sampled wallets is incomplete unless both reads finished without hitting their deadline
+    const underMinSample = sampledHolderWallets < MIN_TRUNCATED_SAMPLE && (earlyTimedOut || recentRes.timedOut || earlyFailed || recentRes.failed);
+    if (underMinSample) {
+      samplingNotes.push(`Only ${sampledHolderWallets} wallets could be sampled before the transfer read deadline.`);
+    }
+    const samplingIncomplete = earlyFailed || recentRes.failed || underMinSample;
+
     const combinedTx = transfers.length + recent.length;
-    return scoreHolders({ ...base, transfers: [...transfers, ...recent], truncated: false, balances, sampled: seen.size, totalTransfers: combinedTx });
+    return scoreHolders({
+      ...base,
+      transfers: [...transfers, ...recent],
+      truncated: true,
+      balances,
+      sampled: succeededSampled,
+      totalTransfers: combinedTx,
+      samplingIncomplete,
+      samplingNotes,
+    });
   } catch {
     return { id: 'holders', level: 'unknown', value: 'holders unreadable right now', evidence: [], incomplete: true };
+  } finally {
+    finishCandidates();
   }
 }

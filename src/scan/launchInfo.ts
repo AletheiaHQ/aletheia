@@ -6,9 +6,19 @@ import { pad32 } from '../lib/address';
 
 const ZERO_TOPIC = '0x' + '0'.repeat(64);
 
-/** fee (word 0), hooks (word 2), and initTick (word 4) of an Initialize log; 0x800000 marks a dynamic fee the hook can change per swap. */
-export function poolParams(data: string): { hook: string | null; dynamicFee: boolean; initTick: number | null } {
+/** fee (word 0), tickSpacing (word 1), hooks (word 2), and initTick (word 4) of an Initialize log; 0x800000 marks a dynamic fee. */
+export function poolParams(data: string): { hook: string | null; dynamicFee: boolean; fee: number; tickSpacing: number; initTick: number | null } {
   const w = (i: number) => data.slice(2 + 64 * i, 2 + 64 * (i + 1));
+  const feeWord = w(0);
+  const fee = feeWord.length === 64 ? parseInt(feeWord.slice(-6), 16) : parseInt(feeWord || '0', 16);
+  const tsWord = w(1);
+  let tickSpacing = 200;
+  if (tsWord.length === 64) {
+    let v = BigInt('0x' + tsWord);
+    if (v >= 1n << 255n) v -= 1n << 256n;
+    const n = Number(v);
+    if (Number.isFinite(n) && Math.abs(n) <= 32768) tickSpacing = n;
+  }
   const hook = '0x' + w(2).slice(24).toLowerCase();
   let initTick: number | null = null;
   const tickWord = w(4);
@@ -18,7 +28,7 @@ export function poolParams(data: string): { hook: string | null; dynamicFee: boo
     const n = Number(v);
     if (Number.isFinite(n) && Math.abs(n) <= 887272) initTick = n;
   }
-  return { hook: /^0x0{40}$/.test(hook) ? null : hook, dynamicFee: parseInt(w(0) || '0', 16) === 0x800000, initTick };
+  return { hook: /^0x0{40}$/.test(hook) ? null : hook, dynamicFee: fee === 0x800000, fee, tickSpacing, initTick };
 }
 
 interface Receipt { logs: RpcLog[]; from: string; to: string | null }
@@ -42,6 +52,8 @@ export interface LaunchInfo {
   initTxHash: string;
   hook: string | null;
   dynamicFee: boolean;
+  fee: number;
+  tickSpacing: number;
   initTick: number | null;
   /** Any secondary pools found for this token across all watched PoolManagers (B1.2). */
   otherPools: PoolDescriptor[];

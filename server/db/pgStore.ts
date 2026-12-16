@@ -1,6 +1,19 @@
 import { Pool } from 'pg';
+import type { ScanReport } from '../../src/lib/types';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
+import { isReportComplete } from '../../src/scan/score';
 import { SCHEMA_SQL } from './schema';
-import type { AppStore, CountRow, CreatorRow, PulseBatch, PulseBatchResult, PulseScan, ScanRow } from '../types';
+import {
+  REPORT_SNAPSHOT_MAX_ROWS,
+  REPORT_SNAPSHOT_TTL_MS,
+  type AppStore,
+  type CountRow,
+  type CreatorRow,
+  type PulseBatch,
+  type PulseBatchResult,
+  type PulseScan,
+  type ScanRow,
+} from '../types';
 
 export interface QueryResultLike<R = Record<string, unknown>> {
   rows: R[];
@@ -115,6 +128,31 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       const r = await pool.query<{ address: string; symbol: string; score: number | null; band: string | null; score_version: number | null; at: string | number }>(sql, params);
       const x = r.rows[0];
       return x ? { address: x.address, symbol: x.symbol, score: x.score, band: x.band, scoreVersion: x.score_version ?? null, at: Number(x.at) } : null;
+    },
+    async putReportSnapshot(address, scoreVersion, report, at) {
+      if (!report.token || !isReportComplete(report)) return;
+      const addr = address.toLowerCase();
+      // D3: single upsert only — cleanup runs exclusively in prune()
+      await pool.query(
+        'INSERT INTO report_snapshots (address, score_version, report_json, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT (address) DO UPDATE SET score_version = EXCLUDED.score_version, report_json = EXCLUDED.report_json, updated_at = EXCLUDED.updated_at',
+        [addr, scoreVersion, JSON.stringify(report), at],
+      );
+    },
+    async getReportSnapshot(address, scoreVersion) {
+      const cutoff = Date.now() - REPORT_SNAPSHOT_TTL_MS;
+      const r = await pool.query<{ report_json: string }>(
+        'SELECT report_json FROM report_snapshots WHERE address = $1 AND score_version = $2 AND updated_at >= $3 LIMIT 1',
+        [address.toLowerCase(), scoreVersion, cutoff],
+      );
+      const row = r.rows[0];
+      if (!row) return null;
+      try {
+        const parsed = JSON.parse(row.report_json) as ScanReport;
+        if (!parsed?.token || !isReportComplete(parsed) || (parsed.scoreVersion ?? null) !== scoreVersion) return null;
+        return parsed;
+      } catch {
+        return null;
+      }
     },
     async ping() {
       try { await pool.query('SELECT 1'); return true; } catch { return false; }
@@ -271,6 +309,7 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       const minSumMs = nowMs - 24 * 3600 * 1000;
       const minHour = Math.floor(nowSec / 3600) * 3600 - 48 * 3600;
       const minDay = utcDay(nowMs - 2 * 86_400 * 1000);
+      const minSnapMs = nowMs - REPORT_SNAPSHOT_TTL_MS;
       await Promise.all([
         pool.query('DELETE FROM hits WHERE minute < $1', [minMinute]),
         pool.query('DELETE FROM nonces WHERE created_at < $1', [minNonceSec]),
@@ -278,6 +317,10 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         pool.query('DELETE FROM launch_counts WHERE hour < $1', [minHour]),
         pool.query('DELETE FROM creator_counts WHERE day < $1', [minDay]),
         pool.query('DELETE FROM creator_hour_counts WHERE hour < $1', [minHour]),
+        pool.query(
+          'DELETE FROM report_snapshots WHERE score_version <> $1 OR updated_at < $2 OR address IN (SELECT address FROM report_snapshots WHERE score_version = $1 ORDER BY updated_at DESC OFFSET $3)',
+          [CURRENT_SCORE_VERSION, minSnapMs, REPORT_SNAPSHOT_MAX_ROWS],
+        ),
       ]);
     },
     async close() { await pool.end(); },

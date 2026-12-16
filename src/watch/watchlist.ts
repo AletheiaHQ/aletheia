@@ -1,17 +1,68 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Band } from '../lib/types';
 
-export interface WatchPoint { at: number; score: number | null; band: Band | null }
+export interface WatchPoint { at: number; score: number | null; band: Band | null; scoreVersion?: number | null }
 export interface WatchItem { address: string; symbol: string; added: number; history: WatchPoint[] }
 export const HISTORY = 12; // points kept per token for the sparkline
 const KEY = 'aletheia.watch.v1';
 
 type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
 
+const VALID_BANDS = new Set<Band>(['low', 'caution', 'high']);
+
+/** A7: Validates saved watchlist data, dropping only malformed entries so corrupt/old data never crashes the card. */
+export function sanitizeWatchItems(raw: unknown): WatchItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WatchItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const x = item as Record<string, unknown>;
+    if (typeof x.address !== 'string' || !x.address.trim()) continue;
+    if (typeof x.symbol !== 'string') continue;
+    if (typeof x.added !== 'number' || !Number.isFinite(x.added)) continue;
+    if (!Array.isArray(x.history)) continue;
+    const addr = x.address.toLowerCase();
+    if (seen.has(addr)) continue;
+    seen.add(addr);
+    const history: WatchPoint[] = [];
+    for (const pt of x.history) {
+      if (!pt || typeof pt !== 'object') continue;
+      const p = pt as Record<string, unknown>;
+      if (typeof p.at !== 'number' || !Number.isFinite(p.at)) continue;
+      const score = p.score === null ? null : typeof p.score === 'number' && Number.isFinite(p.score) ? p.score : undefined;
+      if (score === undefined) continue;
+      const band = p.band === null ? null : typeof p.band === 'string' && VALID_BANDS.has(p.band as Band) ? (p.band as Band) : undefined;
+      if (band === undefined) continue;
+      const sv = typeof p.scoreVersion === 'number' && Number.isFinite(p.scoreVersion) ? p.scoreVersion : null;
+      history.push({ at: p.at, score, band, scoreVersion: sv });
+    }
+    out.push({ address: addr, symbol: x.symbol, added: x.added, history: history.slice(-HISTORY) });
+  }
+  return out;
+}
+
+function sanitizeCreatorItems(raw: unknown): WatchedCreator[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WatchedCreator[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const x = item as Record<string, unknown>;
+    if (typeof x.address !== 'string' || !x.address.trim()) continue;
+    if (typeof x.added !== 'number' || !Number.isFinite(x.added)) continue;
+    const addr = x.address.toLowerCase();
+    if (seen.has(addr)) continue;
+    seen.add(addr);
+    out.push({ address: addr, added: x.added, ...(typeof x.label === 'string' ? { label: x.label } : {}) });
+  }
+  return out;
+}
+
 /** The watchlist store: localStorage when it works, memory when it throws (private windows), never an error. */
 export function createWatchStore(storage: Storage | null) {
   let mem: WatchItem[] = [], saved = true;
-  try { const raw = storage?.getItem(KEY); mem = raw ? (JSON.parse(raw) as WatchItem[]).filter((x) => x && typeof x.address === 'string') : []; } catch { saved = false; }
+  try { const raw = storage?.getItem(KEY); mem = raw ? sanitizeWatchItems(JSON.parse(raw)) : []; } catch { saved = false; }
   const subs = new Set<() => void>();
   const write = () => {
     try { if (!storage) throw new Error('no storage'); storage.setItem(KEY, JSON.stringify(mem)); saved = true; } catch { saved = false; }
@@ -25,22 +76,24 @@ export function createWatchStore(storage: Storage | null) {
       const a = address.toLowerCase();
       if (mem.some((x) => x.address === a)) return 'exists';
       if (mem.length >= slots) return 'full';
-      mem = [...mem, { address: a, symbol, added: Date.now(), history: point ? [point] : [] }]; write(); return 'ok';
+      const initPt = point ? { ...point, scoreVersion: point.scoreVersion ?? null } : undefined;
+      mem = [...mem, { address: a, symbol, added: Date.now(), history: initPt ? [initPt] : [] }]; write(); return 'ok';
     },
     remove(address: string) { mem = mem.filter((x) => x.address !== address.toLowerCase()); write(); },
     /** adds a point unless it repeats the last one within a minute */
     record(address: string, p: WatchPoint) {
       const a = address.toLowerCase();
+      const norm: WatchPoint = { ...p, scoreVersion: p.scoreVersion ?? null };
       mem = mem.map((x) => {
         if (x.address !== a) return x;
         const last = x.history[x.history.length - 1];
-        if (last && last.score === p.score && last.band === p.band && p.at - last.at < 60_000) return x;
-        return { ...x, history: [...x.history, p].slice(-HISTORY) };
+        if (last && last.score === norm.score && last.band === norm.band && (last.scoreVersion ?? null) === (norm.scoreVersion ?? null) && norm.at - last.at < 60_000) return x;
+        return { ...x, history: [...x.history, norm].slice(-HISTORY) };
       });
       write();
     },
     /** picks up changes made in another tab */
-    reload() { try { const raw = storage?.getItem(KEY); if (raw) { mem = JSON.parse(raw); subs.forEach((f) => f()); } } catch { /* keep memory */ } },
+    reload() { try { const raw = storage?.getItem(KEY); if (raw) { mem = sanitizeWatchItems(JSON.parse(raw)); subs.forEach((f) => f()); } } catch { /* keep memory */ } },
     subscribe(f: () => void) { subs.add(f); return () => { subs.delete(f); }; },
   };
 }
@@ -75,7 +128,7 @@ export function createCreatorWatchStore(storage: Storage | null) {
   let mem: WatchedCreator[] = [];
   try {
     const raw = storage?.getItem(CREATOR_KEY);
-    mem = raw ? (JSON.parse(raw) as WatchedCreator[]).filter((x) => x && typeof x.address === 'string') : [];
+    mem = raw ? sanitizeCreatorItems(JSON.parse(raw)) : [];
   } catch { mem = []; }
   const subs = new Set<() => void>();
   const write = () => {
@@ -100,7 +153,7 @@ export function createCreatorWatchStore(storage: Storage | null) {
     reload() {
       try {
         const raw = storage?.getItem(CREATOR_KEY);
-        if (raw) { mem = JSON.parse(raw); subs.forEach((f) => f()); }
+        if (raw) { mem = sanitizeCreatorItems(JSON.parse(raw)); subs.forEach((f) => f()); }
       } catch { /* ignore */ }
     },
     subscribe(f: () => void) { subs.add(f); return () => { subs.delete(f); }; },

@@ -1,7 +1,8 @@
 import type { CheckId, Level, ScanReport } from '../lib/types';
+import { forcedHighList, isReportComplete } from '../scan/score';
 
 const W = 1200, H = 630;
-const NAME: Record<CheckId, string> = { creator: 'Creator', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
+const NAME: Record<CheckId, string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
 const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 const SANS = "'Instrument Sans', system-ui, sans-serif", MONO = "'JetBrains Mono', ui-monospace, monospace", SERIF = "'Instrument Serif', Georgia, serif";
@@ -24,7 +25,10 @@ export async function renderCard(report: ScanReport, opts: Opts): Promise<Blob> 
   if (!ctx) throw new Error('canvas unavailable');
   try { await document.fonts?.ready; } catch { /* draw with fallbacks */ }
 
-  const band = report.band, c = band ? COLOR[band] : COLOR.unknown;
+  const band = report.band;
+  const fhs = forcedHighList(report);
+  const partialScan = !isReportComplete(report);
+  const c = partialScan && band === 'low' && !fhs.length ? COLOR.unknown : (band ? COLOR[band] : COLOR.unknown);
   const t = report.token!;
 
   // background: near-black with a soft glow in the band colour
@@ -39,7 +43,7 @@ export async function renderCard(report: ScanReport, opts: Opts): Promise<Blob> 
   ctx.beginPath(); ctx.moveTo(98, 75); ctx.lineTo(106.5, 90.5); ctx.lineTo(89.5, 90.5); ctx.closePath(); ctx.fill();
   ctx.font = `600 26px ${SANS}`; ctx.textBaseline = 'alphabetic'; ctx.fillText('Aletheia', 130, 91);
   ctx.font = `500 13px ${MONO}`; ctx.fillStyle = '#f3f2ee70'; ctx.textAlign = 'right';
-  ctx.fillText('RISK SCAN · ELYSIUM', W - 80, 89); ctx.textAlign = 'left';
+  ctx.fillText(partialScan ? 'PARTIAL SCAN · ELYSIUM' : 'RISK SCAN · ELYSIUM', W - 80, 89); ctx.textAlign = 'left';
 
   // token
   ctx.fillStyle = '#f3f2ee'; ctx.font = `500 64px ${SANS}`;
@@ -47,17 +51,17 @@ export async function renderCard(report: ScanReport, opts: Opts): Promise<Blob> 
   ctx.font = `400 16px ${MONO}`; ctx.fillStyle = '#f3f2ee70';
   ctx.fillText(t.address.slice(0, 10) + '…' + t.address.slice(-8), 82, 234);
 
-  // checks
-  report.checks.forEach((ch, i) => {
-    const y = 300 + i * 50, col = COLOR[ch.level];
-    ctx.fillStyle = '#ffffff12'; ctx.fillRect(80, y - 32, 600, 1);
-    ctx.fillStyle = col; ctx.beginPath(); ctx.arc(88, y - 7, 5, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#f3f2ee'; ctx.font = `600 18px ${SANS}`; ctx.fillText(NAME[ch.id], 106, y);
-    ctx.fillStyle = '#f3f2eeb0'; ctx.font = `400 17px ${SANS}`; ctx.fillText(fit(ctx, ch.value, 460), 220, y);
+  // checks (all 6)
+  report.checks.slice(0, 6).forEach((ch, i) => {
+    const y = 286 + i * 42, col = COLOR[ch.level];
+    ctx.fillStyle = '#ffffff12'; ctx.fillRect(80, y - 26, 600, 1);
+    ctx.fillStyle = col; ctx.beginPath(); ctx.arc(88, y - 6, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#f3f2ee'; ctx.font = `600 17px ${SANS}`; ctx.fillText(NAME[ch.id], 106, y);
+    ctx.fillStyle = '#f3f2eeb0'; ctx.font = `400 16px ${SANS}`; ctx.fillText(fit(ctx, ch.value, 424), 254, y);
   });
 
   // score ring
-  const cx = 930, cy = 300, r = 140;
+  const cx = 930, cy = 296, r = 138;
   ctx.lineWidth = 10; ctx.strokeStyle = '#ffffff10'; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
   if (report.score !== null) {
     ctx.strokeStyle = c; ctx.lineCap = 'round'; ctx.shadowColor = c; ctx.shadowBlur = 18;
@@ -67,13 +71,18 @@ export async function renderCard(report: ScanReport, opts: Opts): Promise<Blob> 
   ctx.textAlign = 'center'; ctx.fillStyle = c;
   ctx.font = `500 104px ${SANS}`; ctx.fillText(report.score === null ? '—' : String(report.score), cx, cy + 30);
   ctx.font = `500 15px ${MONO}`; ctx.fillText(band ? BAND[band] : 'NOT ENOUGH DATA', cx, cy + 68);
-  if (report.forcedHigh) {
-    ctx.fillStyle = COLOR.high; ctx.font = `500 13px ${SANS}`;
-    ctx.fillText(fit(ctx, 'Forced HIGH: ' + report.forcedHigh.reason, 460), cx, cy + r + 28);
-    ctx.fillStyle = '#f3f2ee60'; ctx.font = `500 12px ${MONO}`; ctx.fillText('0 SAFE · 100 DANGER', cx, cy + r + 52);
-  } else {
-    ctx.fillStyle = '#f3f2ee60'; ctx.font = `500 12px ${MONO}`; ctx.fillText('0 SAFE · 100 DANGER', cx, cy + r + 46);
+  let belowY = cy + r + 28;
+  if (partialScan) {
+    ctx.fillStyle = COLOR.unknown; ctx.font = `500 13px ${MONO}`;
+    ctx.fillText('partial scan', cx, belowY);
+    belowY += 22;
   }
+  if (fhs.length) {
+    ctx.fillStyle = COLOR.high; ctx.font = `500 13px ${SANS}`;
+    ctx.fillText(fit(ctx, 'Forced HIGH: ' + fhs.map((f) => f.reason).join(' · '), 460), cx, belowY);
+    belowY += 24;
+  }
+  ctx.fillStyle = '#f3f2ee60'; ctx.font = `500 12px ${MONO}`; ctx.fillText('0 SAFE · 100 DANGER', cx, Math.max(belowY, cy + r + 46));
 
   // footer
   ctx.textAlign = 'left'; ctx.fillStyle = '#f3f2ee8f'; ctx.font = `italic 400 22px ${SERIF}`;

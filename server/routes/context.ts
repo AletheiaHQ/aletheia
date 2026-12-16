@@ -1,4 +1,5 @@
-import type { ScanReport, Tier } from '../../src/lib/types';
+import type { ScanReport, Tier, TokenInfo } from '../../src/lib/types';
+import type { SingleSellQuoteResult } from '../../src/chain/quote';
 import { isAddress, normalise } from '../../src/lib/address';
 import type { AiClient } from '../ai';
 import type { ReportCache } from '../engine/cache';
@@ -17,6 +18,9 @@ export interface RouteCtx {
   ai: AiClient;
   cache: ReportCache;
   scan: (address: string, opts?: { fresh?: boolean }) => Promise<ScanReport | null>;
+  refreshExit?: (address: string, current: ScanReport) => Promise<ScanReport>;
+  quoteSell?: (token: TokenInfo, usdIn: number) => Promise<SingleSellQuoteResult>;
+  onReportUpdated?: (address: string, report: ScanReport) => void;
   freshness: () => Freshness | null;
   lastTickAgeSec?: () => number | null;
   rpcLatencyMs?: () => number | null;

@@ -288,7 +288,21 @@ function scanCycle(i = 0) {
   document.getElementById('gname').textContent = tk.name; document.getElementById('gaddr').textContent = tk.addr; document.getElementById('gpad').textContent = tk.pad;
   document.getElementById('glev').textContent = tk.lvl; document.getElementById('glev').style.color = sc.style.color = tk.c;
   document.getElementById('gpdot').style.background = tk.c; ll.setAttribute('stroke', tk.c); lc.setAttribute('fill', tk.c); tgt.setAttribute('stroke', tk.c); coord.setAttribute('fill', tk.c);
-  document.getElementById('grows').innerHTML = tk.rows.map(([k, v, r], j) => `<div class="gr" style="--c:${RISK[r]};transition-delay:${.35 + j * .12}s"><i></i><span>${k}</span><b>${v}</b></div>`).join('');
+  const grows = document.getElementById('grows');
+  grows.textContent = '';
+  tk.rows.forEach(([k, v, r], j) => {
+    const row = document.createElement('div');
+    row.className = 'gr';
+    row.style.setProperty('--c', RISK[r] ?? RISK.unknown);
+    row.style.transitionDelay = (.35 + j * .12) + 's';
+    const dot = document.createElement('i');
+    const lbl = document.createElement('span');
+    lbl.textContent = String(k ?? '');
+    const val = document.createElement('b');
+    val.textContent = String(v ?? '');
+    row.append(dot, lbl, val);
+    grows.appendChild(row);
+  });
   if (tk.idle) { bc.visible = br.visible = false; [ll, lc, tgt, coord].forEach((el) => { el.style.opacity = 0; }); } else placeBeacon(tk.c);
   card.classList.add('show');
   if (tk.score == null) { sc.textContent = '—'; } else { sc.textContent = 0; let v = 0; const iv = setInterval(() => { v += 2; sc.textContent = Math.min(v, tk.score); if (v >= tk.score) clearInterval(iv); }, 20); }
@@ -305,7 +319,13 @@ async function typeAddr() {
   while (true) {
     const a = addr[ai++ % addr.length];
     const fit = Math.floor((field.clientWidth - 24) / 8.3), shown = a.length <= fit ? a : a.includes('/') ? a.slice(0, Math.max(14, fit - 1)) + '…' : a.slice(0, 12) + '…' + a.slice(-8);
-    for (let i = 0; i <= shown.length; i++) { field.innerHTML = shown.slice(0, i) + '<span class="caret"></span>'; await wait(a === shown ? 24 : 40); }
+    for (let i = 0; i <= shown.length; i++) {
+      field.textContent = shown.slice(0, i);
+      const caret = document.createElement('span');
+      caret.className = 'caret';
+      field.appendChild(caret);
+      await wait(a === shown ? 24 : 40);
+    }
     scanCycle((ai - 1) % addr.length);
     await wait(6400);
     field.innerHTML = '<span class="ph">Token, wallet or DexScreener link</span>';

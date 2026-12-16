@@ -1,4 +1,18 @@
-import type { AppStore, CountRow, CreatorHourRow, CreatorRow, PulseBatch, PulseBatchResult, PulseScan, ScanRow } from '../types';
+import type { ScanReport } from '../../src/lib/types';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
+import { isReportComplete } from '../../src/scan/score';
+import {
+  REPORT_SNAPSHOT_MAX_ROWS,
+  REPORT_SNAPSHOT_TTL_MS,
+  type AppStore,
+  type CountRow,
+  type CreatorHourRow,
+  type CreatorRow,
+  type PulseBatch,
+  type PulseBatchResult,
+  type PulseScan,
+  type ScanRow,
+} from '../types';
 
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -15,6 +29,22 @@ export function createMemoryStore(): AppStore {
   const creatorHourCounts = new Map<string, { hour: number; creator: string; n: number }>();
   const nonces = new Map<string, number>();
   const watchlists = new Map<string, string[]>();
+  const reportSnapshots = new Map<string, { scoreVersion: number; report: ScanReport; updatedAt: number }>();
+
+  const trimSnapshots = (nowMs: number, keepVersion?: number) => {
+    const cutoff = nowMs - REPORT_SNAPSHOT_TTL_MS;
+    for (const [k, v] of reportSnapshots) {
+      if (v.updatedAt < cutoff || (keepVersion !== undefined && v.scoreVersion !== keepVersion)) {
+        reportSnapshots.delete(k);
+      }
+    }
+    if (reportSnapshots.size > REPORT_SNAPSHOT_MAX_ROWS) {
+      const oldest = [...reportSnapshots.entries()]
+        .sort((a, b) => a[1].updatedAt - b[1].updatedAt)
+        .slice(0, reportSnapshots.size - REPORT_SNAPSHOT_MAX_ROWS);
+      for (const [k] of oldest) reportSnapshots.delete(k);
+    }
+  };
 
   return {
     async getSummary(address) { return summaries.get(address) ?? null; },
@@ -86,6 +116,21 @@ export function createMemoryStore(): AppStore {
         if (s.address.toLowerCase() === a && (scoreVersion === undefined || s.scoreVersion === scoreVersion)) return s;
       }
       return null;
+    },
+    async putReportSnapshot(address, scoreVersion, report, at) {
+      if (!report.token || !isReportComplete(report)) return;
+      const k = address.toLowerCase();
+      reportSnapshots.delete(k);
+      reportSnapshots.set(k, { scoreVersion, report, updatedAt: at });
+    },
+    async getReportSnapshot(address, scoreVersion) {
+      const hit = reportSnapshots.get(address.toLowerCase());
+      if (!hit || hit.scoreVersion !== scoreVersion) return null;
+      if (Date.now() - hit.updatedAt > REPORT_SNAPSHOT_TTL_MS) {
+        reportSnapshots.delete(address.toLowerCase());
+        return null;
+      }
+      return isReportComplete(hit.report) ? hit.report : null;
     },
     async ping() { return true; },
 
@@ -214,6 +259,7 @@ export function createMemoryStore(): AppStore {
       const minDay = utcDay(nowMs - 2 * 86_400 * 1000);
       for (const [k, v] of creatorCounts) if (v.day < minDay) creatorCounts.delete(k);
       for (const [k, v] of creatorHourCounts) if (v.hour < minHour) creatorHourCounts.delete(k);
+      trimSnapshots(nowMs, CURRENT_SCORE_VERSION);
     },
     async close() {},
   };

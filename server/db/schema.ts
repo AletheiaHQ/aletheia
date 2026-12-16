@@ -90,4 +90,12 @@ CREATE TABLE IF NOT EXISTS cron_state (
   k TEXT PRIMARY KEY,
   v BIGINT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS report_snapshots (
+  address TEXT PRIMARY KEY,
+  score_version INTEGER NOT NULL,
+  report_json TEXT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS report_snapshots_ver_updated ON report_snapshots(score_version, updated_at DESC);
 `;

@@ -5,6 +5,7 @@ export interface WsLaunch extends Launch {
   score: number | null;
   band: ScanReport['band'];
   forcedHigh?: ForcedHigh | null;
+  forcedHighs?: ForcedHigh[];
   scanned: boolean;
   liquidityUsd?: number | null;
   quoteLiquidityUsd?: number | null;
@@ -19,7 +20,7 @@ export interface WsFreshness {
 export type WsEvent =
   | { type: 'hello'; freshness: WsFreshness | null; launches: WsLaunch[] }
   | { type: 'launch'; launch: WsLaunch }
-  | { type: 'scan'; address: string; report: ScanReport; score: number | null; band: ScanReport['band']; forcedHigh?: ForcedHigh | null }
+  | { type: 'scan'; address: string; report: ScanReport; score: number | null; band: ScanReport['band']; forcedHigh?: ForcedHigh | null; forcedHighs?: ForcedHigh[] }
   | { type: 'head'; freshness: WsFreshness };
 
 type Listener = (ev: WsEvent) => void;
@@ -60,7 +61,7 @@ function connect() {
     } else if (ev.type === 'scan') {
       lastLaunches = lastLaunches.map((l) =>
         l.token.toLowerCase() === ev.address.toLowerCase()
-          ? { ...l, score: ev.score, band: ev.band, forcedHigh: ev.forcedHigh ?? ev.report?.forcedHigh ?? null, scanned: true }
+          ? { ...l, score: ev.score, band: ev.band, forcedHigh: ev.forcedHigh ?? ev.report?.forcedHigh ?? null, forcedHighs: ev.forcedHighs ?? ev.report?.forcedHighs ?? [], scanned: true }
           : l,
       );
     }

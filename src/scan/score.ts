@@ -3,21 +3,49 @@ import { SCORE } from './config';
 
 export const bandOf = (s: number): Band => (s <= SCORE.bands.low ? 'low' : s <= SCORE.bands.caution ? 'caution' : 'high');
 
-const CRITICAL_CHECKS = new Set<CheckId>(['creator', 'holders', 'liquidity', 'contract']);
-const CHECK_LABEL: Record<CheckId, string> = {
+const CRITICAL_CHECKS = new Set<CheckId>(['creator', 'holders', 'exit', 'liquidity', 'contract']);
+export const CHECK_LABEL: Record<CheckId, string> = {
   creator: 'creator',
   holders: 'holders',
+  exit: 'exit',
   liquidity: 'liquidity',
-  contract: 'contract',
+  contract: 'contract + hook',
   socials: 'socials',
 };
 
+const FORCED_HIGH_PRIORITY: Record<ForcedHigh['code'], number> = {
+  cannot_sell: 0,
+  transfers_blocked: 1,
+  first_block_snipe: 2,
+};
+
+/** Orders Forced HIGH reasons most serious first (cannot_sell > transfers_blocked > first_block_snipe) and deduplicates by code. */
+export function orderForcedHighs(items: ForcedHigh[]): ForcedHigh[] {
+  const seen = new Set<ForcedHigh['code']>();
+  return [...items]
+    .sort((a, b) => (FORCED_HIGH_PRIORITY[a.code] ?? 99) - (FORCED_HIGH_PRIORITY[b.code] ?? 99))
+    .filter((item) => {
+      if (seen.has(item.code)) return false;
+      seen.add(item.code);
+      return true;
+    });
+}
+
+/** Returns all active Forced HIGH reasons on a report in priority order (backwards-compatible with singular `forcedHigh`). */
+export function forcedHighList(r: Pick<ScanReport, 'forcedHigh' | 'forcedHighs'>): ForcedHigh[] {
+  if (r.forcedHighs && r.forcedHighs.length) return orderForcedHighs(r.forcedHighs);
+  return r.forcedHigh ? [r.forcedHigh] : [];
+}
+
 /**
  * Weighted points of the known checks, renormalised, with deterministic risk floors;
- * null with fewer than 3 known checks — UNLESS a forced HIGH override applies (B1.3),
+ * null with fewer than 3 known checks — UNLESS a forced HIGH override applies (B1.3 / B2),
  * in which case score is max(score, 65) and band is 'high'.
  */
-export function score(checks: CheckResult[], opts: { forcedHigh?: ForcedHigh | null } = {}): { score: number | null; band: Band | null } {
+export function score(
+  checks: CheckResult[],
+  opts: { forcedHigh?: ForcedHigh | null; forcedHighs?: ForcedHigh[] } = {},
+): { score: number | null; band: Band | null } {
   const known = checks.filter((c) => c.level !== 'unknown');
   let base: number | null = null;
   if (known.length >= SCORE.minKnown) {
@@ -31,6 +59,7 @@ export function score(checks: CheckResult[], opts: { forcedHigh?: ForcedHigh | n
       if (c.level === 'high' && CRITICAL_CHECKS.has(c.id)) {
         criticalHighs++;
         if (c.id === 'contract') floor = Math.max(floor, SCORE.floors.contractHigh);
+        else if (c.id === 'exit') floor = Math.max(floor, SCORE.floors.exitHigh);
         else if (c.id === 'holders') floor = Math.max(floor, SCORE.floors.holdersHigh);
         else if (c.id === 'liquidity') floor = Math.max(floor, SCORE.floors.liquidityHigh);
       }
@@ -38,7 +67,8 @@ export function score(checks: CheckResult[], opts: { forcedHigh?: ForcedHigh | n
     if (criticalHighs >= 2) floor = Math.max(floor, SCORE.floors.twoCriticalHigh);
     base = Math.max(Math.round(sum / w), floor);
   }
-  if (opts.forcedHigh) {
+  const hasForced = Boolean(opts.forcedHigh || (opts.forcedHighs && opts.forcedHighs.length > 0));
+  if (hasForced) {
     const s = Math.max(base ?? 0, SCORE.forcedHighFloor);
     return { score: s, band: 'high' };
   }
@@ -71,13 +101,17 @@ export function isReportComplete(r: Pick<ScanReport, 'error' | 'token' | 'checks
 }
 
 /** Stable content hash (FNV-1a 64-bit hex) over the report's core facts, used to bind AI/Ask/OG to the exact on-screen report (B2 / E0.2). */
-export function reportContentHash(r: Pick<ScanReport, 'token' | 'checks' | 'score' | 'band' | 'forcedHigh' | 'scoreVersion'>): string {
+export function reportContentHash(
+  r: Pick<ScanReport, 'token' | 'checks' | 'score' | 'band' | 'forcedHigh' | 'forcedHighs' | 'scoreVersion' | 'exit'>,
+): string {
+  const fhs = forcedHighList(r);
   const canonical = JSON.stringify({
     a: r.token?.address?.toLowerCase() ?? null,
     s: r.score,
     b: r.band,
-    fh: r.forcedHigh?.reason ?? null,
+    fh: fhs.map((x) => `${x.code}:${x.reason}`),
     sv: r.scoreVersion ?? null,
+    eb: r.exit?.simulatedBlock ?? null,
     c: r.checks.map((c) => [c.id, c.level, c.value]),
   });
   let h1 = 0xcbf29ce484222325n;

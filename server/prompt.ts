@@ -15,7 +15,12 @@ export function buildPrompt(facts: AskFacts): { system: string; user: string } {
 
 export const offTopic = (symbol: string) => `I can only answer questions about $${symbol} and its scan.`;
 
-export function buildAskPrompt(facts: AskFacts, question: string, history: { q: string; a: string }[]): { system: string; user: string } {
+export function buildAskPrompt(
+  facts: AskFacts,
+  question: string,
+  history: { q: string; a: string }[],
+  liveQuoteNote?: string | null,
+): { system: string; user: string } {
   const sym = facts.token.symbol;
   const system = [
     `You are Aletheia, the risk assistant for one token on the Elysium chain: $${sym}. Below is the complete scan of it.`,
@@ -25,10 +30,14 @@ export function buildAskPrompt(facts: AskFacts, question: string, history: { q: 
     '3. If the scan has no data for the question, say so in one short sentence, then give the closest fact it does have (for example, asked about a liquidity lock: the pool liquidity).',
     '4. Never give buy or sell advice and never predict the price. If asked, say the decision is theirs and restate the biggest risks.',
     '5. Be direct: answer first, in 1 to 3 short sentences of plain English. No greetings, no markdown, no lists.',
-    '6. After the answer, write a new line "SOURCES:" and the ids of the checks you used, from: creator, holders, liquidity, contract, socials.',
+    '6. After the answer, write a new line "SOURCES:" and the ids of the checks you used, from: creator, holders, exit, liquidity, contract, socials.',
+    ...(liveQuoteNote
+      ? ['7. A LIVE SELL QUOTE FOR THIS QUESTION is provided below. Quote those exact simulated numbers and make clear it is simulated (not guaranteed). Never interpolate between sizes and never advise selling or holding. If it failed, say it could not be simulated.']
+      : []),
     '',
     'SCAN OF $' + sym + ':',
     factsText(facts),
+    ...(liveQuoteNote ? ['', 'LIVE SELL QUOTE FOR THIS QUESTION:', liveQuoteNote] : []),
   ].join('\n');
   const past = history.map((h) => `Q: ${h.q}\nA: ${h.a}`).join('\n');
   return { system, user: (past ? past + '\n' : '') + 'Q: ' + question };

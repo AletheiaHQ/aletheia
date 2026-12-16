@@ -27,11 +27,26 @@ export const HOLDERS = {
   roundTripMinWallets: 5,
 };
 export const LIQUIDITY = { lowUsd: 5000, highUsd: 1000 };
-/** Scoring schema version stored in `scans.score_version` so pre-B1 (null) and current scores never mix (B1.4). */
-export const CURRENT_SCORE_VERSION = 1;
+export const EXIT = {
+  sizesUsd: [50, 500, 5000] as const,
+  /** >= 3% sell fee counts as caution (exact 3% is caution per 8.2 & Letter 13 §4 #5). */
+  feeCautionPct: 3,
+  /** > 10% sell fee is high. */
+  feeHighPct: 10,
+  /** $500 price impact > 30% is caution. */
+  impact500CautionPct: 30,
+  /** Below $1 of real quote in the pool is treated as empty / no buyers yet. */
+  minQuoteUsd: 1,
+  /** Shared server cache TTL for Refresh Exit (30 seconds). */
+  cacheTtlMs: 30_000,
+  /** Loss >= 95% when a size clearly fits the pool triggers high-fee / zero-quote confirmation. */
+  zeroQuoteLossPct: 95,
+};
+/** Scoring schema version stored in `scans.score_version` so pre-B2 (null, 1) and current (2, six checks) scores never mix. */
+export const CURRENT_SCORE_VERSION = 2;
 
 export const SCORE = {
-  weights: { creator: 0.25, holders: 0.20, liquidity: 0.15, contract: 0.15, socials: 0.05 },
+  weights: { creator: 0.25, holders: 0.20, exit: 0.15, liquidity: 0.15, contract: 0.15, socials: 0.05 },
   points: { low: 10, caution: 50, high: 90 },
   bands: { low: 30, caution: 60 }, // 0-30 low, 31-60 caution, 61-100 high
   minKnown: 3,
@@ -42,6 +57,7 @@ export const SCORE = {
   /** Deterministic floors so critical rug vectors cannot hide behind a low weighted average. */
   floors: {
     contractHigh: 65,
+    exitHigh: 45,
     holdersHigh: 45,
     liquidityHigh: 45,
     twoCriticalHigh: 65,

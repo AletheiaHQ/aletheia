@@ -52,16 +52,16 @@ describe('holderGraph', () => {
 describe('compareReports', () => {
   const mk = (levels: CheckResult['level'][], values: string[]): ScanReport => ({ token: { address: T(1), name: 'x', symbol: 'X', launchpad: 'montra', createdBlock: 1 }, checks: CHECK_IDS.map((id, i) => ({ id, level: levels[i], value: values[i], evidence: [] })), score: 50, band: 'caution', scannedAt: '', durationMs: 1 });
   it('lines the checks up and names the biggest difference', () => {
-    const a = mk(['high', 'high', 'low', 'low', 'caution'], ['5 of 6 rugged', 'top 10 · 58%', 'locked', 'standard', 'X listed']);
-    const b = { ...mk(['low', 'low', 'low', 'low', 'low'], ['0 of 2 rugged', 'top 10 · 21%', 'locked', 'standard', 'X · website']), token: { ...a.token!, symbol: 'GLOW' } };
+    const a = mk(['high', 'high', 'low', 'low', 'low', 'caution'], ['5 of 6 rugged', 'top 10 · 58%', '$50→$48', 'locked', 'standard', 'X listed']);
+    const b = { ...mk(['low', 'low', 'low', 'low', 'low', 'low'], ['0 of 2 rugged', 'top 10 · 21%', '$50→$49', 'locked', 'standard', 'X · website']), token: { ...a.token!, symbol: 'GLOW' } };
     a.token!.symbol = 'MOONRA';
     const c = compareReports([a, b]);
-    expect(c.rows).toHaveLength(5);
+    expect(c.rows).toHaveLength(6);
     expect(c.rows[0].cells.map((x) => x.value)).toEqual(['5 of 6 rugged', '0 of 2 rugged']);
     expect(c.sentence).toBe('The biggest difference is the creator: $MOONRA 5 of 6 rugged, $GLOW 0 of 2 rugged.');
   });
   it('identical results say so', () => {
-    const a = mk(['low', 'low', 'low', 'low', 'low'], ['a', 'b', 'c', 'd', 'e']);
-    expect(compareReports([a, a]).sentence).toBe('These tokens score the same on all five checks.');
+    const a = mk(['low', 'low', 'low', 'low', 'low', 'low'], ['a', 'b', 'c', 'd', 'e', 'f']);
+    expect(compareReports([a, a]).sentence).toBe('These tokens score the same on all six checks.');
   });
 });

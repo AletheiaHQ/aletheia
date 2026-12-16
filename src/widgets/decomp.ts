@@ -2,7 +2,7 @@
 /* eslint-disable */
 import { RISK, fib } from './shared';
 
-/** Starts the "five truths stage" animation inside root; returns a function that stops and cleans up everything. */
+/** Starts the "six truths stage" animation inside root; returns a function that stops and cleans up everything. */
 export function mount(root: HTMLElement, opts: Record<string, any> = {}): () => void {
 
   let alive = true;
@@ -26,8 +26,9 @@ export function mount(root: HTMLElement, opts: Record<string, any> = {}): () => 
 const decomp = document.querySelector('.decomp'), stage = document.getElementById('stage'), steps = [...document.querySelectorAll('.step')], nodes = [...document.querySelectorAll('.node')], progs = [...document.querySelectorAll('#prog b')];
 const raySvg = document.getElementById('rays'), NSV = 'http://www.w3.org/2000/svg';
 const RC = { low: 'g', mid: 'y', high: 'r', unknown: '' };
-// nothing is shown until a real scan: the stage explains the five checks with no values
-const IDLE = { name: 'NO TOKEN YET', score: null, lvl: 'SCAN ONE ABOVE', c: RISK.unknown, rows: [0, 1, 2, 3, 4].map(() => ['', 'waiting', 'unknown']) };
+const N = nodes.length;
+// nothing is shown until a real scan: the stage explains the six checks with no values
+const IDLE = { name: 'NO TOKEN YET', score: null, lvl: 'SCAN ONE ABOVE', c: RISK.unknown, rows: Array.from({ length: N }, () => ['', 'waiting', 'unknown']) };
 let tk = IDLE, live = false;
 const label = document.getElementById('stlabel');
 const rays = nodes.map(() => {
@@ -57,8 +58,11 @@ const csc = document.getElementById('csc'), ctk = stage.querySelector('.center .
 function loadToken() {
   ctk.textContent = tk.name; csc.style.color = clv.style.color = tk.c; csc.style.textShadow = `0 0 50px ${tk.c}55`; clv.textContent = tk.lvl;
   tk.rows.forEach(([k, v, r], j) => {
+    if (!nodes[j] || !steps[j] || !rays[j]) return;
     const col = RISK[r] ?? RISK.unknown;
-    nodes[j].style.setProperty('--c', col); nodes[j].querySelector('.v').innerHTML = `<i></i>${v}`;
+    nodes[j].style.setProperty('--c', col);
+    const valEl = nodes[j].querySelector('.v');
+    if (valEl) { valEl.textContent = ''; valEl.append(document.createElement('i'), String(v ?? '')); }
     const res = steps[j].querySelector('.res'); res.textContent = v; res.className = 'res ' + RC[r];
     rays[j].p.setAttribute('stroke', '#f3f2ee'); rays[j].glow.setAttribute('stroke', col);
   });
@@ -74,7 +78,7 @@ function setK(i, k) {
 }
 function resetAll() { nodes.forEach(n => n.classList.remove('on')); steps.forEach(s => s.classList.remove('on', 'done')); rays.forEach((_, i) => setK(i, 0)); stage.classList.remove('final'); progs.forEach(b => b.style.transform = 'scaleX(0)'); csc.textContent = tk.score === null ? '—' : 0; }
 const sdesc = document.getElementById('sdesc');
-const IDLE_DESC = 'Paste a token address at the top and Aletheia reads these five checks for it.';
+const IDLE_DESC = 'Paste a token address at the top and Aletheia reads these six checks for it.';
 let coreDirty = true;
 /** Waiting for a scan: the whole stage shown at once and standing still. */
 function showIdle() {
@@ -93,7 +97,7 @@ decomp.__show = (data, instant = false) => {
   if (!live) { showIdle(); schedule(); return; }
   loadToken(); resetAll(); rays.forEach(r => r.glow.style.opacity = .18);
   // instant: start at the end of the sequence, so a saved result is simply there
-  playing = true; const nowS = performance.now() / 1000; seqT0 = nowS - (instant ? 5 * STEP + 2 : 0); lastStep = -1;
+  playing = true; const nowS = performance.now() / 1000; seqT0 = nowS - (instant ? N * STEP + 2 : 0); lastStep = -1;
   pausedAt = !instant && (!stageOn || document.hidden) ? nowS : null;
   schedule();
 };
@@ -106,19 +110,19 @@ function seqTick(now) {
   const dtS = now - (seqTick.last ?? now); seqTick.last = now;
   if (!playing) return;
   if (!stageOn || document.hidden) { seqT0 += dtS; return; }
-  const t = now - seqT0, total = 5 * STEP + .4 + HOLD;
-  for (let i = 0; i < 5; i++) {
+  const t = now - seqT0, total = N * STEP + .4 + HOLD;
+  for (let i = 0; i < N; i++) {
     const k = Math.max(0, Math.min(1, (t - .4 - i * STEP) / DRAW));
     setK(i, easeIO(k));
     if (!fading) nodes[i].classList.toggle('on', k > .82);
     steps[i].classList.toggle('on', t >= .4 + i * STEP && t < .4 + (i + 1) * STEP);
     steps[i].classList.toggle('done', t >= .4 + (i + 1) * STEP);
-    progs[i].style.transform = `scaleX(${Math.max(0, Math.min(1, (t - .4 - i * STEP) / STEP))})`;
+    if (progs[i]) progs[i].style.transform = `scaleX(${Math.max(0, Math.min(1, (t - .4 - i * STEP) / STEP))})`;
   }
-  lit = Math.max(0, Math.min(5, Math.floor((t - .4) / STEP + .2)));
-  const cur = Math.max(0, Math.min(4, Math.floor((t - .4) / STEP)));
-  if (cur !== lastStep && sdesc) { lastStep = cur; sdesc.textContent = steps[cur].querySelector('p')?.textContent ?? ''; }
-  const ft = t - (.4 + 5 * STEP);
+  lit = Math.max(0, Math.min(N, Math.floor((t - .4) / STEP + .2)));
+  const cur = Math.max(0, Math.min(N - 1, Math.floor((t - .4) / STEP)));
+  if (cur !== lastStep && sdesc) { lastStep = cur; sdesc.textContent = steps[cur]?.querySelector('p')?.textContent ?? ''; }
+  const ft = t - (.4 + N * STEP);
   fin = Math.max(0, Math.min(1, ft / .9));
   if (!fading) stage.classList.toggle('final', ft > 0);
   if (ft > 0 && !scored && tk.score !== null) { scored = true; const to = +stage.dataset.score, t0 = performance.now(); (function f() { const k = Math.min(1, (performance.now() - t0) / 1100); csc.textContent = Math.round(to * (1 - Math.pow(1 - k, 3))); if (k < 1) requestAnimationFrame(f); })(); }

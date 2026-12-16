@@ -1,7 +1,14 @@
 // Watchlist alerts. Holders only (Bronze and up); they run while the site is open.
 import type { Band } from '../lib/types';
 
-export interface Snap { liquidityUsd: number | null; band: Band | null; creatorBalance: bigint | null; supply: bigint | null }
+export interface Snap {
+  liquidityUsd: number | null;
+  liqSource?: 'chain' | 'dex' | null;
+  band: Band | null;
+  scoreVersion?: number | null;
+  creatorBalance: bigint | null;
+  supply: bigint | null;
+}
 export interface Alert { kind: 'liquidity' | 'band' | 'creator'; text: string; tone: 'low' | 'caution' | 'high' }
 
 const RANK: Record<Band, number> = { low: 0, caution: 1, high: 2 };
@@ -10,11 +17,15 @@ const NAME: Record<Band, string> = { low: 'low risk', caution: 'caution', high: 
 /** What changed between two looks at one token that is worth telling someone about. */
 export function diffSnapshot(prev: Snap, next: Snap): Alert[] {
   const out: Alert[] = [];
-  if (prev.liquidityUsd !== null && next.liquidityUsd !== null && prev.liquidityUsd > 0) {
+  // A7: compare liquidity only when both measurements come from the same source
+  const sameLiqSource = (prev.liqSource ?? null) === (next.liqSource ?? null);
+  if (sameLiqSource && prev.liquidityUsd !== null && next.liquidityUsd !== null && prev.liquidityUsd > 0) {
     const drop = (prev.liquidityUsd - next.liquidityUsd) / prev.liquidityUsd;
     if (drop >= 0.3) out.push({ kind: 'liquidity', text: `liquidity down ${Math.round(drop * 100)}%`, tone: 'high' });
   }
-  if (prev.band && next.band && prev.band !== next.band) {
+  // A7: never raise a band-change alert across a scoreVersion change
+  const sameVersion = (prev.scoreVersion ?? null) === (next.scoreVersion ?? null);
+  if (sameVersion && prev.band && next.band && prev.band !== next.band) {
     out.push({ kind: 'band', text: `now ${NAME[next.band]} (was ${NAME[prev.band]})`, tone: RANK[next.band] > RANK[prev.band] ? 'high' : 'low' });
   }
   if (prev.creatorBalance !== null && next.creatorBalance !== null && next.supply && next.supply > 0n) {

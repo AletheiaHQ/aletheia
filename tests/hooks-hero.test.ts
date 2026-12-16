@@ -6,10 +6,10 @@ const launch: Launch = { token: '0x' + 'a'.repeat(40), launchpad: 'montra', crea
 const report = (over: Partial<ScanReport>): ScanReport => ({ token: { address: launch.token, name: 'Cat', symbol: 'CATJAM', launchpad: 'montra', createdBlock: 1 }, checks: CHECK_IDS.map((id) => ({ id, level: id === 'socials' ? 'high' : id === 'liquidity' ? 'unknown' : 'low', value: id + ' v', evidence: [] })), score: 20, band: 'low', scannedAt: '', durationMs: 1, ...over });
 
 describe('hero card from a real scan', () => {
-  it('maps the report: name, launchpad, score, band colour and the five rows', () => {
+  it('maps the report: name, launchpad, score, band colour and the six rows', () => {
     const c = cardFromReport(report({}), launch.token);
     expect(c).toMatchObject({ name: '$CATJAM', pad: 'MONTRA', score: 20, lvl: 'LOW RISK', c: '#6ef3a5' });
-    expect(c.rows.map((r) => r[2])).toEqual(['low', 'low', 'unknown', 'low', 'high']);
+    expect(c.rows.map((r) => r[2])).toEqual(['low', 'low', 'low', 'unknown', 'low', 'high']);
   });
   it('no score → NOT ENOUGH DATA; outage → Chain busy; wallet → Not a token', () => {
     expect(cardFromReport(report({ score: null, band: null }), launch.token)).toMatchObject({ score: null, lvl: 'NOT ENOUGH DATA', c: '#8a8984' });

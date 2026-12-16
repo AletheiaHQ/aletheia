@@ -2,6 +2,14 @@
 import type { ScanReport, Stats, PulseData, AskReply as Reply } from '../lib/types';
 export type AskReply = Reply & { left: number };
 export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy' | 'limit';
+export type ScanApiResult = {
+  report: ScanReport | null;
+  cached?: boolean;
+  ownToken?: boolean;
+  rateLimited?: boolean;
+  retryAfterSec?: number;
+  busy?: boolean;
+};
 
 const TIMEOUT = 6000;
 const SCAN_TIMEOUT = 20_000;
@@ -24,10 +32,42 @@ async function call<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT): P
 }
 
 export const api = {
-  /** Authoritative server scan via /v1/scan/:address (cached or queued on the Engine). */
-  async scan(address: string, opts?: { fresh?: boolean; signal?: AbortSignal }): Promise<{ report: ScanReport | null; cached?: boolean; ownToken?: boolean } | null> {
+  /** Authoritative server scan via /v1/scan/:address (cached or queued on the Engine).
+   * Returns `null` ONLY when the server did not answer (network error / timeout / abort).
+   * Returns `{ report: null, rateLimited: true, retryAfterSec }` on HTTP 429 and `{ report: null, busy: true }` on 503 busy.
+   */
+  async scan(address: string, opts?: { fresh?: boolean; signal?: AbortSignal }): Promise<ScanApiResult | null> {
     const q = opts?.fresh ? '?fresh=1' : '';
-    return call(`/v1/scan/${encodeURIComponent(address)}${q}`, { method: 'GET', signal: opts?.signal }, SCAN_TIMEOUT);
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), SCAN_TIMEOUT);
+    const onAbort = () => ctrl.abort();
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const r = await fetch(`/v1/scan/${encodeURIComponent(address)}${q}`, { method: 'GET', signal: ctrl.signal });
+      if (r.status === 429) {
+        const ra = r.headers.get('retry-after')?.trim() ?? '';
+        const retryAfterSec = /^\d+$/.test(ra) ? Number(ra) : undefined;
+        return { report: null, rateLimited: true, ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+      }
+      if (r.status === 503) {
+        const j = (await r.json().catch(() => null)) as { report?: ScanReport | null; error?: string } | null;
+        if (j?.report) return { report: j.report, cached: false };
+        if (j?.error === 'busy' || j?.error === 'unavailable') return { report: null, busy: true };
+        return null;
+      }
+      if (!r.ok) return { report: null };
+      return (await r.json()) as ScanApiResult;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(t);
+      opts?.signal?.removeEventListener('abort', onAbort);
+    }
+  },
+
+  /** Re-runs Exit simulation on the server (30s shared cache with honest exitCacheAgeSec) and returns the updated report. */
+  async refreshExit(address: string, opts?: { signal?: AbortSignal }): Promise<{ report: ScanReport | null; cached: boolean; exitCacheAgeSec: number; failed?: boolean; message?: string } | null> {
+    return call(`/v1/scan/${encodeURIComponent(address)}/refresh-exit`, { method: 'POST', signal: opts?.signal }, SCAN_TIMEOUT);
   },
 
   /** AI summary from server-authoritative scan facts, keyed by reportHash so AI never contradicts the screen (B2). */

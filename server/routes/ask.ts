@@ -1,5 +1,6 @@
 import { factsFrom } from '../../src/lib/askFacts';
 import { CHECK_IDS, type CheckId } from '../../src/lib/types';
+import { parseSellQuestionUsd, quoteSingleSellUsd, type SingleSellQuoteResult } from '../../src/chain/quote';
 import { reportContentHash } from '../../src/scan/score';
 import { TIER_LIMITS } from '../../src/wallet/tier';
 import { isReportComplete } from '../engine/cache';
@@ -99,6 +100,28 @@ export async function handleAsk(req: Request, method: string, path: string, ctx:
     const facts = factsFrom(report);
     if (!facts) return json({ busy: true });
 
+    // Letter 11 §4: For "if I sell $200...", run ONE live quote at that exact size (never interpolate)
+    let liveQuoteNote: string | null = null;
+    const askSellUsd = parseSellQuestionUsd(q);
+    if (askSellUsd !== null && report.token) {
+      const qFn = ctx.quoteSell ?? ((tok, amt) => quoteSingleSellUsd(tok, amt));
+      const qRes: SingleSellQuoteResult | null = await qFn(report.token, askSellUsd).catch(() => null);
+      if (!qRes || qRes.status === 'failed' || qRes.status === 'unsupported') {
+        liveQuoteNote = `Requested sell size $${askSellUsd}: could not be simulated right now (${qRes?.reason ?? 'unavailable'}).`;
+      } else if (qRes.status === 'quoted' && qRes.usdOut !== null) {
+        liveQuoteNote = `Requested sell size $${qRes.usdIn} (simulated at block #${qRes.simulatedBlock ?? 'latest'}): returns about $${qRes.usdOut}` +
+          (qRes.feePct !== null ? `, fee ${qRes.feePct}%` : '') +
+          (qRes.impactPct !== null ? `, price impact ${qRes.impactPct}%` : '') +
+          '. Simulated just now; real results change with every trade.';
+      } else if (qRes.status === 'exceeds_pool') {
+        liveQuoteNote = `Requested sell size $${qRes.usdIn} (simulated at block #${qRes.simulatedBlock ?? 'latest'}): ${qRes.reason ?? 'more than this pool can pay'}.`;
+      } else if (qRes.status === 'no_buyers') {
+        liveQuoteNote = `Requested sell size $${qRes.usdIn} (simulated at block #${qRes.simulatedBlock ?? 'latest'}): pool has under $1 of quote liquidity, nothing to sell into.`;
+      } else if (qRes.status === 'cannot_sell') {
+        liveQuoteNote = `Requested sell size $${qRes.usdIn} (simulated at block #${qRes.simulatedBlock ?? 'latest'}): the sell simulation reverted.`;
+      }
+    }
+
     // Atomic reservation prevents concurrent TOCTOU bypass
     const slot = await ctx.store.takeAsk(id, day, limit);
     if (!slot.allowed) return json({ limit: true, left: 0 });
@@ -108,7 +131,7 @@ export async function handleAsk(req: Request, method: string, path: string, ctx:
       return json({ busy: true });
     }
 
-    const { system, user } = buildAskPrompt(facts, q, h);
+    const { system, user } = buildAskPrompt(facts, q, h, liveQuoteNote);
     const sym = facts.token.symbol;
     const refusal = offTopic(sym).toLowerCase();
 

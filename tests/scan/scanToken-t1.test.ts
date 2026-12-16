@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { encodeAbiParameters } from 'viem';
+import { encodeAbiParameters, decodeFunctionData } from 'viem';
 import { scanToken, SCAN_TIMEOUT_MS } from '../../src/scan/scanToken';
+import { ELEOS_QUOTER } from '../../src/chain/quote';
 import { rpcConfig } from '../../src/chain/rpc';
 import { INITIALIZE_TOPIC, LAUNCHPADS } from '../../src/chain/launchpads';
 import {
@@ -75,6 +76,12 @@ const modLiqLog = {
   logIndex: '0x1',
 };
 
+const MC3_ABI = [{
+  name: 'aggregate3', type: 'function', stateMutability: 'payable',
+  inputs: [{ name: 'calls', type: 'tuple[]', components: [{ name: 'target', type: 'address' }, { name: 'allowFailure', type: 'bool' }, { name: 'callData', type: 'bytes' }] }],
+  outputs: [{ name: 'returnData', type: 'tuple[]', components: [{ name: 'success', type: 'bool' }, { name: 'returnData', type: 'bytes' }] }],
+}] as const;
+
 const hypeSlot0 = packSlot0(0, BigInt(Math.floor(Math.sqrt(62 / 1e12) * Math.pow(2, 96))));
 const mcActive = encodeMcResult([
   { success: true, returnData: packSlot0(160000) },
@@ -131,7 +138,17 @@ function installFullScanFetch(mode: 'ok' | 'market_fail' | 'market_hang') {
         }
         if (to === MULTICALL3) {
           if (mode === 'market_fail') return err('multicall3 rejected');
+          try {
+            const dec = decodeFunctionData({ abi: MC3_ABI, data: data as `0x${string}` });
+            const calls = dec.args[0];
+            if (calls.length > 0 && calls.every((c) => c.target.toLowerCase() === ELEOS_QUOTER.toLowerCase())) {
+              return ok(encodeMcResult(calls.map(() => ({ success: true, returnData: packUint(10n ** 18n) }))));
+            }
+          } catch { /* fall through to pool state multicall */ }
           return ok(mcActive);
+        }
+        if (to === ELEOS_QUOTER.toLowerCase()) {
+          return ok(packUint(10n ** 18n));
         }
         return ok('0x');
       }

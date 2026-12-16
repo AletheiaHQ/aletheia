@@ -7,7 +7,7 @@ export const CHAIN_ID = 99901;
 
 export class RpcError extends Error {
   override name = 'RpcError';
-  constructor(message: string, public code: number | 'timeout' | 'http' | 'network') { super(message); }
+  constructor(message: string, public code: number | 'timeout' | 'http' | 'network', public data?: string) { super(message); }
 }
 
 /**
@@ -138,14 +138,17 @@ async function rpcOnce<T>(url: string, method: string, params: unknown[], opts: 
       throw new RpcError(`${method} failed: ${(e as Error).message}`, 'network');
     }
     if (!res.ok) throw new RpcError(`${method} HTTP ${res.status}`, 'http');
-    let body: { result?: T; error?: { code: number; message: string } };
+    let body: { result?: T; error?: { code: number; message: string; data?: unknown } };
     try {
-      body = (await res.json()) as { result?: T; error?: { code: number; message: string } };
+      body = (await res.json()) as { result?: T; error?: { code: number; message: string; data?: unknown } };
     } catch (e) {
       if (ctrl.signal.aborted) throw new RpcError(`${method} timed out`, 'timeout');
       throw new RpcError(`${method} invalid response: ${(e as Error).message}`, 'network');
     }
-    if (body.error) throw new RpcError(body.error.message, body.error.code);
+    if (body.error) {
+      const errData = typeof body.error.data === 'string' ? body.error.data : undefined;
+      throw new RpcError(body.error.message, body.error.code, errData);
+    }
     return body.result as T;
   })();
 
@@ -183,6 +186,11 @@ export const getCode = (addr: string): Promise<string> => rpc<string>('eth_getCo
 export const getStorageAt = (addr: string, slot: string): Promise<string> => rpc<string>('eth_getStorageAt', [addr, slot, 'latest']);
 export const ethCall = (to: string, data: string, block: string | number = 'latest'): Promise<string> =>
   rpc<string>('eth_call', [{ to, data }, typeof block === 'number' ? hex(block) : block]);
+export const ethCallTx = (
+  tx: { from?: string; to: string; data: string },
+  block: string | number = 'latest',
+  opts: { timeoutMs?: number; signal?: AbortSignal; retries?: number } = {},
+): Promise<string> => rpc<string>('eth_call', [tx, typeof block === 'number' ? hex(block) : block], opts);
 
 /** Errors that mean "ask for a smaller block range". The RPC caps answers at 10,000 logs (-32005). */
 const isRangeError = (e: unknown): boolean =>
@@ -204,7 +212,7 @@ export interface LogFilter { address?: string | string[]; topics?: (string | str
  * eth_getLogs over any range: walks it in chunks, halves a chunk the RPC refuses (down to 1,000 blocks),
  * and stops once more than maxLogs logs were read (truncated: true). Logs come back in block order.
  */
-export async function getLogs(filter: LogFilter, opts: { maxLogs?: number; chunk?: number; signal?: AbortSignal; deadline?: Deadline } = {}): Promise<{ logs: RpcLog[]; truncated: boolean }> {
+export async function getLogs(filter: LogFilter, opts: { maxLogs?: number; chunk?: number; signal?: AbortSignal; deadline?: Deadline } = {}): Promise<{ logs: RpcLog[]; truncated: boolean; timedOut: boolean }> {
   const maxLogs = opts.maxLogs ?? 50_000, chunk = opts.chunk ?? 100_000;
   const to = filter.toBlock === 'latest' ? await blockNumber() : filter.toBlock;
   const out: RpcLog[] = [];
@@ -224,8 +232,37 @@ export async function getLogs(filter: LogFilter, opts: { maxLogs?: number; chunk
     }
   }
   for (let a = filter.fromBlock; a <= to && out.length <= maxLogs && !late; a += chunk) await span(a, Math.min(to, a + chunk - 1));
-  // past the deadline the read stops where it is and says so (truncated), so callers can use what they have
-  return { logs: out, truncated: out.length > maxLogs || late };
+  // past the deadline the read stops where it is and says so (truncated + timedOut), so callers can use what they have
+  return { logs: out, truncated: out.length > maxLogs || late, timedOut: late };
+}
+
+/**
+ * The newest logs first, reporting whether the deadline cut the read short (`timedOut`).
+ */
+export async function getLogsBackwardWithStatus(
+  filter: Omit<LogFilter, 'fromBlock' | 'toBlock'>,
+  opts: { maxLogs: number; chunk: number; maxChunk?: number; stopAt?: number; signal?: AbortSignal; deadline?: Deadline },
+): Promise<{ logs: RpcLog[]; timedOut: boolean }> {
+  const head = await blockNumber(), stop = Math.max(0, opts.stopAt ?? 0);
+  const parts: RpcLog[][] = []; let n = 0; let timedOut = false;
+  let step = Math.max(MIN_SPAN, opts.chunk);
+  const maxStep = Math.max(step, opts.maxChunk ?? step);
+  for (let b = head; b >= stop && n <= opts.maxLogs; ) {
+    if (passed(opts.deadline)) { timedOut = true; break; }
+    const a = Math.max(stop, b - step + 1);
+    const { logs, timedOut: chunkTimedOut } = await getLogs(
+      { ...filter, fromBlock: a, toBlock: b },
+      { chunk: step, signal: opts.signal, deadline: opts.deadline },
+    );
+    parts.unshift(logs); n += logs.length;
+    if (chunkTimedOut) { timedOut = true; break; }
+    b = a - 1;
+    // Widen chunk on sparse ranges so quiet tokens gather enough recent wallets without 15 tiny RPC hops
+    if (logs.length < 150 && step < maxStep) {
+      step = Math.min(maxStep, step * 4);
+    }
+  }
+  return { logs: parts.flat(), timedOut };
 }
 
 /**
@@ -233,11 +270,5 @@ export async function getLogs(filter: LogFilter, opts: { maxLogs?: number; chunk
  * Used for busy tokens, where reading every log since creation would take too long. Returned in block order.
  */
 export async function getLogsBackward(filter: Omit<LogFilter, 'fromBlock' | 'toBlock'>, opts: { maxLogs: number; chunk: number; stopAt?: number; signal?: AbortSignal; deadline?: Deadline }): Promise<RpcLog[]> {
-  const head = await blockNumber(), stop = Math.max(0, opts.stopAt ?? 0);
-  const parts: RpcLog[][] = []; let n = 0;
-  for (let b = head; b >= stop && n <= opts.maxLogs && !passed(opts.deadline); b -= opts.chunk) {
-    const { logs } = await getLogs({ ...filter, fromBlock: Math.max(stop, b - opts.chunk + 1), toBlock: b }, { chunk: opts.chunk, signal: opts.signal, deadline: opts.deadline });
-    parts.unshift(logs); n += logs.length;
-  }
-  return parts.flat();
+  return (await getLogsBackwardWithStatus(filter, opts)).logs;
 }

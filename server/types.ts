@@ -1,4 +1,7 @@
-import type { Launch, Launchpad } from '../src/lib/types';
+import type { Launch, Launchpad, ScanReport } from '../src/lib/types';
+
+export const REPORT_SNAPSHOT_MAX_ROWS = 5_000;
+export const REPORT_SNAPSHOT_TTL_MS = 30 * 86_400 * 1000;
 
 export type ScanSource = 'user' | 'auto';
 
@@ -93,6 +96,9 @@ export interface AppStore {
   recent(n: number, scoreVersion?: number): Promise<ScanRow[]>;
   /** Most recent scan for an address across both user and auto sources; filtered by `scoreVersion` when given (V4). */
   lastScan(address: string, scoreVersion?: number): Promise<ScanRow | null>;
+  /** A5: Last complete report snapshot of a visitor-scanned token (current scoreVersion only, max 5,000 rows, 30 days). */
+  putReportSnapshot?(address: string, scoreVersion: number, report: ScanReport, at: number): Promise<void>;
+  getReportSnapshot?(address: string, scoreVersion: number): Promise<ScanReport | null>;
   ping(): Promise<boolean>;
 
   // Pulse

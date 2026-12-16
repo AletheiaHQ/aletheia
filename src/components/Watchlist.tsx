@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { useCreatorWatchlist, useWatchlist, watchStore, type WatchItem } from '../watch/watchlist';
 import { startAlerts, type Alert, type Snap } from '../watch/alerts';
-import { radar } from '../scan/radar';
+import { scanServerFirst, RATE_LIMIT_WAIT_MESSAGE } from '../scan/serverFirst';
+import { isReportComplete } from '../scan/score';
 import { dexPairs } from '../chain/dex';
 import { ethCall } from '../chain/rpc';
 import { isAddress, normalise, pad32, short } from '../lib/address';
@@ -18,20 +19,45 @@ function Spark({ it }: { it: WatchItem }) {
   const band = it.history[it.history.length - 1]?.band;
   if (pts.length < 2) return <svg viewBox="0 0 90 24" />;
   const v = pts.map((p) => p.score!), mn = Math.min(...v) - 6, mx = Math.max(...v) + 6;
-  const d = v.map((y, i) => `${((i / (v.length - 1)) * 90).toFixed(1)},${(24 - ((y - mn) / (mx - mn)) * 24).toFixed(1)}`).join(' ');
-  return <svg viewBox="0 0 90 24" preserveAspectRatio="none"><polyline fill="none" stroke={band ? COL[band] : '#8a8984'} strokeWidth="1.5" points={d} vectorEffect="non-scaling-stroke" /></svg>;
+  const coords = pts.map((p, i) => ({
+    ver: p.scoreVersion ?? null,
+    xy: `${((i / (pts.length - 1)) * 90).toFixed(1)},${(24 - ((p.score! - mn) / (mx - mn)) * 24).toFixed(1)}`,
+  }));
+  // A7: split contiguous runs by scoreVersion so the sparkline never joins points across different score versions
+  const segments: string[][] = [];
+  for (let i = 0; i < coords.length; i++) {
+    if (i === 0 || coords[i].ver !== coords[i - 1].ver) {
+      segments.push([coords[i].xy]);
+    } else {
+      segments[segments.length - 1].push(coords[i].xy);
+    }
+  }
+  const stroke = band ? COL[band] : '#8a8984';
+  return (
+    <svg viewBox="0 0 90 24" preserveAspectRatio="none">
+      {segments.filter((seg) => seg.length >= 2).map((seg, idx) => (
+        <polyline key={idx} fill="none" stroke={stroke} strokeWidth="1.5" points={seg.join(' ')} vectorEffect="non-scaling-stroke" />
+      ))}
+    </svg>
+  );
 }
 
-const point = (r: ScanReport) => ({ at: Date.now(), score: r.score, band: r.band });
+const point = (r: ScanReport) => ({ at: Date.now(), score: r.score, band: r.band, scoreVersion: r.scoreVersion ?? null });
 
 async function snapshot(t: string): Promise<Snap | null> {
-  const r = await radar().request(t); // a fresh scan at most every 10 minutes (radar cache)
-  if (!r.token) return null;
+  const { report: r } = await scanServerFirst(t, { maxRateLimitRetries: 1 }); // server-first (cached 10m in radar)
+  // C5 + A7: never record incomplete reports into watchlist history or alerts
+  if (!r || !r.token || !isReportComplete(r)) return null;
   watchStore().record(t, point(r));
-  let liq = r.token.twoSidedLiquidityUsd ?? r.token.quoteLiquidityUsd ?? null;
+  let liq: number | null = r.token.twoSidedLiquidityUsd ?? r.token.quoteLiquidityUsd ?? null;
+  let liqSource: Snap['liqSource'] = liq !== null ? 'chain' : null;
   if (liq === null) {
     const pairs = await dexPairs(t).catch(() => []);
-    liq = pairs.find((p) => p.liquidityUsd !== null)?.liquidityUsd ?? null;
+    const dexLiq = pairs.find((p) => p.liquidityUsd !== null)?.liquidityUsd ?? null;
+    if (dexLiq !== null) {
+      liq = dexLiq;
+      liqSource = 'dex';
+    }
   }
   let creatorBalance: bigint | null = null, supply: bigint | null = null;
   if (r.token.creator) {
@@ -40,7 +66,7 @@ async function snapshot(t: string): Promise<Snap | null> {
       supply = BigInt(await ethCall(t, '0x18160ddd'));
     } catch { creatorBalance = supply = null; }
   }
-  return { liquidityUsd: liq, band: r.band, creatorBalance, supply };
+  return { liquidityUsd: liq, liqSource, band: r.band, scoreVersion: r.scoreVersion ?? null, creatorBalance, supply };
 }
 
 /** The watchlist card in Elysium Pulse. Saved on this device; alerts are free for every visitor. */
@@ -55,9 +81,19 @@ export function Watchlist() {
   const [alerts, setAlerts] = useState<{ t: string; sym: string; a: Alert; at: number }[]>([]);
   const items = useRef(wl.items); items.current = wl.items;
 
-  // refresh each watched token once when the card mounts (cached scans come back instantly)
+  // refresh each watched token once when the card mounts (server-first, cached scans come back instantly)
   useEffect(() => {
-    for (const it of watchStore().items) radar().request(it.address).then((r) => { if (r.token) watchStore().record(it.address, point(r)); }).catch(() => {});
+    const ctrl = new AbortController();
+    const list = watchStore().items;
+    (async () => {
+      for (const it of list) {
+        if (ctrl.signal.aborted) return;
+        const res = await scanServerFirst(it.address, { signal: ctrl.signal, maxRateLimitRetries: 1 }).catch(() => null);
+        if (ctrl.signal.aborted) return;
+        if (res?.report?.token && isReportComplete(res.report)) watchStore().record(it.address, point(res.report));
+      }
+    })();
+    return () => ctrl.abort();
   }, []);
 
   // Watchlist alerts are free for every visitor (stored locally in localStorage).
@@ -75,11 +111,18 @@ export function Watchlist() {
     if (wl.has(a)) { setMsg('Already on your watchlist.'); return; }
     if (wl.items.length >= lim.watch) { setMsg(`Your watchlist is full (${lim.watch} tokens). Remove one first.`); return; }
     setBusy(true); setMsg('Scanning…');
-    const r = await radar().request(normalise(a)).catch(() => null);
+    const res = await scanServerFirst(normalise(a), {
+      maxRateLimitRetries: 1,
+      onWait: (w) => setMsg(w ? RATE_LIMIT_WAIT_MESSAGE : 'Scanning…'),
+    }).catch(() => null);
     setBusy(false);
+    if (res?.ownToken) { setMsg('Aletheia does not score its own token.'); return; }
+    const r = res?.report ?? null;
     if (!r || r.error) { setMsg('Elysium is not answering right now. Try again in a moment.'); return; }
     if (!r.token) { setMsg('That address is not a token on Elysium.'); return; }
-    wl.add(r.token.address, r.token.symbol, point(r)); setText(''); setMsg(null);
+    const complete = isReportComplete(r);
+    wl.add(r.token.address, r.token.symbol, complete ? point(r) : undefined); setText('');
+    setMsg(complete ? null : `Added $${r.token.symbol} (partial scan — score will update on the next complete scan).`);
   }
 
   return (

@@ -4,7 +4,7 @@ import type { CheckId, Level, ScanReport } from '../lib/types';
 import { useSession } from '../wallet/session';
 import { tierLimits } from '../wallet/tier';
 
-const NAME: Record<CheckId, string> = { creator: 'Creator', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
+const NAME: Record<CheckId, string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
 const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
 const AV = <span className="av2"><svg width="14" height="13" viewBox="0 0 24 22" aria-hidden="true"><path d="M12 1.5 22.5 20.5h-21Z" fill="none" stroke="#f3f2ee" strokeWidth="2" strokeLinejoin="round" /><path d="M12 8.5 17 17.5H7Z" fill="#f3f2ee" /></svg></span>;
 
@@ -40,7 +40,7 @@ export function AskPane({ report, onReportUpdated }: { report: ScanReport; onRep
   const abortRef = useRef<AbortController | null>(null);
   const lit = msgs.length ? msgs[msgs.length - 1].sources : [];
   // questions this scan can actually answer
-  const chips = [report.band === 'low' ? 'Why is the score low?' : report.band ? 'What are the biggest risks?' : 'Why is there no score?', 'What did the creator launch before?', 'Who holds the most?', 'How deep is the liquidity?', 'Is the contract standard?', 'Should I buy it?'];
+  const chips = [report.band === 'low' ? 'Why is the score low?' : report.band ? 'What are the biggest risks?' : 'Why is there no score?', 'If I sell $200 how much do I get?', 'What did the creator launch before?', 'Who holds the most?', 'How deep is the liquidity?', 'What can the hook do?', 'Should I buy it?'];
   useEffect(() => { setMsgs(loadSavedMsgs(tokenAddr)); }, [tokenAddr]);
   useEffect(() => { saveMsgs(tokenAddr, msgs); }, [tokenAddr, msgs]);
   useEffect(() => { const el = thread.current; if (el) el.scrollTop = el.scrollHeight; }, [msgs]);

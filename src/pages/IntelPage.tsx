@@ -3,9 +3,8 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ScanBox } from '../components/ScanBox';
 import { AskPane } from '../components/AskPane';
 import { TokenFacts } from '../components/TokenFacts';
-import { api } from '../api/client';
-import { scanToken } from '../scan/scanToken';
-import { isReportComplete } from '../scan/score';
+import { scanServerFirst, RATE_LIMIT_WAIT_MESSAGE } from '../scan/serverFirst';
+import { isReportComplete, forcedHighList } from '../scan/score';
 import { radar } from '../scan/radar';
 import { creatorDossier, type Dossier } from '../intel/dossier';
 import { holderGraph, BOX } from '../intel/holderMap';
@@ -30,18 +29,24 @@ const GROUP_COLOR = { pool: '#6ef3a5', cluster: '#ffc96b', fedByCreator: '#ff6b6
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 const ago = (ts: number) => { const s = Date.now() / 1000 - ts; return s < 3600 ? Math.max(1, Math.round(s / 60)) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' days ago'; };
 
-async function getReport(address: string): Promise<ScanReport | 'own'> {
-  const hit = radar().get(address); if (hit) return hit;
-  const fromSrv = await api.scan(address);
-  if (fromSrv?.ownToken) return 'own';
-  if (fromSrv?.report && isReportComplete(fromSrv.report)) { radar().put(address, fromSrv.report); return fromSrv.report; }
-  const r = await scanToken(address); radar().put(address, r); return r;
+async function getReport(address: string, signal?: AbortSignal, onWait?: (waiting: boolean) => void): Promise<ScanReport | 'own' | null> {
+  const res = await scanServerFirst(address, { signal, onWait });
+  if (res.ownToken) return 'own';
+  return res.report;
 }
 
-function useReport(address: string | null): [ScanReport | 'own' | null, (r: ScanReport) => void] {
+function useReport(address: string | null): [ScanReport | 'own' | null, (r: ScanReport) => void, boolean] {
   const [r, setR] = useState<ScanReport | 'own' | null>(null);
-  useEffect(() => { let alive = true; setR(null); if (address) getReport(address).then((x) => alive && setR(x)); return () => { alive = false; }; }, [address]);
-  return [r, (next: ScanReport) => { if (next.token) radar().put(next.token.address, next); setR(next); }];
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const ctrl = new AbortController();
+    setR(null);
+    setWaiting(false);
+    if (address) getReport(address, ctrl.signal, (w) => alive && setWaiting(w)).then((x) => { if (alive && x !== null) setR(x); });
+    return () => { alive = false; ctrl.abort(); };
+  }, [address]);
+  return [r, (next: ScanReport) => { if (next.token && isReportComplete(next)) radar().put(next.token.address, next); setR(next); }, waiting];
 }
 
 function DossierPane({ report }: { report: ScanReport }) {
@@ -114,13 +119,16 @@ function MapPane({ report }: { report: ScanReport }) {
       <div className="mapw in">
         <svg viewBox={`0 0 ${BOX.w} ${BOX.h}`}>
           {g.edges.map(([a, b]) => { const p = pos.get(a)!, q = pos.get(b)!; return <line key={a + b} className="lk" x1={p.x} y1={p.y} x2={q.x} y2={q.y} stroke={GROUP_COLOR.cluster} />; })}
-          {g.nodes.map((n) => (
-            <g key={n.id} className="nd" transform={`translate(${n.x} ${n.y})`} onPointerEnter={() => setTip(n.id === 'pool' ? `Pool · ${(n.share * 100).toFixed(1)}%` : `${n.label ?? short(n.id)} · ${(n.share * 100).toFixed(2)}%`)} onPointerLeave={() => setTip(null)}>
-              <circle className="b" r={n.r} fill={GROUP_COLOR[n.group]} fillOpacity={n.group === 'other' ? .06 : .14} stroke={GROUP_COLOR[n.group]} strokeOpacity={n.group === 'other' ? .35 : .8} strokeWidth={1.2} />
-              {n.r >= 20 && <text textAnchor="middle" dy={n.id === 'pool' ? -2 : 4} fill={n.group === 'other' ? '#f3f2ee99' : GROUP_COLOR[n.group]} style={{ font: '500 11px JetBrains Mono' }}>{(n.share * 100).toFixed(n.share < .1 ? 1 : 0)}%</text>}
-              {n.id === 'pool' && <text textAnchor="middle" dy={12} fill={GROUP_COLOR.pool} style={{ font: '500 9.5px JetBrains Mono', letterSpacing: '.12em' }}>POOL</text>}
-            </g>
-          ))}
+          {g.nodes.map((n) => {
+            const label = n.id === 'pool' ? `Pool · ${(n.share * 100).toFixed(1)}%` : `${n.label ?? short(n.id)} · ${(n.share * 100).toFixed(2)}%`;
+            return (
+              <g key={n.id} className="nd" tabIndex={0} role="button" aria-label={label} transform={`translate(${n.x} ${n.y})`} onPointerEnter={() => setTip(label)} onPointerLeave={() => setTip(null)} onFocus={() => setTip(label)} onBlur={() => setTip(null)}>
+                <circle className="b" r={n.r} fill={GROUP_COLOR[n.group]} fillOpacity={n.group === 'other' ? .06 : .14} stroke={GROUP_COLOR[n.group]} strokeOpacity={n.group === 'other' ? .35 : .8} strokeWidth={1.2} />
+                {n.r >= 20 && <text textAnchor="middle" dy={n.id === 'pool' ? -2 : 4} fill={n.group === 'other' ? '#f3f2ee99' : GROUP_COLOR[n.group]} style={{ font: '500 11px JetBrains Mono' }}>{(n.share * 100).toFixed(n.share < .1 ? 1 : 0)}%</text>}
+                {n.id === 'pool' && <text textAnchor="middle" dy={12} fill={GROUP_COLOR.pool} style={{ font: '500 9.5px JetBrains Mono', letterSpacing: '.12em' }}>POOL</text>}
+              </g>
+            );
+          })}
         </svg>
         {tip && <div className="maptip">{tip}</div>}
       </div>
@@ -138,7 +146,7 @@ function ComparePane({ a }: { a: ScanReport }) {
   const { launched, config } = useSession();
   const [other, setOther] = useState<string | null>(null);
   const otherOwn = launched && !!other && isOwnToken(other, config.token);
-  const [bRaw] = useReport(otherOwn ? null : other);
+  const [bRaw, , waitingB] = useReport(otherOwn ? null : other);
   const b = bRaw === 'own' ? null : bRaw;
   const isOwnOther = otherOwn || bRaw === 'own';
   const c = useMemo(() => (b?.token ? compareReports([a, b]) : null), [a, b]);
@@ -147,24 +155,32 @@ function ComparePane({ a }: { a: ScanReport }) {
       <div className="cmp-pick"><ScanBox onSubmit={setOther} placeholder="Second token address to compare" /></div>
       {!other && <p className="intel-wait">Paste a second token to put the two side by side.</p>}
       {isOwnOther && <p className="intel-wait">Aletheia doesn&apos;t grade or compare its own token.</p>}
-      {other && !isOwnOther && !b && <p className="intel-wait">Scanning the second token…</p>}
+      {other && !isOwnOther && !b && <p className="intel-wait">{waitingB ? RATE_LIMIT_WAIT_MESSAGE : 'Scanning the second token…'}</p>}
       {b && !b.token && <p className="intel-wait">{b.error ? 'Elysium is not answering right now.' : 'That address is not a token on Elysium.'}</p>}
       {b?.token && c && (
         <div className="cmp">
           <div className="chd">
-            {[a, b].map((r, i) => (
-              <div key={i} className={'sd' + (i ? ' rt' : '')}>
-                <span className="big2" style={{ color: r.band ? COLOR[r.band] : COLOR.unknown }}>{r.score ?? '—'}</span>
-                <div><h4>${r.token!.symbol}</h4><small>{r.band ? BAND[r.band] : 'NO SCORE'} · {r.token!.launchpad ? LAUNCHPADS[r.token!.launchpad].name.toUpperCase() : 'ELYSIUM'}</small>{r.forcedHigh && <small style={{ display: 'block', color: COLOR.high }}>Forced HIGH: {r.forcedHigh.reason}</small>}</div>
-              </div>
-            )).reduce((acc: JSX.Element[], el, i) => (i ? [...acc, <div key="vs" className="vs">vs</div>, el] : [el]), [])}
+            {[a, b].map((r, i) => {
+              const part = !isReportComplete(r);
+              const fhs = forcedHighList(r);
+              const col = part && r.band === 'low' && fhs.length === 0 ? COLOR.unknown : (r.band ? COLOR[r.band] : COLOR.unknown);
+              const bandTxt = part
+                ? (r.band && r.band !== 'low' ? `PARTIAL · ${BAND[r.band]}` : 'PARTIAL')
+                : (r.band ? BAND[r.band] : 'NO SCORE');
+              return (
+                <div key={i} className={'sd' + (i ? ' rt' : '')}>
+                  <span className="big2" style={{ color: col }}>{r.score ?? '—'}</span>
+                  <div><h4>${r.token!.symbol}</h4><small>{bandTxt} · {r.token!.launchpad ? LAUNCHPADS[r.token!.launchpad].name.toUpperCase() : 'ELYSIUM'}</small>{fhs.map((fh) => <small key={fh.code} style={{ display: 'block', color: COLOR.high }}>Forced HIGH: {fh.reason}</small>)}</div>
+                </div>
+              );
+            }).reduce((acc: JSX.Element[], el, i) => (i ? [...acc, <div key="vs" className="vs">vs</div>, el] : [el]), [])}
           </div>
           {c.rows.map((row) => (
             <div key={row.check} className="crow">
               {row.cells.map((cell, i) => {
                 const w = cell.level === 'unknown' ? 0 : { low: 10, caution: 50, high: 90 }[cell.level];
                 const cv = <div key={i} className={'cv' + (i ? ' rt' : '')} style={{ ['--c' as string]: COLOR[cell.level] }}><span>{cell.value}</span><div className="bt"><i style={{ width: w + '%' }} /></div></div>;
-                return i === 0 ? [cv, <div key="m" className="m">{row.check.toUpperCase()}</div>] : cv;
+                return i === 0 ? [cv, <div key="m" className="m">{row.check === 'contract' ? 'CONTRACT + HOOK' : row.check.toUpperCase()}</div>] : cv;
               })}
             </div>
           ))}
@@ -182,7 +198,7 @@ export default function IntelPage() {
   const q = params.get('t');
   const address = q && isAddress(q) ? normalise(q) : null;
   const own = launched && !!address && isOwnToken(address, config.token);
-  const [rawReport, setUpdatedReport] = useReport(own ? null : address);
+  const [rawReport, setUpdatedReport, waitingReport] = useReport(own ? null : address);
   const isOwn = own || rawReport === 'own';
   const report = rawReport === 'own' ? null : rawReport;
   type Tab = 'ask' | 'dossier' | 'map' | 'compare';
@@ -203,12 +219,17 @@ export default function IntelPage() {
           </div>
           <div className="card ipanel in">
             <div className="ipane on">
-              {!report && <p className="intel-wait">Scanning {short(address)}…</p>}
+              {!report && <p className="intel-wait">{waitingReport ? RATE_LIMIT_WAIT_MESSAGE : `Scanning ${short(address)}…`}</p>}
               {report && !report.token && <p className="intel-wait">{report.error ? 'Elysium is not answering right now. Try again in a moment.' : 'This address is not a token on Elysium.'}</p>}
               {report?.token && (
                 <>
-                  <div className="ctx"><b>${report.token.symbol}</b><span>{short(report.token.address)} · {report.token.launchpad ? LAUNCHPADS[report.token.launchpad].name.toUpperCase() : 'ELYSIUM'}{report.forcedHigh ? ` · Forced HIGH: ${report.forcedHigh.reason}` : ''}</span>
-                    <Link className="sp" to={'/scan/' + report.token.address}><span className={'bchip ' + (report.band ?? '')}><i />{report.score ?? '—'} · {report.band ? BAND[report.band] : 'NO SCORE'}</span></Link></div>
+                  <div className="ctx"><b>${report.token.symbol}</b><span>{short(report.token.address)} · {report.token.launchpad ? LAUNCHPADS[report.token.launchpad].name.toUpperCase() : 'ELYSIUM'}{forcedHighList(report).length ? ` · Forced HIGH: ${forcedHighList(report).map((f) => f.reason).join('; ')}` : ''}</span>
+                    <Link className="sp" to={'/scan/' + report.token.address}>{(() => {
+                      const part = !isReportComplete(report);
+                      const cls = part && report.band === 'low' && forcedHighList(report).length === 0 ? '' : (report.band ?? '');
+                      const lbl = part ? 'PARTIAL' : (report.band ? BAND[report.band] : 'NO SCORE');
+                      return <span className={'bchip ' + cls}><i />{report.score ?? '—'} · {lbl}</span>;
+                    })()}</Link></div>
                   {tab === 'ask' && <AskPane key={report.token.address} report={report} onReportUpdated={setUpdatedReport} />}
                   {tab === 'dossier' && <DossierPane report={report} />}
                   {tab === 'map' && <MapPane report={report} />}

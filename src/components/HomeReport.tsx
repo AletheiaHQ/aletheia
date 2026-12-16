@@ -5,17 +5,17 @@ import { templateSummary } from '../scan/template';
 import { LAUNCHPADS } from '../chain/launchpads';
 import { short } from '../lib/address';
 import { SCORE } from '../scan/config';
-import { whyScore } from '../scan/score';
-import type { CheckResult, Level, ScanReport } from '../lib/types';
+import { whyScore, forcedHighList, isReportComplete } from '../scan/score';
+import { CHECK_IDS, type CheckResult, type Level, type ScanReport } from '../lib/types';
 
-const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', liquidity: 'Liquidity', contract: 'Contract', socials: 'Socials' };
+const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
 const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 const RING = 704;
 
 /**
  * Home's "The report" section. It stays empty until a token is scanned in the hero, then shows that scan:
- * the plain-words summary, the five check points (10 / 50 / 90) and the score. No example data.
+ * the plain-words summary, the six check points (10 / 50 / 90) and the score. No example data.
  */
 export function HomeReport({ report, scanning }: { report: ScanReport | null; scanning: boolean }) {
   const [summary, setSummary] = useState<string | null>(null);
@@ -28,7 +28,7 @@ export function HomeReport({ report, scanning }: { report: ScanReport | null; sc
     if (!report?.token || report.error) return;
     let alive = true;
     setSummary(templateSummary(report));
-    if (report.score !== null) api.summary(report).then((s) => { if (alive && 'text' in s) setSummary(s.text); });
+    if (report.score !== null && isReportComplete(report)) api.summary(report).then((s) => { if (alive && 'text' in s) setSummary(s.text); });
     const r = requestAnimationFrame(() => requestAnimationFrame(() => alive && setDrawn(true)));
     if (report.score !== null) {
       const t0 = performance.now(), to = report.score;
@@ -38,7 +38,11 @@ export function HomeReport({ report, scanning }: { report: ScanReport | null; sc
     return () => { alive = false; cancelAnimationFrame(r); };
   }, [report]);
 
-  const t = report?.token, band = ok ? report!.band : null, c = band ? COLOR[band] : COLOR.unknown;
+  const t = report?.token, band = ok ? report!.band : null;
+  const fhs = ok ? forcedHighList(report!) : [];
+  const partialScan = ok && !isReportComplete(report!);
+  const neutralLow = partialScan && band === 'low' && fhs.length === 0;
+  const c = neutralLow ? COLOR.unknown : (band ? COLOR[band] : COLOR.unknown);
   const head = scanning ? 'SCANNING…' : ok ? 'REPORT · JUST NOW' : 'REPORT';
   return (
     <section id="report"><div className="wrap">
@@ -58,7 +62,7 @@ export function HomeReport({ report, scanning }: { report: ScanReport | null; sc
             </div>
           )}
           <div className="bars">
-            {(ok ? report!.checks : (['creator', 'holders', 'liquidity', 'contract', 'socials'] as const).map((id) => ({ id, level: 'unknown' as Level, value: '', evidence: [] }))).map((ch) => {
+            {(ok ? report!.checks : CHECK_IDS.map((id) => ({ id, level: 'unknown' as Level, value: '', evidence: [] }))).map((ch) => {
               const pts = ch.level === 'unknown' ? 0 : SCORE.points[ch.level];
               const col = COLOR[ch.level];
               return <div key={ch.id} className="bar"><span>{NAME[ch.id]}</span><div className="t"><i style={{ width: drawn ? pts + '%' : 0, background: col, transition: 'width 1.2s cubic-bezier(.22,1,.36,1)' }} /></div><b style={{ color: ok && ch.level !== 'unknown' ? col : 'var(--faint)' }}>{ok && ch.level !== 'unknown' ? pts : '—'}</b></div>;
@@ -71,10 +75,16 @@ export function HomeReport({ report, scanning }: { report: ScanReport | null; sc
           <div className="ring">
             <svg width="220" height="220" viewBox="0 0 260 260"><circle cx="130" cy="130" r="112" fill="none" stroke="#ffffff0d" strokeWidth="6" />
               <circle cx="130" cy="130" r="112" fill="none" stroke={c} strokeWidth="6" strokeLinecap="round" strokeDasharray={RING} strokeDashoffset={ok && report!.score !== null && drawn ? RING * (1 - report!.score / 100) : RING} style={{ transition: 'stroke-dashoffset 1.4s cubic-bezier(.22,1,.36,1)', filter: `drop-shadow(0 0 8px ${c}88)` }} /></svg>
-            <div className="v"><div><b style={{ color: c }}>{ok && report!.score !== null ? shown : '—'}</b><small style={{ color: c }}>{band ? BAND[band] : ok ? 'NOT ENOUGH DATA' : 'WAITING'}</small></div></div>
+            <div className="v"><div><b style={{ color: c }}>{ok && report!.score !== null ? shown : '—'}</b>{partialScan && <span className="partial-tag">PARTIAL</span>}<small style={{ color: c }}>{band ? BAND[band] : ok ? 'NOT ENOUGH DATA' : 'WAITING'}</small></div></div>
           </div>
-          <div className="verdicts">{(['low', 'caution', 'high'] as const).map((b) => <span key={b} className={'vd' + (band === b ? ' on' : '')} style={band === b ? { color: COLOR[b], borderColor: COLOR[b] + '66', background: COLOR[b] + '12' } : undefined}>{b.toUpperCase()}</span>)}</div>
-          {ok && report!.forcedHigh && <p className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '8px 0 0', fontWeight: 600 }}>Forced HIGH: {report!.forcedHigh.reason}</p>}
+          {partialScan && <p className="partial-note">Some checks could not be read. Rescan in a moment.</p>}
+          <div className="verdicts">{(['low', 'caution', 'high'] as const).map((b) => {
+            const vc = neutralLow && b === 'low' ? COLOR.unknown : COLOR[b];
+            return <span key={b} className={'vd' + (band === b ? ' on' : '')} style={band === b ? { color: vc, borderColor: vc + '66', background: vc + '12' } : undefined}>{b.toUpperCase()}</span>;
+          })}</div>
+          {fhs.map((fh) => (
+            <p key={fh.code} className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '8px 0 0', fontWeight: 600 }}>Forced HIGH: {fh.reason}</p>
+          ))}
           {ok && report!.score !== null && (() => {
             const reasons = (report!.why && report!.why.length ? report!.why : whyScore(report!.checks)).slice(0, 2);
             return reasons.length > 0 ? <p className="whyline" style={{ fontSize: 12, color: 'var(--dim)', textAlign: 'center', margin: '8px 0 0' }}>Mostly: {reasons.join(' · ')}</p> : null;
