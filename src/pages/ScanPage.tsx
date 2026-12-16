@@ -180,6 +180,7 @@ export default function ScanPage() {
             <div className="rhead"><span>RISK SCORE</span><span>0 SAFE · 100 DANGER</span></div>
             <Ring score={report.score} band={report.band} />
             {report.score === null && <p className="nodata">Not enough data</p>}
+            {report.forcedHigh && <p className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '6px 0 4px', fontWeight: 600 }}>Forced HIGH: {report.forcedHigh.reason}</p>}
             {report.score !== null && (() => {
               const reasons = (report.why && report.why.length ? report.why : whyScore(report.checks)).slice(0, 2);
               return reasons.length > 0 ? <p className="whyline" style={{ fontSize: 12, color: 'var(--dim)', textAlign: 'center', margin: '6px 0 10px' }}>Mostly: {reasons.join(' · ')}</p> : null;

@@ -28,7 +28,7 @@ export function Methodology() {
               <span data-label="Weight">{effPct(w.holders)}</span>
               <span data-label="Low">Top 10 hold ≤ {pct(HOLDERS.lowTop10)} (requires ≥ {HOLDERS.minHoldersForLow} holders)</span>
               <span data-label="Caution">Top 10 hold {pct(HOLDERS.lowTop10)}–{pct(HOLDERS.highTop10)} or creator ≥ {pct(HOLDERS.creatorNote)}</span>
-              <span data-label="High">Top 10 hold &gt; {pct(HOLDERS.highTop10)}, creator ≥ {pct(HOLDERS.creatorHigh)}, &gt;{HOLDERS.maxFirstBlockBuyers} first-block buyers, or non-organic / wash volume</span>
+              <span data-label="High">Top 10 hold &gt; {pct(HOLDERS.highTop10)}, creator ≥ {pct(HOLDERS.creatorHigh)} (including tokens parked in secondary pools), &gt;{HOLDERS.maxFirstBlockBuyers} first-block buyers, or non-organic / wash volume</span>
             </div>
             <div className="mtr" role="row">
               <b>Liquidity</b>
@@ -58,7 +58,7 @@ export function Methodology() {
           <div className="card in">
             <h3>The score</h3>
             <p>Each check gives points: low {SCORE.points.low}, caution {SCORE.points.caution}, high {SCORE.points.high}. The base score is the weighted average from 0 (lowest risk) to 100.</p>
-            <p><b>Risk floors:</b> a HIGH contract check (active/unverified owner powers or upgradeable proxy) floors the score at {SCORE.floors.contractHigh}; a HIGH liquidity check floors it at {SCORE.floors.liquidityHigh}; a HIGH holders check floors it at {SCORE.floors.holdersHigh}; two or more HIGH on-chain checks (creator, holders, liquidity, contract) floor it at {SCORE.floors.twoCriticalHigh}.</p>
+            <p><b>Risk floors &amp; forced HIGH:</b> a HIGH contract check (active/unverified owner powers or upgradeable proxy) floors the score at {SCORE.floors.contractHigh}; a HIGH liquidity check floors it at {SCORE.floors.liquidityHigh}; a HIGH holders check floors it at {SCORE.floors.holdersHigh}; two or more HIGH on-chain checks (creator, holders, liquidity, contract) floor it at {SCORE.floors.twoCriticalHigh}. If more than {SCORE.firstBlockForcedHighPct}% of total supply is bought in the launch block (net of sells in that block) during the first {SCORE.firstBlockForcedHighMaxAgeDays} days after launch (or when launch age cannot be read), a <b>Forced HIGH</b> override sets the score to at least {SCORE.forcedHighFloor} even when fewer than {SCORE.minKnown} checks could be read. After {SCORE.firstBlockForcedHighMaxAgeDays} days, the score is no longer forced, while the launch-block share stays in the Holders evidence.</p>
             <p><b className="g">0–{SCORE.bands.low} low risk</b> · <b className="y">{SCORE.bands.low + 1}–{SCORE.bands.caution} caution</b> · <b className="r">{SCORE.bands.caution + 1}–100 high risk</b></p>
             <p>A check that cannot be read is left out and the others are weighted up. Tokens with fewer than {HOLDERS.minHoldersForLow} exact holders mark Holders as "too early" (unknown) rather than LOW. With fewer than {SCORE.minKnown} checks readable there is no score, only "Not enough data".</p>
           </div>

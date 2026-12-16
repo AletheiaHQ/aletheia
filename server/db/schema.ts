@@ -7,12 +7,15 @@ CREATE TABLE IF NOT EXISTS scans (
   band TEXT,
   launchpad TEXT,
   source TEXT NOT NULL DEFAULT 'user',
+  score_version INTEGER,
   created_at BIGINT NOT NULL
 );
+ALTER TABLE scans ADD COLUMN IF NOT EXISTS score_version INTEGER;
 CREATE INDEX IF NOT EXISTS scans_created ON scans(created_at DESC);
 CREATE INDEX IF NOT EXISTS scans_source_created ON scans(source, created_at DESC);
 CREATE INDEX IF NOT EXISTS scans_band ON scans(created_at, band);
 CREATE INDEX IF NOT EXISTS scans_address ON scans(address, created_at DESC);
+CREATE INDEX IF NOT EXISTS scans_version_created ON scans(score_version, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS summaries (
   address TEXT PRIMARY KEY,

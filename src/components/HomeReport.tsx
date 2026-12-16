@@ -74,6 +74,7 @@ export function HomeReport({ report, scanning }: { report: ScanReport | null; sc
             <div className="v"><div><b style={{ color: c }}>{ok && report!.score !== null ? shown : '—'}</b><small style={{ color: c }}>{band ? BAND[band] : ok ? 'NOT ENOUGH DATA' : 'WAITING'}</small></div></div>
           </div>
           <div className="verdicts">{(['low', 'caution', 'high'] as const).map((b) => <span key={b} className={'vd' + (band === b ? ' on' : '')} style={band === b ? { color: COLOR[b], borderColor: COLOR[b] + '66', background: COLOR[b] + '12' } : undefined}>{b.toUpperCase()}</span>)}</div>
+          {ok && report!.forcedHigh && <p className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '8px 0 0', fontWeight: 600 }}>Forced HIGH: {report!.forcedHigh.reason}</p>}
           {ok && report!.score !== null && (() => {
             const reasons = (report!.why && report!.why.length ? report!.why : whyScore(report!.checks)).slice(0, 2);
             return reasons.length > 0 ? <p className="whyline" style={{ fontSize: 12, color: 'var(--dim)', textAlign: 'center', margin: '8px 0 0' }}>Mostly: {reasons.join(' · ')}</p> : null;

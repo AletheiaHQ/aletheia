@@ -6,7 +6,7 @@
 import { keccak256, encodeAbiParameters, parseAbiParameters } from 'viem';
 import type { Launchpad } from '../lib/types';
 import { LAUNCHPADS } from './launchpads';
-import { rpc, getLogs, getLogsBackward, blockTimestamp, interpolateBlockTs, ethCall } from './rpc';
+import { rpc, getLogs, getLogsBackward, FULL_RANGE, blockTimestamp, interpolateBlockTs, ethCall } from './rpc';
 import { multicall3 } from './multicall';
 import { dexPairs } from './dex';
 
@@ -509,7 +509,7 @@ export function clearDeadFateCache() { deadFateCache.clear(); }
  * plus bounded Swap log lookups for peak drop and median lifetime.
  */
 export async function readCreatorTokenFates(
-  entries: { token: string; block: number; launchpad: Launchpad }[],
+  entries: { token: string; block: number; launchpad: Launchpad; timestamp?: number }[],
   headBlock: number,
   headTs: number,
   opts: { budgetMs?: number; maxSwapChecks?: number } = {},
@@ -560,7 +560,8 @@ export async function readCreatorTokenFates(
     return slice.map((e) => out.get(e.token.toLowerCase())!).filter(Boolean);
   }
 
-  const needSwapCheck: { idx: number; entry: { token: string; block: number; launchpad: Launchpad }; key: ReturnType<typeof launchpadPoolKey>; s0: Slot0; quoteUsd: number | null; twoSidedUsd: number | null; ageSec: number; atFloor: boolean }[] = [];
+  const maxSwap = opts.maxSwapChecks ?? 8;
+  const needSwapCheck: { idx: number; entry: { token: string; block: number; launchpad: Launchpad; timestamp?: number }; key: ReturnType<typeof launchpadPoolKey>; s0: Slot0; quoteUsd: number | null; twoSidedUsd: number | null; ageSec: number; atFloor: boolean }[] = [];
 
   for (let i = 0; i < batchItems.length; i++) {
     const { entry, key } = batchItems[i];
@@ -625,11 +626,14 @@ export async function readCreatorTokenFates(
     const quoteUsd = hypeUsd !== null ? quoteHuman * hypeUsd : null;
     const twoSidedUsd = hypeUsd !== null ? (quoteHuman + tokHuman * priceInQuote) * hypeUsd : null;
 
-    // M5 #4: recheck cached dead tokens — if quote liquidity returned >= $100, evict and re-evaluate!
+    // M5 #4 & A5: recheck cached dead tokens — evict if quote returned >= $100, and for the
+    // fixed newest `maxSwap` slots always fetch missing swap/life data (swaps === null) so median life is stable.
     const cached = deadFateCache.get(k);
     if (cached) {
       if (quoteUsd !== null && quoteUsd >= 100) {
         deadFateCache.delete(k);
+      } else if (i < maxSwap && cached.swaps === null) {
+        // Fall through to swap check below to fill missing life data for this newest-N token.
       } else {
         out.set(k, cached);
         continue;
@@ -641,9 +645,9 @@ export async function readCreatorTokenFates(
     needSwapCheck.push({ idx: i, entry, key, s0, quoteUsd, twoSidedUsd, ageSec, atFloor });
   }
 
-  // Bounded Swap log check for peak drop & lifetime (newest tokens first, up to maxSwapChecks within budgetMs)
-  const maxSwap = opts.maxSwapChecks ?? 10;
-  const toProbe = needSwapCheck.slice(0, maxSwap);
+  // A5: always probe swaps strictly for the same newest `maxSwap` earlier tokens (idx < maxSwap) —
+  // never slide the window onto older tokens as deadFateCache warms up.
+  const toProbe = needSwapCheck.filter((item) => item.idx < maxSwap);
   await Promise.all(
     toProbe.map(async (item) => {
       if (Date.now() > deadline) return;
@@ -655,48 +659,74 @@ export async function readCreatorTokenFates(
       let swapReadComplete = false;
       let swapReadFailed = false;
 
+      const exactBlockTs = async (blk: number): Promise<number> =>
+        blockTimestamp(blk).catch(() => interpolateBlockTs(blk, refBlock, refTs, headBlock, headTs));
+      const parseLogTs = (raw?: string): number | null => {
+        if (!raw) return null;
+        const n = parseInt(raw, 16);
+        return Number.isFinite(n) && n > 0 ? n : null;
+      };
+      const readSpanTs = async (lastSwapBlock: number, lastSwapLogTs: number | null): Promise<[number, number]> => {
+        const launchTs = entry.timestamp ?? await exactBlockTs(entry.block);
+        if (lastSwapLogTs !== null) return [launchTs, lastSwapLogTs];
+        if (lastSwapBlock === entry.block) return [launchTs, launchTs];
+        return [launchTs, await exactBlockTs(lastSwapBlock)];
+      };
+
       try {
         const { logs, truncated } = await getLogs(
           { address: key.poolManager, topics: [SWAP_TOPIC, key.poolId], fromBlock: entry.block, toBlock: headBlock },
-          { maxLogs: 2_000, chunk: 2_000_000, deadline },
+          { maxLogs: 2_000, chunk: FULL_RANGE, deadline },
         );
-        swapsCount = logs.length;
         if (truncated) {
           // M5 #1: busy token — do NOT claim a peak drop from truncated early logs; read the NEWEST swaps for lastSwapTs
           const newest = await getLogsBackward(
             { address: key.poolManager, topics: [SWAP_TOPIC, key.poolId] },
-            { maxLogs: 200, chunk: 1_000_000, stopAt: entry.block, deadline },
+            { maxLogs: 200, chunk: FULL_RANGE, stopAt: entry.block, deadline },
           );
           let lastSwapBlock = entry.block;
+          let lastSwapLogTs: number | null = null;
           for (const s of newest) {
             const sb = parseInt(s.blockNumber, 16);
-            if (sb > lastSwapBlock) lastSwapBlock = sb;
+            if (sb >= lastSwapBlock) {
+              lastSwapBlock = sb;
+              lastSwapLogTs = parseLogTs(s.blockTimestamp) ?? lastSwapLogTs;
+            }
           }
           if (newest.length > 0) {
-            const lastSwapTs = interpolateBlockTs(lastSwapBlock, refBlock, refTs, headBlock, headTs);
+            const [launchTs, lastSwapTs] = await readSpanTs(lastSwapBlock, lastSwapLogTs);
+            swapsCount = Math.max(logs.length, newest.length);
             noSwapFor24h = headTs - lastSwapTs >= 86_400;
+            lifeMinutes = Math.max(1, Math.round(Math.max(0, lastSwapTs - launchTs) / 60));
             swapReadComplete = true;
           }
+          // Note: if truncated due to deadline before newest could be read, swapReadComplete stays false
+          // and swapsCount stays null so deadFateCache is NOT poisoned with a bogus swaps: 0.
         } else if (logs.length > 0) {
           let bestTick = s0.tick;
           let lastSwapBlock = entry.block;
+          let lastSwapLogTs: number | null = null;
           for (const s of logs) {
             if (s.data.length < 2 + 64 * 5) continue;
             const t = Number(signed256(s.data.slice(2 + 64 * 4, 2 + 64 * 5)));
             if (key.tokenIs1 ? t < bestTick : t > bestTick) bestTick = t;
             const sb = parseInt(s.blockNumber, 16);
-            if (sb > lastSwapBlock) lastSwapBlock = sb;
+            if (sb >= lastSwapBlock) {
+              lastSwapBlock = sb;
+              lastSwapLogTs = parseLogTs(s.blockTimestamp) ?? lastSwapLogTs;
+            }
           }
           const peakPrice = key.tokenIs1 ? Math.pow(1.0001, -bestTick) : Math.pow(1.0001, bestTick);
           const curPrice = key.tokenIs1 ? Math.pow(1.0001, -s0.tick) : Math.pow(1.0001, s0.tick);
           if (peakPrice > 0) dropFromPeakPct = Math.max(0, Math.min(100, (1 - curPrice / peakPrice) * 100));
-          const lastSwapTs = interpolateBlockTs(lastSwapBlock, refBlock, refTs, headBlock, headTs);
-          const launchTs = interpolateBlockTs(entry.block, refBlock, refTs, headBlock, headTs);
+          const [launchTs, lastSwapTs] = await readSpanTs(lastSwapBlock, lastSwapLogTs);
+          swapsCount = logs.length;
           noSwapFor24h = headTs - lastSwapTs >= 86_400;
-          if (lastSwapTs > launchTs) lifeMinutes = Math.max(1, Math.round((lastSwapTs - launchTs) / 60));
+          lifeMinutes = Math.max(1, Math.round(Math.max(0, lastSwapTs - launchTs) / 60));
           swapReadComplete = true;
         } else {
           // 0 swaps confirmed across full range
+          swapsCount = 0;
           noSwapFor24h = ageSec >= 86_400;
           swapReadComplete = true;
         }
@@ -704,6 +734,7 @@ export async function readCreatorTokenFates(
         // M5 #2: failed swap read leaves noSwapFor24h = null (unknown), NEVER true
         noSwapFor24h = null;
         dropFromPeakPct = null;
+        swapsCount = null;
         swapReadFailed = true;
       }
 
@@ -722,8 +753,8 @@ export async function readCreatorTokenFates(
         ...(outcome === 'unknown' && (swapReadFailed || (quoteUsd === null && twoSidedUsd === null)) ? { readFailed: true } : {}),
       };
       out.set(entry.token.toLowerCase(), fate);
-      // M5 #4: only cache dead fates derived from complete reads
-      if (outcome === 'died' && (swapReadComplete || (atFloor && quoteUsd !== null && ageSec >= 86_400))) {
+      // M5 #4 & A5: for the newest `maxSwap` slots, only cache dead fates once swaps have been completely read
+      if (outcome === 'died' && swapReadComplete) {
         if (deadFateCache.size > 10_000) deadFateCache.clear();
         deadFateCache.set(entry.token.toLowerCase(), fate);
       }
@@ -750,7 +781,7 @@ export async function readCreatorTokenFates(
       ...(outcome === 'unknown' && quoteUsd === null && twoSidedUsd === null ? { readFailed: true } : {}),
     };
     out.set(k, fate);
-    if (outcome === 'died' && atFloor && quoteUsd !== null && ageSec >= 86_400) {
+    if (item.idx >= maxSwap && outcome === 'died' && atFloor && quoteUsd !== null && ageSec >= 86_400) {
       if (deadFateCache.size > 10_000) deadFateCache.clear();
       deadFateCache.set(k, fate);
     }

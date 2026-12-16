@@ -55,9 +55,59 @@ Reference tokens: Montra `0x0dd03818a5cab874d2ff5d23fa9a36b6b11b1dff`, Eleos `0x
 
 Pool managers, hooks and launchers above, plus `0x0000…0000` and `0x…dEaD`. In v4 the pool's tokens sit in the **pool manager**, so the pool manager is "the pool" in the Holders check and the holder map.
 
-## Liquidity lock
+## Liquidity lock (verified on chain, 2026-12-16)
 
-**Not verified.** The earlier claim that "Montra locks 100% by design" was not confirmed on chain. Until it is verified (who owns the v4 position: hook, launcher or creator), `lockedByLaunchpad` is `null` and the Liquidity check reports depth only: "lock status unknown".
+All three launchpad hooks are **immutable (non-upgradeable)** contracts: `DELEGATECALL = false`, `SELFDESTRUCT = false`, EIP-1967 implementation (`0x3608...2bbc`) and admin (`0xb531...6103`) storage slots are `0x0`. On all three pads, the launch `ModifyLiquidity` event has **`sender = hook`** and `salt = 0x0` (zero ERC-721 `PositionManager` NFTs minted). Because Uniswap v4 `PoolManager` keys positions by `(owner, tickLower, tickUpper, salt)`, only the hook contract itself can ever call `modifyLiquidity` on the launch position.
+
+| Pad | Hook (low 14 bits) | Launch position owner | `beforeRemoveLiquidity` (bit 9) | Historical `ModifyLiquidity` adds / removals | Bytecode `modifyLiquidity` (`0x5a6bcfda`) audit | Launch LP tx proof |
+|---|---|---|---|---|---|---|
+| **Eleos** | `0x8680…acc` (`0x2acc`) | `EleosHook` (`salt = 0`) | **Set (`1`)** — unconditionally reverts `Refused()` (`0x8ac5ff0b`) for **every** caller (`pc 0x4067..0x40d0`) | 12,656 adds / 0 removals (3M blocks) | Hook blocks all removals via `beforeRemoveLiquidity` for everyone (tested live from `ELEOS_PM` for random user, `EleosHook`, `EleosLauncher`, `0x1`: all revert `0x8ac5ff0b`) | `0xbd99661171c72b5f14ef2406c657f6b6778853e197d35cf0373dee1ede681910` (blk `25980022`) |
+| **Montra** | `0x6b12…8ec` (`0x38ec`) | `MontraHook` (`salt = 0`) | Not set (`0`) — does **not** block third-party LPs from removing their own positions | 756 adds / 0 removals (400k blocks) | Only 2 call sites in bytecode (`unlockCallback` `0x3205`): action `0` (`0x330e`, seed) masks `liquidityDelta` to unsigned `uint128` (`>= 0`); action `2` (`0x3517`, `harvestSeed`) hardcodes `liquidityDelta = 0` (`PUSH0`) for fee harvest. `sweep(poolId)` only settles ERC-6909 swap fees via `take`. No negative-delta path exists. | `0xc8784d1900ab59af60d95e78e1b901817b4d794f1b9d1985d4b93662b8ad3597` (blk `25926998`) |
+| **Ascend** | `0xe0de…8ec` (`0x28ec`) | `AscendHook` (`salt = 0`) | Not set (`0`) — does **not** block third-party LPs from removing their own positions | 33 adds / 0 removals (3M blocks) | Only 1 call site in bytecode (`0x2382`), masking `liquidityDelta` with `(1 << 128) - 1` (unsigned `uint128 >= 0`). `collect(poolId)` only claims ERC-6909 swap fees via `burn` + `take`. No negative-delta path exists. | `0xaebc6053b9f2c6a78daaf2cbf2cad1ca4ab79b51765108c1148bac62d2153b4f` (blk `25359132`) |
+
+**Summary:**
+- **Eleos:** Liquidity removal is **blocked by the hook for everyone** (unconditional `Refused()` in `beforeRemoveLiquidity`).
+- **Montra & Ascend:** The **launch position** is held by the immutable hook contract with no negative `modifyLiquidity` code path (neither creator nor hook owner can pull the launch LP), while `beforeRemoveLiquidity` is not enabled so separately added third-party liquidity is not blocked by the hook. Note `MontraHook` also sets `beforeAddLiquidity` (bit 11) with `LiquiditySealed()` (`0x1a69cf65`) after seeding.
+
+## On-chain sell quote paths (`eth_call` with hook callbacks, verified 2026-12-16)
+
+Both PoolManagers have deployed on-chain quoters that execute `PoolManager.unlock` + `swap` + hook `beforeSwap`/`afterSwap` callbacks (including hook return deltas) via plain `eth_call` — **no state overrides required** (although `https://rpc.elysium.kinetiq.xyz` also supports both historical archive `eth_call` and state overrides).
+
+| PoolManager | Launchpads | Quoter contract | Function & selector | Notes |
+|---|---|---|---|---|
+| Shared (`0xe2e105d3f7209a9da11f83ccf3e7398a753823f1`) | Montra, Ascend, custom Shared v4 pools | `0xc6e9a8e1a99023b67067b8a3605403b8d7b3a157` | `quoteExactIn((address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, bool zeroForOne, uint128 amountIn) external returns (uint256)` (`0x9efe7d00`) | `zeroForOne = !tokenIs1` (handles both `currency0 = quote` and `currency0 = token`, e.g. Ascend or `$MONTRA`). `amountIn` is `uint128` — guard `< 2^128` before encoding. |
+| Eleos (`0x5c54a7293d96b11a29a0256ee8dfdbc3059637da`) | Eleos | `0x787344f1ac74d78772b5d9314551b3b727ee914b` | `quoteV4(address poolManager, (address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, bool isBuy, uint256 amountIn) external returns (uint256)` (`0x62d3ef2a`) | 3rd arg is `isBuy` (`false` = sell `currency1` token -> `currency0` HYPE; `true` = buy `currency1` with `currency0`). Do **not** use for Ascend where token can be `currency0`. |
+
+### Real-sell `block - 1` accuracy proofs
+
+| Pad | Token | Real sell tx | Block | Real net quote out (wei) | Quoted at `block - 1` (wei) | Diff |
+|---|---|---|---|---|---|---|
+| Montra | `0x8d03c99a…1fb7d` | `0xe83f6ed4f617c077b0a3e7602fd9f36735ec35ad7d1881fa592148cb1f0620e1` | `25981040` | `156981075353533767` | `156981075353533767` | **0.0000%** |
+| Montra | `0x8d03c99a…1fb7d` | `0xbadcea6ea0194bf723d7de11ace968b1d8d394aef9aaa5e48dc35e16168c123f` | `25981036` | `359166706842706759` | `359166706842706759` | **0.0000%** |
+| Ascend (`tokenIs1`) | `0xdb002d65…56d73b` | `0x5027c9463a59c2298fa609e3177a3db05a035e1277a337c3219fca57ce72573a` | `25389403` | `1484999999999999999` (pool+hook out) | `1484999999999999999` | **0.0000%** |
+| Ascend (`!tokenIs1`) | `0xb4e38471…7a713a` | `0x3d4be223ad721c7b6c2ff85a9f96ba1b4efe7ac7d5f646a71dbc729f4dcf1212` | `25349338` | `1390567801678756` | `1391981406007178` | **+0.10%** (11 swaps in same blk) |
+| Eleos | `0x4cb05a21…a3642` | `0x0a9dcbf83893ea806da99bdfdcca717261eb8a77920e3e34659ccb4549be9677` | `25981034` | `975697200090364672` | `975697200090364672` | **0.0000%** |
+| Eleos | `0x88f015cf…d0df` | `0x9a77a864ea7084290599cdca07e95b4e3dcbe7594c838e21db65f11a287307a3` | `25981031` | `44973637107147302` | `44973637107147302` | **0.0000%** |
+
+### Quoter revert selectors & failure modes
+
+- `0xc47bc67c` = `UnexpectedRevert(bytes)` (wrapper from Montra quoter `0xc6e9…`)
+- `0x90bfb865` = `WrappedError(address target, bytes4 selector, bytes reason, bytes details)` (Uniswap v4 `CustomRevert`)
+- `0xa9e35b2f` = `HookCallFailed()`
+- **`0xa1b44d46` = `PartialFillRejected()`** (thrown by `MontraHook.afterSwap` `0xb47b2fb1` whenever a sell cannot be fully filled — both on `$0`-quote fresh launches and on sells larger than the pool's quote liquidity! **Must NEVER be classified as "cannot sell".**)
+- `0x486aa307` = `PoolNotInitialized()`
+- On **Ascend** (`0xc6e9…`) and **Eleos** (`0x7873…`), `$0`-quote fresh launches return `0x0…0` (`0n`, no revert), while active pools given an oversized or over-supply sell input **partially fill to the pool boundary and return all remaining quote in the pool** (no revert) — so the exit simulator must pre-check `usdSize <= quoteLiquidityUsd`, `amountIn <= circulatingSupply`, and `amountIn < 2^128` before quoting.
+- Real hook/token sell blocks return JSON-RPC `code: 3` with revert data that does **not** unwrap to `PartialFillRejected` or `PoolNotInitialized` (e.g. `WrappedError(hook, beforeSwap [0x575e24b4], <reason>, HookCallFailed)`). RPC rate limits (`-32017`), node errors (`-32000`), HTTP 429/5xx, and timeouts never return `code: 3` with contract revert data.
+
+## Hook permissions & swap fees (verified 2026-12-16)
+
+All three launchpads set `Swap.fee = 0` (0% LP fee) and collect swap fees via **hook return deltas** (`beforeSwapReturnsDelta` bit 3 and `afterSwapReturnsDelta` bit 2). Standard Montra and Eleos tokens have **0%** ERC-20 transfer tax.
+
+| Pad | Hook bits | Active permissions | Pool `fee` field | Typical sell fee | Buy fee / age decay |
+|---|---|---|---|---|---|
+| **Montra** | `0x38ec` | `beforeInitialize`, `afterInitialize`, `beforeAddLiquidity`, `beforeSwap`, `afterSwap`, `beforeSwapReturnsDelta`, `afterSwapReturnsDelta` | `0x800000` (dynamic) | **3.00%** default (per-pool configurable up to `MAX_TOTAL_FEE_PIPS = 10%`; e.g. `$MONTRA` lowered to `1.00%`, some pools `2.00%`–`10.00%`). Flat across age. | Optional linear early-buy anti-snipe fee up to `MAX_EARLY_BUY_FEE_PIPS = 99%` over up to `MAX_EARLY_BUY_FEE_WINDOW = 1800s` (30 min; observed 99% -> 3% linear over 300s on `0x38ce…1739`, while `curFee`/sell fee stayed 3%). |
+| **Ascend** | `0x28ec` | `beforeInitialize`, `beforeAddLiquidity`, `beforeSwap`, `afterSwap`, `beforeSwapReturnsDelta`, `afterSwapReturnsDelta` | `0x800000` (dynamic) | **1.00%** (`currentFee(poolId) = 10000` pips; flat from `+1s` to `+18h`). | **1.00%** flat across age (`STAKERS_BPS = 2000`, 20% of hook fees). Note UniversalRouter UI may add a separate 0.25% frontend fee on top of pool output. |
+| **Eleos** | `0x2acc` | `beforeInitialize`, `beforeAddLiquidity`, `beforeRemoveLiquidity`, `beforeSwap`, `afterSwap`, `beforeSwapReturnsDelta`, `afterSwapReturnsDelta` | `0` | **0.00%** on classic launches (150/150 recent launches had `taxNow = [0, 0]`). Contract supports configurable token tax up to `MAX_TAX_BPS = 10%` (`platformBps = 20%` of tax, max `30%`). | **0.00%** on classic launches; contract includes optional anti-snipe decay constants `SNIPE_START_BPS = 50%` over `MAX_SNIPE_SECS = 600s` (10 min). |
 
 ## Launchpad website URLs ("paste a link")
 

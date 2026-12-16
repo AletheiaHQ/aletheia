@@ -115,7 +115,7 @@ function MapPane({ report }: { report: ScanReport }) {
         <svg viewBox={`0 0 ${BOX.w} ${BOX.h}`}>
           {g.edges.map(([a, b]) => { const p = pos.get(a)!, q = pos.get(b)!; return <line key={a + b} className="lk" x1={p.x} y1={p.y} x2={q.x} y2={q.y} stroke={GROUP_COLOR.cluster} />; })}
           {g.nodes.map((n) => (
-            <g key={n.id} className="nd" transform={`translate(${n.x} ${n.y})`} onPointerEnter={() => setTip(n.id === 'pool' ? `Pool · ${(n.share * 100).toFixed(1)}%` : `${short(n.id)} · ${(n.share * 100).toFixed(2)}%`)} onPointerLeave={() => setTip(null)}>
+            <g key={n.id} className="nd" transform={`translate(${n.x} ${n.y})`} onPointerEnter={() => setTip(n.id === 'pool' ? `Pool · ${(n.share * 100).toFixed(1)}%` : `${n.label ?? short(n.id)} · ${(n.share * 100).toFixed(2)}%`)} onPointerLeave={() => setTip(null)}>
               <circle className="b" r={n.r} fill={GROUP_COLOR[n.group]} fillOpacity={n.group === 'other' ? .06 : .14} stroke={GROUP_COLOR[n.group]} strokeOpacity={n.group === 'other' ? .35 : .8} strokeWidth={1.2} />
               {n.r >= 20 && <text textAnchor="middle" dy={n.id === 'pool' ? -2 : 4} fill={n.group === 'other' ? '#f3f2ee99' : GROUP_COLOR[n.group]} style={{ font: '500 11px JetBrains Mono' }}>{(n.share * 100).toFixed(n.share < .1 ? 1 : 0)}%</text>}
               {n.id === 'pool' && <text textAnchor="middle" dy={12} fill={GROUP_COLOR.pool} style={{ font: '500 9.5px JetBrains Mono', letterSpacing: '.12em' }}>POOL</text>}
@@ -155,7 +155,7 @@ function ComparePane({ a }: { a: ScanReport }) {
             {[a, b].map((r, i) => (
               <div key={i} className={'sd' + (i ? ' rt' : '')}>
                 <span className="big2" style={{ color: r.band ? COLOR[r.band] : COLOR.unknown }}>{r.score ?? '—'}</span>
-                <div><h4>${r.token!.symbol}</h4><small>{r.band ? BAND[r.band] : 'NO SCORE'} · {r.token!.launchpad ? LAUNCHPADS[r.token!.launchpad].name.toUpperCase() : 'ELYSIUM'}</small></div>
+                <div><h4>${r.token!.symbol}</h4><small>{r.band ? BAND[r.band] : 'NO SCORE'} · {r.token!.launchpad ? LAUNCHPADS[r.token!.launchpad].name.toUpperCase() : 'ELYSIUM'}</small>{r.forcedHigh && <small style={{ display: 'block', color: COLOR.high }}>Forced HIGH: {r.forcedHigh.reason}</small>}</div>
               </div>
             )).reduce((acc: JSX.Element[], el, i) => (i ? [...acc, <div key="vs" className="vs">vs</div>, el] : [el]), [])}
           </div>
@@ -207,7 +207,7 @@ export default function IntelPage() {
               {report && !report.token && <p className="intel-wait">{report.error ? 'Elysium is not answering right now. Try again in a moment.' : 'This address is not a token on Elysium.'}</p>}
               {report?.token && (
                 <>
-                  <div className="ctx"><b>${report.token.symbol}</b><span>{short(report.token.address)} · {report.token.launchpad ? LAUNCHPADS[report.token.launchpad].name.toUpperCase() : 'ELYSIUM'}</span>
+                  <div className="ctx"><b>${report.token.symbol}</b><span>{short(report.token.address)} · {report.token.launchpad ? LAUNCHPADS[report.token.launchpad].name.toUpperCase() : 'ELYSIUM'}{report.forcedHigh ? ` · Forced HIGH: ${report.forcedHigh.reason}` : ''}</span>
                     <Link className="sp" to={'/scan/' + report.token.address}><span className={'bchip ' + (report.band ?? '')}><i />{report.score ?? '—'} · {report.band ? BAND[report.band] : 'NO SCORE'}</span></Link></div>
                   {tab === 'ask' && <AskPane key={report.token.address} report={report} onReportUpdated={setUpdatedReport} />}
                   {tab === 'dossier' && <DossierPane report={report} />}

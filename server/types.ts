@@ -10,6 +10,7 @@ export interface ScanRow {
   at: number;
   launchpad?: string | null;
   source?: ScanSource;
+  scoreVersion?: number | null;
 }
 
 export interface LaunchRow extends Launch {
@@ -50,6 +51,7 @@ export interface PulseScan {
   band: string | null;
   launchpad: string | null;
   at: number;
+  scoreVersion?: number | null;
 }
 
 export interface CreatorHourRow {
@@ -87,10 +89,10 @@ export interface AppStore {
   scansSince(at: number): Promise<number>;
   /** Engine auto-scanned launches (`source = 'auto'`) since epoch ms (7.5 / B19) */
   autoScansSince?(at: number): Promise<number>;
-  /** Recent visitor-opened scans (`source = 'user'`), deduplicated with non-null scores */
-  recent(n: number): Promise<ScanRow[]>;
-  /** Most recent scan for an address across both user and auto sources */
-  lastScan(address: string): Promise<ScanRow | null>;
+  /** Recent visitor-opened scans (`source = 'user'`), deduplicated with non-null scores; filtered by `scoreVersion` when given (B1.4). */
+  recent(n: number, scoreVersion?: number): Promise<ScanRow[]>;
+  /** Most recent scan for an address across both user and auto sources; filtered by `scoreVersion` when given (V4). */
+  lastScan(address: string, scoreVersion?: number): Promise<ScanRow | null>;
   ping(): Promise<boolean>;
 
   // Pulse
@@ -98,7 +100,7 @@ export interface AppStore {
   setState(k: string, v: number): Promise<void>;
   recordPulseBatch(batch: PulseBatch): Promise<PulseBatchResult>;
   counts(sinceHour: number): Promise<CountRow[]>;
-  pulseScansSince(at: number): Promise<PulseScan[]>;
+  pulseScansSince(at: number, scoreVersion?: number): Promise<PulseScan[]>;
   busiest(day: string): Promise<CreatorRow | null>;
   /** Total launches on `day` from creators with >= minLaunches launches (launch farms — 7.3) */
   farmLaunchesOnDay?(day: string, minLaunches: number): Promise<number>;

@@ -67,7 +67,13 @@ export async function renderCard(report: ScanReport, opts: Opts): Promise<Blob> 
   ctx.textAlign = 'center'; ctx.fillStyle = c;
   ctx.font = `500 104px ${SANS}`; ctx.fillText(report.score === null ? '—' : String(report.score), cx, cy + 30);
   ctx.font = `500 15px ${MONO}`; ctx.fillText(band ? BAND[band] : 'NOT ENOUGH DATA', cx, cy + 68);
-  ctx.fillStyle = '#f3f2ee60'; ctx.font = `500 12px ${MONO}`; ctx.fillText('0 SAFE · 100 DANGER', cx, cy + r + 46);
+  if (report.forcedHigh) {
+    ctx.fillStyle = COLOR.high; ctx.font = `500 13px ${SANS}`;
+    ctx.fillText(fit(ctx, 'Forced HIGH: ' + report.forcedHigh.reason, 460), cx, cy + r + 28);
+    ctx.fillStyle = '#f3f2ee60'; ctx.font = `500 12px ${MONO}`; ctx.fillText('0 SAFE · 100 DANGER', cx, cy + r + 52);
+  } else {
+    ctx.fillStyle = '#f3f2ee60'; ctx.font = `500 12px ${MONO}`; ctx.fillText('0 SAFE · 100 DANGER', cx, cy + r + 46);
+  }
 
   // footer
   ctx.textAlign = 'left'; ctx.fillStyle = '#f3f2ee8f'; ctx.font = `italic 400 22px ${SERIF}`;

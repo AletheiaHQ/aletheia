@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { rpcConfig, rpcStats, rpcLatencyMs, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
 import { scanToken, decodeString } from '../src/scan/scanToken';
+import { CURRENT_SCORE_VERSION } from '../src/scan/config';
 import { short, pad32, isAddress } from '../src/lib/address';
 import { tierFromBalance } from '../src/wallet/tier';
 import type { Launch, ScanReport, Tier } from '../src/lib/types';
@@ -109,6 +110,7 @@ async function main() {
           band: r.band,
           launchpad: r.token.launchpad,
           source: 'auto',
+          scoreVersion: r.scoreVersion ?? CURRENT_SCORE_VERSION,
           at: Date.now(),
         }).catch(() => {});
       }

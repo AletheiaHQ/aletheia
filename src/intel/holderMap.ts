@@ -1,6 +1,6 @@
 // Holder map: bubbles sized by share, the pool apart, first-block buyers grouped, creator-fed wallets marked.
 export type Group = 'pool' | 'cluster' | 'fedByCreator' | 'other';
-export interface MapNode { id: string; share: number; group: Group; x: number; y: number; r: number }
+export interface MapNode { id: string; share: number; group: Group; x: number; y: number; r: number; label?: string }
 export interface HolderGraph { nodes: MapNode[]; edges: [string, string][]; findings: string[] }
 
 export const BOX = { w: 700, h: 380 };
@@ -8,7 +8,7 @@ export const BOX = { w: 700, h: 380 };
 const pct = (x: number) => (x > 0 && x < 0.0005 ? '<0.1%' : (Math.round(x * 1000) / 10).toString() + '%');
 
 export function holderGraph(
-  holders: { address: string; share: number }[],
+  holders: { address: string; share: number; label?: string }[],
   links: { firstBlockBuyers: string[]; fromCreator: string[]; poolShare: number; creator: string | null },
   depth: number,
 ): HolderGraph {
@@ -23,7 +23,7 @@ export function holderGraph(
     // start positions: clusters right-middle, creator-fed upper right, others spread on a spiral
     const t = i * 2.4, rr = 60 + i * 9;
     const base = group === 'cluster' ? [460, 250] : group === 'fedByCreator' ? [600, 110] : [400 + Math.cos(t) * rr * .9, 190 + Math.sin(t) * rr * .5];
-    nodes.push({ id: a, share: h.share, group, x: base[0] + Math.cos(t) * 8, y: base[1] + Math.sin(t) * 8, r: radius(h.share) });
+    nodes.push({ id: a, share: h.share, group, x: base[0] + Math.cos(t) * 8, y: base[1] + Math.sin(t) * 8, r: radius(h.share), ...(h.label ? { label: h.label } : {}) });
   });
   // relax overlaps and keep everything inside the box
   for (let it = 0; it < 220; it++) {

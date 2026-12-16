@@ -1,9 +1,10 @@
-import type { Launch, ScanReport } from '../lib/types';
+import type { ForcedHigh, Launch, ScanReport } from '../lib/types';
 
 export interface WsLaunch extends Launch {
   symbol: string;
   score: number | null;
   band: ScanReport['band'];
+  forcedHigh?: ForcedHigh | null;
   scanned: boolean;
   liquidityUsd?: number | null;
   quoteLiquidityUsd?: number | null;
@@ -18,7 +19,7 @@ export interface WsFreshness {
 export type WsEvent =
   | { type: 'hello'; freshness: WsFreshness | null; launches: WsLaunch[] }
   | { type: 'launch'; launch: WsLaunch }
-  | { type: 'scan'; address: string; report: ScanReport; score: number | null; band: ScanReport['band'] }
+  | { type: 'scan'; address: string; report: ScanReport; score: number | null; band: ScanReport['band']; forcedHigh?: ForcedHigh | null }
   | { type: 'head'; freshness: WsFreshness };
 
 type Listener = (ev: WsEvent) => void;
@@ -59,7 +60,7 @@ function connect() {
     } else if (ev.type === 'scan') {
       lastLaunches = lastLaunches.map((l) =>
         l.token.toLowerCase() === ev.address.toLowerCase()
-          ? { ...l, score: ev.score, band: ev.band, scanned: true }
+          ? { ...l, score: ev.score, band: ev.band, forcedHigh: ev.forcedHigh ?? ev.report?.forcedHigh ?? null, scanned: true }
           : l,
       );
     }

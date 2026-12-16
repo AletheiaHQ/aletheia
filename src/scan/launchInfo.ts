@@ -1,5 +1,5 @@
 // Where and by whom a token was launched, read from the pool `Initialize` log (docs/launchpads.md).
-import type { Launchpad } from '../lib/types';
+import type { Launchpad, PoolDescriptor } from '../lib/types';
 import { rpc, getLogs, FULL_RANGE } from '../chain/rpc';
 import { INITIALIZE_TOPIC, TRANSFER_TOPIC, POOL_MANAGERS, launchpadOfInit, type RpcLog } from '../chain/launchpads';
 import { pad32 } from '../lib/address';
@@ -33,6 +33,7 @@ export async function tokenOfLaunchTx(txHash: string): Promise<string | null> {
 export interface LaunchInfo {
   launchpad: Launchpad | null;
   createdBlock: number;
+  createdAtTs?: number | null;
   creator: string;
   pool: string;
   poolManager: string;
@@ -42,10 +43,12 @@ export interface LaunchInfo {
   hook: string | null;
   dynamicFee: boolean;
   initTick: number | null;
+  /** Any secondary pools found for this token across all watched PoolManagers (B1.2). */
+  otherPools: PoolDescriptor[];
 }
 
 /**
- * The first pool created for this token on a launchpad pool manager.
+ * The first pool created for this token on a launchpad pool manager, plus any secondary pools found.
  * Both currency slots are searched, because Ascend pairs tokens with other tokens.
  * null = no pool on these managers (the token was not launched through a known launchpad).
  */
@@ -62,15 +65,36 @@ export async function findLaunch(token: string): Promise<LaunchInfo | null> {
   const tx = await rpc<{ from: string }>('eth_getTransactionByHash', [first.transactionHash]);
   const currency0 = first.topics[2] ? '0x' + first.topics[2].slice(26).toLowerCase() : '0x0000000000000000000000000000000000000000';
   const currency1 = first.topics[3] ? '0x' + first.topics[3].slice(26).toLowerCase() : token.toLowerCase();
+  const launchKey = `${first.address.toLowerCase()}:${first.topics[1].toLowerCase()}`;
+  const seenOther = new Set<string>([launchKey]);
+  const otherPools: PoolDescriptor[] = [];
+  for (const l of logs) {
+    const pm = l.address.toLowerCase();
+    const pid = l.topics[1].toLowerCase();
+    const k = `${pm}:${pid}`;
+    if (seenOther.has(k)) continue;
+    seenOther.add(k);
+    otherPools.push({
+      poolId: pid,
+      poolManager: pm,
+      currency0: l.topics[2] ? '0x' + l.topics[2].slice(26).toLowerCase() : '0x0000000000000000000000000000000000000000',
+      currency1: l.topics[3] ? '0x' + l.topics[3].slice(26).toLowerCase() : token.toLowerCase(),
+      createdBlock: parseInt(l.blockNumber, 16),
+      hook: poolParams(l.data).hook,
+      initTxHash: l.transactionHash,
+    });
+  }
   return {
     launchpad: launchpadOfInit(first),
     createdBlock: parseInt(first.blockNumber, 16),
+    createdAtTs: first.blockTimestamp ? parseInt(first.blockTimestamp, 16) : null,
     creator: tx.from.toLowerCase(),
     pool: first.topics[1],
     poolManager: first.address.toLowerCase(),
     currency0,
     currency1,
     initTxHash: first.transactionHash,
+    otherPools,
     ...poolParams(first.data),
   };
 }

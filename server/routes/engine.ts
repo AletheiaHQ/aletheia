@@ -1,5 +1,6 @@
 import { isAddress, normalise } from '../../src/lib/address';
 import type { ScanReport } from '../../src/lib/types';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../engine/cache';
 import type { LaunchRow } from '../types';
 import { isOwnToken, json, type RouteCtx } from './context';
@@ -12,6 +13,7 @@ export const launchView = (l: LaunchRow, r: ScanReport | undefined) => ({
   ...l,
   score: r?.score ?? null,
   band: r?.band ?? null,
+  forcedHigh: r?.forcedHigh ?? null,
   scanned: !!r,
   liquidityUsd: r?.token?.twoSidedLiquidityUsd ?? r?.token?.quoteLiquidityUsd ?? null,
   quoteLiquidityUsd: r?.token?.quoteLiquidityUsd ?? null,
@@ -38,6 +40,7 @@ function recordUserVisit(ctx: RouteCtx, ip: string, report: ScanReport, nowMs: n
     band: report.band,
     launchpad: report.token.launchpad,
     source: 'user',
+    scoreVersion: report.scoreVersion ?? CURRENT_SCORE_VERSION,
     at: nowMs,
   }).catch(() => {});
 }

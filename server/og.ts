@@ -187,6 +187,7 @@ export function buildTokenOgSvg(report: ScanReport, domain = 'aletheiascan.xyz')
     : reasons.length === 1
       ? fitLabel('Mostly: ' + reasons[0], 68)
       : '';
+  const forcedHighLine = report.forcedHigh ? fitLabel('Forced HIGH: ' + report.forcedHigh.reason, 64) : '';
 
   // Score ring math (same geometry as renderCard.ts: cx=930, cy=286, r=136)
   const cx = 930;
@@ -237,7 +238,8 @@ export function buildTokenOgSvg(report: ScanReport, domain = 'aletheiascan.xyz')
   ${report.score !== null ? `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${accent}" stroke-width="10" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset}" transform="rotate(-90 ${cx} ${cy})"/>` : ''}
   <text x="${cx}" y="${cy + 28}" text-anchor="middle" fill="${accent}" font-family="Instrument Sans, sans-serif" font-size="100" font-weight="600">${escXml(scoreText)}</text>
   <text x="${cx}" y="${cy + 66}" text-anchor="middle" fill="${accent}" font-family="JetBrains Mono, monospace" font-size="15" font-weight="500" letter-spacing="0.1em">${escXml(bandText)}</text>
-  <text x="${cx}" y="${cy + r + 42}" text-anchor="middle" fill="#f3f2ee" fill-opacity="0.45" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500" letter-spacing="0.12em">0 SAFE · 100 DANGER</text>
+  ${forcedHighLine ? `<text x="${cx}" y="${cy + r + 28}" text-anchor="middle" fill="${COLOR.high}" font-family="Instrument Sans, sans-serif" font-size="13" font-weight="600">${escXml(forcedHighLine)}</text>` : ''}
+  <text x="${cx}" y="${cy + r + (forcedHighLine ? 52 : 42)}" text-anchor="middle" fill="#f3f2ee" fill-opacity="0.45" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500" letter-spacing="0.12em">0 SAFE · 100 DANGER</text>
 
   <!-- Footer -->
   <text x="80" y="572" fill="#f3f2ee" fill-opacity="0.56" font-family="Instrument Sans, sans-serif" font-size="17" font-weight="400">A signal, not a guarantee. Not financial advice.</text>

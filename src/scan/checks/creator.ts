@@ -8,7 +8,7 @@ import { pad32, fromWord, short } from '../../lib/address';
 import { tokenOfLaunchTx } from '../launchInfo';
 
 export interface PrevLaunch { token: string; liquidityUsd: number | null }
-export interface CreatorLaunchEntry { token: string; block: number; launchpad: Launchpad }
+export interface CreatorLaunchEntry { token: string; block: number; launchpad: Launchpad; timestamp?: number }
 export interface CreatorResult extends CheckResult {
   launchFarm?: boolean;
   launches24h?: number;
@@ -16,11 +16,14 @@ export interface CreatorResult extends CheckResult {
   checkedCount?: number;
   diedCount?: number;
   medianLifeMin?: number | null;
+  medianLifeChecked?: number;
 }
 
 const ALL_PADS: Launchpad[] = ['montra', 'eleos', 'ascend'];
 const ASCEND_DEADLINE_MS = 4_000;
 const ASCEND_MAX_LOGS = 5_000;
+const MEDIAN_LIFE_WINDOW = 8;
+const MEDIAN_LIFE_MIN_SAMPLE = 3;
 
 /** prev = earlier launches whose liquidity could be read; total = all earlier launches found (some may be unreadable). */
 export function scoreCreator(prev: PrevLaunch[] | null, total = prev?.length ?? 0): CreatorResult {
@@ -48,14 +51,24 @@ export function scoreCreatorOnChain(input: {
   fates: TokenFate[];
   totalEarlier: number;
   launches24h: number;
+  lifeWindow?: number;
 }): CreatorResult {
   const { fates, totalEarlier, launches24h } = input;
+  const lifeWindow = input.lifeWindow ?? MEDIAN_LIFE_WINDOW;
   const died = fates.filter((f) => f.outcome === 'died');
   const live = fates.filter((f) => f.outcome === 'live');
   const tooNew = fates.filter((f) => f.outcome === 'too_new');
   const checked = died.length + live.length;
-  const lives = died.map((f) => f.lifeMinutes).filter((x): x is number => x !== null && x > 0).sort((a, b) => a - b);
-  const medianLifeMin = lives.length ? lives[Math.floor(lives.length / 2)] : null;
+  // A5: always take median life strictly over the newest `lifeWindow` (8) earlier tokens,
+  // and omit it when fewer than 3 tokens have life data.
+  const lives = fates
+    .slice(0, lifeWindow)
+    .filter((f) => f.outcome === 'died')
+    .map((f) => f.lifeMinutes)
+    .filter((x): x is number => x !== null && x > 0)
+    .sort((a, b) => a - b);
+  const medianLifeChecked = lives.length;
+  const medianLifeMin = lives.length >= MEDIAN_LIFE_MIN_SAMPLE ? lives[Math.floor(lives.length / 2)] : null;
   const isFarm = launches24h >= CREATOR.launchFarm24h;
   const serial = totalEarlier >= CREATOR.serialLaunches;
 
@@ -65,7 +78,7 @@ export function scoreCreatorOnChain(input: {
     // M6: explicitly name the checked slice when totalEarlier exceeds the sampled newest N
     summaryBits.push(totalEarlier > fates.length ? `${died.length} of the newest ${fates.length} died` : `${died.length} died`);
   }
-  if (medianLifeMin !== null) summaryBits.push(`median life ${medianLifeMin} min`);
+  if (medianLifeMin !== null) summaryBits.push(`median life ${medianLifeMin} min (${medianLifeChecked} checked)`);
   const summaryLine = summaryBits.join(' · ');
 
   const evidence: string[] = [];
@@ -90,6 +103,7 @@ export function scoreCreatorOnChain(input: {
       checkedCount: fates.length,
       diedCount: died.length,
       medianLifeMin,
+      medianLifeChecked,
     };
   }
 
@@ -113,6 +127,7 @@ export function scoreCreatorOnChain(input: {
     checkedCount: fates.length,
     diedCount: died.length,
     medianLifeMin,
+    medianLifeChecked,
     ...(incomplete ? { incomplete: true } : {}),
   };
 }
@@ -127,7 +142,10 @@ async function launchesOnPad(pad: Launchpad, creator: string, self: string, limi
     const ti = lp.tokenIn.topic;
     const all = logs
       .filter((l) => l.address.toLowerCase() === lp.launcher && l.topics.length > ti)
-      .map((l) => ({ token: fromWord(l.topics[ti]), block: parseInt(l.blockNumber, 16), launchpad: pad }));
+      .map((l) => {
+        const ts = l.blockTimestamp ? parseInt(l.blockTimestamp, 16) : undefined;
+        return { token: fromWord(l.topics[ti]), block: parseInt(l.blockNumber, 16), launchpad: pad, ...(ts ? { timestamp: ts } : {}) };
+      });
     const blocks = all.map((x) => x.block);
     const others = all.filter((x) => x.token !== self);
     return { entries: others.slice(-limit), total: others.length, blocks };
@@ -145,7 +163,8 @@ async function launchesOnPad(pad: Launchpad, creator: string, self: string, limi
   const resolved = await Promise.all(
     mine.map(async (l) => {
       const t = await tokenOfLaunchTx(l.transactionHash).catch(() => null);
-      return t && t !== self ? { token: t, block: parseInt(l.blockNumber, 16), launchpad: pad } : null;
+      const ts = l.blockTimestamp ? parseInt(l.blockTimestamp, 16) : undefined;
+      return t && t !== self ? { token: t, block: parseInt(l.blockNumber, 16), launchpad: pad, ...(ts ? { timestamp: ts } : {}) } : null;
     }),
   );
   const entries = resolved.filter((x): x is CreatorLaunchEntry => x !== null);
@@ -223,11 +242,11 @@ export async function runCreator(token: TokenInfo): Promise<CreatorResult> {
         return headTs - ts <= 86_400;
       }).length;
 
-      const fates = await readCreatorTokenFates(launches, head, headTs, { budgetMs: 3_500, maxSwapChecks: 8 });
+      const fates = await readCreatorTokenFates(launches, head, headTs, { budgetMs: 6_000, maxSwapChecks: MEDIAN_LIFE_WINDOW });
       onChainFailedTokens = new Set(fates.filter((f) => f.outcome === 'unknown' && f.readFailed).map((f) => f.token.toLowerCase()));
       const resolvedCount = fates.filter((f) => f.outcome !== 'unknown').length;
       if (resolvedCount > 0 || launches24h >= CREATOR.launchFarm24h) {
-        onChainResult = scoreCreatorOnChain({ fates, totalEarlier, launches24h });
+        onChainResult = scoreCreatorOnChain({ fates, totalEarlier, launches24h, lifeWindow: MEDIAN_LIFE_WINDOW });
       }
     } catch {
       onChainBlockFailed = true;

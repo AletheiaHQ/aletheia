@@ -1,15 +1,17 @@
 // Everything a scan found, in a compact shape the AI can read before the first question (Ask Aletheia).
 // Built in the browser from the report, checked and turned into prompt text by the Worker.
-import { CHECK_IDS, type Band, type CheckId, type Level, type ScanReport } from './types';
+import { CHECK_IDS, type Band, type CheckId, type ForcedHigh, type Level, type ScanReport } from './types';
 import { SCORE } from '../scan/config';
 
 export interface AskFacts {
   token: { address: string; name: string; symbol: string; launchpad: string | null; createdBlock: number | null; creator: string | null };
   score: number | null;
   band: string | null;
+  forcedHigh?: ForcedHigh | null;
+  firstBlockBuyPct?: number | null;
   checks: { id: CheckId; level: Level; value: string; evidence: string[] }[];
   creatorMeta?: { totalEarlier: number; diedCount: number; checkedCount?: number; launches24h?: number; launchFarm?: boolean; medianLifeMin?: number | null };
-  holders?: { top: { address: string; pct: number }[]; poolPct: number | null; burnPct?: number | null; firstBlockBuyers: number; fromCreator: number };
+  holders?: { top: { address: string; pct: number; label?: string }[]; poolPct: number | null; burnPct?: number | null; firstBlockBuyers: number; fromCreator: number };
 }
 
 export const LIMITS = { evidence: 8, evidenceLen: 160, value: 120, top: 5 };
@@ -21,11 +23,13 @@ const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' 
 export function factsFrom(r: ScanReport): AskFacts | null {
   if (!r.token) return null;
   const t = r.token;
-  const h = r.checks.find((c) => c.id === 'holders') as (ScanReport['checks'][number] & { holders?: { address: string; share: number }[]; poolShare?: number; burnShare?: number; firstBlockBuyers?: string[]; fromCreator?: string[] }) | undefined;
+  const h = r.checks.find((c) => c.id === 'holders') as (ScanReport['checks'][number] & { holders?: { address: string; share: number; label?: string }[]; poolShare?: number; burnShare?: number; firstBlockBuyers?: string[]; fromCreator?: string[] }) | undefined;
   const cr = r.checks.find((c) => c.id === 'creator') as (ScanReport['checks'][number] & { totalEarlier?: number; diedCount?: number; checkedCount?: number; launches24h?: number; launchFarm?: boolean; medianLifeMin?: number | null }) | undefined;
   return {
     token: { address: t.address, name: cut(t.name, 40), symbol: cut(t.symbol, 32), launchpad: t.launchpad, createdBlock: t.createdBlock, creator: t.creator ?? null },
     score: r.score, band: r.band,
+    ...(r.forcedHigh ? { forcedHigh: r.forcedHigh } : {}),
+    ...(typeof r.firstBlockBuyPct === 'number' ? { firstBlockBuyPct: Math.round(r.firstBlockBuyPct * 100) / 100 } : {}),
     checks: CHECK_IDS.map((id) => {
       const c = r.checks.find((x) => x.id === id)!;
       return { id, level: c.level, value: cut(c.value, LIMITS.value), evidence: summaryFirst(c.evidence).slice(0, LIMITS.evidence).map((e) => cut(e, LIMITS.evidenceLen)) };
@@ -39,7 +43,7 @@ export function factsFrom(r: ScanReport): AskFacts | null {
       ...(cr.medianLifeMin !== undefined ? { medianLifeMin: cr.medianLifeMin } : {}),
     } } : {}),
     ...(h?.holders ? { holders: {
-      top: h.holders.slice(0, LIMITS.top).map((x) => ({ address: x.address, pct: Math.round(x.share * 10000) / 100 })),
+      top: h.holders.slice(0, LIMITS.top).map((x) => ({ address: x.address, pct: Math.round(x.share * 10000) / 100, ...(x.label ? { label: x.label } : {}) })),
       poolPct: typeof h.poolShare === 'number' ? Math.round(h.poolShare * 1000) / 10 : null,
       burnPct: typeof h.burnShare === 'number' && h.burnShare > 0 ? Math.round(h.burnShare * 1000) / 10 : null,
       firstBlockBuyers: h.firstBlockBuyers?.length ?? 0, fromCreator: h.fromCreator?.length ?? 0,
@@ -57,6 +61,12 @@ export function factsText(f: AskFacts): string {
   lines.push(`Launchpad: ${t.launchpad ? PAD[t.launchpad] ?? t.launchpad : 'not launched through Montra, Ascend or Eleos'}${t.createdBlock ? `, pool created at block ${t.createdBlock}` : ''}.`);
   if (t.creator) lines.push(`Creator wallet: ${t.creator}.`);
   lines.push(f.score === null ? 'Risk score: not enough data (fewer than 3 checks could be read).' : `Risk score: ${f.score} out of 100 (${f.band} risk). 0 is safest. Bands: 0-30 low, 31-60 caution, 61-100 high.`);
+  if (f.forcedHigh) {
+    lines.push(`Forced HIGH: ${f.forcedHigh.reason} (score floored at ${SCORE.forcedHighFloor}).`);
+  }
+  if (typeof f.firstBlockBuyPct === 'number') {
+    lines.push(`Launch-block net buying: ${f.firstBlockBuyPct}% of total supply bought in the launch block (net of sells).`);
+  }
   if (f.score !== null) {
     const known = f.checks.filter((c) => c.level !== 'unknown');
     if (known.length >= SCORE.minKnown) {
@@ -100,7 +110,7 @@ export function factsText(f: AskFacts): string {
   }
   if (f.holders) {
     const h = f.holders, me = t.creator?.toLowerCase();
-    if (h.top.length) lines.push(`Largest wallets: ${h.top.map((x, i) => `#${i + 1} ${x.address.slice(0, 6)}…${x.address.slice(-4)}${x.address.toLowerCase() === me ? ' (the creator)' : ''} ${x.pct === 0 ? 'under 0.01' : x.pct}%`).join(', ')} (share of the total supply, outside the pool).`);
+    if (h.top.length) lines.push(`Largest wallets: ${h.top.map((x, i) => `#${i + 1} ${x.label ? x.label : `${x.address.slice(0, 6)}…${x.address.slice(-4)}${x.address.toLowerCase() === me ? ' (the creator)' : ''}`} ${x.pct === 0 ? 'under 0.01' : x.pct}%`).join(', ')} (share of the total supply, outside the pool).`);
     if (h.poolPct !== null) lines.push(`The pool holds ${h.poolPct}% of the supply.`);
     if (h.burnPct != null && h.burnPct > 0) lines.push(`${h.burnPct}% of the supply sits in burn addresses.`);
     if (h.top.length && h.top[0].pct < 1 && h.poolPct !== null && h.poolPct > h.top[0].pct) {

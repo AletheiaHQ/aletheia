@@ -6,15 +6,36 @@ import { api } from '../api/client';
 import { engineWs, type WsLaunch } from '../api/ws';
 import { isAddress, normalise, short } from '../lib/address';
 import { usd } from '../scan/config';
-import type { Launch, ScanReport } from '../lib/types';
+import type { ForcedHigh, Launch, ScanReport } from '../lib/types';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 const BAND = { low: 'LOW', caution: 'CAUTION', high: 'HIGH' } as const;
+
+/** Short single-line forced HIGH label for Radar rows (V2); full reason goes into `title`. */
+export function radarForcedLabel(fh: ForcedHigh): string {
+  const m = /^(\d+(?:\.\d+)?)%\s+of\s+supply\s+bought\s+in\s+the\s+launch\s+block/i.exec(fh.reason);
+  if (m) return `${Math.round(Number(m[1]))}% bought at launch`;
+  return fh.reason;
+}
+
+/** Uniform right-aligned Radar chip markup so all rows share the same column geometry (V2). */
+export function formatRadarChip(
+  score: number | null | undefined,
+  band: ScanReport['band'] | undefined,
+  forcedHigh?: ForcedHigh | null,
+): string {
+  if (score === null || score === undefined || !band) {
+    return '<span class="rchip"><span class="bchip"><i></i>— · NO DATA</span></span>';
+  }
+  const title = forcedHigh ? ` title="Forced HIGH: ${esc(forcedHigh.reason)}"` : '';
+  const fhSub = forcedHigh ? `<small class="rfh">${esc(radarForcedLabel(forcedHigh))}</small>` : '';
+  return `<span class="rchip"${title}><span class="bchip ${band}"><i></i>${score} · ${BAND[band]}</span>${fhSub}</span>`;
+}
+
 const chip = (r: ScanReport | undefined) => {
-  if (!r) return '<span class="bchip wait"><i></i>SCANNING</span>';
-  if (r.error) return '<span class="bchip"><i></i>RETRY LATER</span>';
-  if (r.score === null || !r.band) return '<span class="bchip"><i></i>— · NO DATA</span>';
-  return `<span class="bchip ${r.band}"><i></i>${r.score} · ${BAND[r.band]}</span>`;
+  if (!r) return '<span class="rchip"><span class="bchip wait"><i></i>SCANNING</span></span>';
+  if (r.error) return '<span class="rchip"><span class="bchip"><i></i>RETRY LATER</span></span>';
+  return formatRadarChip(r.score, r.band, r.forcedHigh);
 };
 const RADAR_ROWS = 8;
 const FARM_KEY = 'aletheia.radar.hideFarms.v1';
@@ -40,7 +61,7 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
     const R = radar();
     const RW = createRadar(); // the wallet check gets its own queue
     const money = (v: number | null) => (v === null ? '—' : v < 1 ? '<$1' : usd(v));
-    let allRows: { l: Launch; sym: string; liq: string; wsScore?: number | null; wsBand?: ScanReport['band']; wsScanned?: boolean }[] = [];
+    let allRows: { l: Launch; sym: string; liq: string; wsScore?: number | null; wsBand?: ScanReport['band']; wsForcedHigh?: ForcedHigh | null; wsScanned?: boolean }[] = [];
     let hideFarms = readHideFarms();
     let updated = 0;
     let pausedText: string | null = null;
@@ -50,10 +71,9 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
       const cached = R.get(row.l.token);
       if (cached) return chip(cached);
       if (row.wsScanned) {
-        if (row.wsScore === null || row.wsScore === undefined || !row.wsBand) return '<span class="bchip"><i></i>— · NO DATA</span>';
-        return `<span class="bchip ${row.wsBand}"><i></i>${row.wsScore} · ${BAND[row.wsBand]}</span>`;
+        return formatRadarChip(row.wsScore, row.wsBand, row.wsForcedHigh);
       }
-      return '<span class="bchip wait"><i></i>SCANNING</span>';
+      return '<span class="rchip"><span class="bchip wait"><i></i>SCANNING</span></span>';
     };
 
     const visibleRows = () => (hideFarms ? allRows.filter((r) => !r.l.launchFarm) : allRows).slice(0, RADAR_ROWS);
@@ -114,6 +134,7 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
           liq: liqVal != null ? money(liqVal) : (prev?.liq ?? '—'),
           wsScore: l.scanned ? l.score : (prev?.wsScore ?? l.score),
           wsBand: l.scanned ? l.band : (prev?.wsBand ?? l.band),
+          wsForcedHigh: l.scanned ? (l.forcedHigh ?? null) : (prev?.wsForcedHigh ?? l.forcedHigh ?? null),
           wsScanned: l.scanned || prev?.wsScanned || false,
         });
       }
@@ -132,7 +153,7 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
         R.put(ev.address, ev.report);
         const liqVal = ev.report.token?.twoSidedLiquidityUsd ?? ev.report.token?.quoteLiquidityUsd ?? null;
         allRows = allRows.map((r) => (r.l.token.toLowerCase() === ev.address.toLowerCase()
-          ? { ...r, wsScore: ev.score, wsBand: ev.band, wsScanned: true, ...(liqVal != null ? { liq: money(liqVal) } : {}) }
+          ? { ...r, wsScore: ev.score, wsBand: ev.band, wsForcedHigh: ev.forcedHigh ?? ev.report?.forcedHigh ?? null, wsScanned: true, ...(liqVal != null ? { liq: money(liqVal) } : {}) }
           : r));
         updated = Date.now();
         paintRadar();

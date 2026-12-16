@@ -5,6 +5,7 @@ import { createReportCache } from '../../server/engine/cache';
 import { loadConfig } from '../../server/types';
 import type { AiClient } from '../../server/ai';
 import type { ScanReport } from '../../src/lib/types';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 
 const ADDR = '0x' + 'a'.repeat(40);
 const OWN_CHECKSUM = '0xAbCdEf0123456789aBcDeF0123456789AbCdEf01';
@@ -23,6 +24,7 @@ function sampleReport(address = ADDR, score = 72): ScanReport {
       { id: 'socials', level: 'high', value: 'no socials listed', evidence: ['None'] },
     ],
     scannedAt: new Date().toISOString(),
+    scoreVersion: CURRENT_SCORE_VERSION,
     durationMs: 250,
   };
 }
@@ -160,7 +162,7 @@ describe('server routes security & contracts', () => {
 
   it('rewrites OG tags on /scan/:address safely and returns 503 on /health when configured DB fails ping', async () => {
     const ctx = makeCtx();
-    await ctx.store.logScan({ address: ADDR, symbol: 'A&$<1>', score: 72, band: 'high', at: Date.now(), source: 'auto' });
+    await ctx.store.logScan({ address: ADDR, symbol: 'A&$<1>', score: 72, band: 'high', at: Date.now(), source: 'auto', scoreVersion: CURRENT_SCORE_VERSION });
     const page = await dispatchRoute(new Request(`https://aletheia.test/scan/${ADDR}`), ctx);
     const text = await page!.text();
     expect(text).toContain('$A&amp;$&lt;1&gt; · 72 HIGH RISK · Aletheia');

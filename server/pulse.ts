@@ -63,6 +63,8 @@ export interface BuildPulseOpts {
   exactLastHour?: number;
   /** Epoch seconds when creator_hour_counts tracking began (`null` if not yet started; `undefined` preserves legacy callers). */
   creatorHoursSince?: number | null;
+  /** When set (B1.4), include only scans matching this scoreVersion in split, cleanest, and band breakdowns. */
+  scoreVersion?: number;
 }
 
 export function buildPulse(
@@ -76,6 +78,7 @@ export function buildPulse(
 ): PulseData {
   const exactLastHour = typeof exactOrOpts === 'number' ? exactOrOpts : exactOrOpts?.exactLastHour;
   const creatorHoursSince = typeof exactOrOpts === 'object' ? exactOrOpts?.creatorHoursSince : undefined;
+  const filterVersion = typeof exactOrOpts === 'object' ? exactOrOpts?.scoreVersion : undefined;
   const thisHour = Math.floor(nowSec / HOUR) * HOUR;
   const first = thisHour - 23 * HOUR;
   const hours = Array.from({ length: 24 }, (_, i) => ({ hour: first + i * HOUR, launches: 0, low: 0, caution: 0, high: 0 }));
@@ -91,6 +94,7 @@ export function buildPulse(
   const seen = new Set<string>();
   const latest: PulseScan[] = [];
   for (const s of [...scans].sort((a, b) => b.at - a.at)) {
+    if (filterVersion !== undefined && s.scoreVersion !== filterVersion) continue;
     if (!seen.has(s.address) && s.at / 1000 >= first) {
       seen.add(s.address);
       latest.push(s);

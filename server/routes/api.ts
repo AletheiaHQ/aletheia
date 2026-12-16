@@ -1,5 +1,6 @@
 import { factsFrom, factsText, type AskFacts } from '../../src/lib/askFacts';
 import { isAddress, normalise } from '../../src/lib/address';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { reportContentHash } from '../../src/scan/score';
 import { isReportComplete } from '../engine/cache';
 import { renderTokenOgPng } from '../og';
@@ -89,7 +90,7 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
       const [scansToday, autoScansToday, recent] = await Promise.all([
         ctx.store.scansSince(midnight.getTime()),
         ctx.store.autoScansSince ? ctx.store.autoScansSince(midnight.getTime()) : Promise.resolve(0),
-        ctx.store.recent(8),
+        ctx.store.recent(8, CURRENT_SCORE_VERSION),
       ]);
       return json({ scansToday, autoScansToday, recent }, 200, { 'cache-control': 'public, max-age=30' });
     } catch {
@@ -156,8 +157,8 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
       desc = 'On-chain facts for the Aletheia token. Aletheia never scores its own token.';
     } else {
       const liveRep = ctx.cache.last(addr);
-      const completeRep = liveRep && liveRep.token && isReportComplete(liveRep) ? liveRep : null;
-      const stored = await ctx.store.lastScan(addr).catch(() => null);
+      const completeRep = liveRep && liveRep.token && isReportComplete(liveRep) && liveRep.scoreVersion === CURRENT_SCORE_VERSION ? liveRep : null;
+      const stored = await ctx.store.lastScan(addr, CURRENT_SCORE_VERSION).catch(() => null);
       const last = stored ?? (completeRep ? { symbol: completeRep.token!.symbol, score: completeRep.score, band: completeRep.band } : null);
       const hasScore = last && last.score !== null && last.band;
       title = hasScore ? `$${last.symbol} · ${last.score} ${BAND[last.band!]} · Aletheia` : 'Scan this token on Aletheia';

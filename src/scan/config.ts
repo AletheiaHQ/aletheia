@@ -27,11 +27,18 @@ export const HOLDERS = {
   roundTripMinWallets: 5,
 };
 export const LIQUIDITY = { lowUsd: 5000, highUsd: 1000 };
+/** Scoring schema version stored in `scans.score_version` so pre-B1 (null) and current scores never mix (B1.4). */
+export const CURRENT_SCORE_VERSION = 1;
+
 export const SCORE = {
   weights: { creator: 0.25, holders: 0.20, liquidity: 0.15, contract: 0.15, socials: 0.05 },
   points: { low: 10, caution: 50, high: 90 },
   bands: { low: 30, caution: 60 }, // 0-30 low, 31-60 caution, 61-100 high
   minKnown: 3,
+  /** Forced HIGH override floor (B1.3), launch-block net buy threshold % (B1.1), and age window in days (V3). */
+  forcedHighFloor: 65,
+  firstBlockForcedHighPct: 50,
+  firstBlockForcedHighMaxAgeDays: 7,
   /** Deterministic floors so critical rug vectors cannot hide behind a low weighted average. */
   floors: {
     contractHigh: 65,

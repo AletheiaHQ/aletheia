@@ -181,7 +181,8 @@ const hex = (n: number) => '0x' + n.toString(16);
 export const blockNumber = async (): Promise<number> => parseInt(await rpc<string>('eth_blockNumber', []), 16);
 export const getCode = (addr: string): Promise<string> => rpc<string>('eth_getCode', [addr, 'latest']);
 export const getStorageAt = (addr: string, slot: string): Promise<string> => rpc<string>('eth_getStorageAt', [addr, slot, 'latest']);
-export const ethCall = (to: string, data: string): Promise<string> => rpc<string>('eth_call', [{ to, data }, 'latest']);
+export const ethCall = (to: string, data: string, block: string | number = 'latest'): Promise<string> =>
+  rpc<string>('eth_call', [{ to, data }, typeof block === 'number' ? hex(block) : block]);
 
 /** Errors that mean "ask for a smaller block range". The RPC caps answers at 10,000 logs (-32005). */
 const isRangeError = (e: unknown): boolean =>

@@ -56,7 +56,7 @@ export function createMemoryStore(): AppStore {
       return true;
     },
     async logScan(row) {
-      scans.push({ ...row, source: row.source ?? 'user' });
+      scans.push({ ...row, source: row.source ?? 'user', scoreVersion: row.scoreVersion ?? null });
       if (scans.length > 20_000) scans.splice(0, scans.length - 10_000);
     },
     async scansSince(at) {
@@ -65,10 +65,12 @@ export function createMemoryStore(): AppStore {
     async autoScansSince(at) {
       return scans.filter((s) => s.source === 'auto' && s.at >= at).length;
     },
-    async recent(n) {
+    async recent(n, scoreVersion) {
       const seen = new Set<string>();
       const out: ScanRow[] = [];
-      for (const s of [...scans].filter((x) => x.source === 'user' && x.score !== null).sort((a, b) => b.at - a.at)) {
+      for (const s of [...scans]
+        .filter((x) => x.source === 'user' && x.score !== null && (scoreVersion === undefined || x.scoreVersion === scoreVersion))
+        .sort((a, b) => b.at - a.at)) {
         const k = s.address.toLowerCase();
         if (seen.has(k)) continue;
         seen.add(k);
@@ -77,10 +79,11 @@ export function createMemoryStore(): AppStore {
       }
       return out;
     },
-    async lastScan(address) {
+    async lastScan(address, scoreVersion) {
       const a = address.toLowerCase();
       for (let i = scans.length - 1; i >= 0; i--) {
-        if (scans[i].address.toLowerCase() === a) return scans[i];
+        const s = scans[i];
+        if (s.address.toLowerCase() === a && (scoreVersion === undefined || s.scoreVersion === scoreVersion)) return s;
       }
       return null;
     },
@@ -129,9 +132,9 @@ export function createMemoryStore(): AppStore {
     async counts(sinceHour) {
       return [...launchCounts.values()].filter((c) => c.hour >= sinceHour);
     },
-    async pulseScansSince(at): Promise<PulseScan[]> {
+    async pulseScansSince(at, scoreVersion): Promise<PulseScan[]> {
       return [...scans]
-        .filter((s) => s.at >= at)
+        .filter((s) => s.at >= at && (scoreVersion === undefined || s.scoreVersion === scoreVersion))
         .sort((a, b) => b.at - a.at)
         .slice(0, 5000)
         .map((s) => ({
@@ -140,6 +143,7 @@ export function createMemoryStore(): AppStore {
           score: s.score,
           band: s.band,
           launchpad: s.launchpad ?? null,
+          scoreVersion: s.scoreVersion ?? null,
           at: s.at,
         }));
     },

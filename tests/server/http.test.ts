@@ -8,6 +8,7 @@ import { createUnifiedServer, extractClientIp } from '../../server/http';
 import { createMemoryStore } from '../../server/db/memoryStore';
 import { createReportCache } from '../../server/engine/cache';
 import { loadConfig } from '../../server/types';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 
 let cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -39,7 +40,7 @@ describe('createUnifiedServer', () => {
     const store = createMemoryStore();
     const cache = createReportCache();
     const addr = '0x' + '5'.repeat(40);
-    await store.logScan({ address: addr, symbol: 'LIVE', score: 18, band: 'low', at: Date.now(), source: 'auto' });
+    await store.logScan({ address: addr, symbol: 'LIVE', score: 18, band: 'low', at: Date.now(), source: 'auto', scoreVersion: CURRENT_SCORE_VERSION });
 
     const srv = createUnifiedServer({
       distDir: tmpDir,

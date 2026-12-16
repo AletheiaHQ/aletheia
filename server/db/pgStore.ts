@@ -79,8 +79,8 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
     },
     async logScan(row) {
       await pool.query(
-        'INSERT INTO scans (address, symbol, score, band, launchpad, source, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-        [row.address, row.symbol, row.score, row.band, row.launchpad ?? null, row.source ?? 'user', row.at],
+        'INSERT INTO scans (address, symbol, score, band, launchpad, source, score_version, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [row.address, row.symbol, row.score, row.band, row.launchpad ?? null, row.source ?? 'user', row.scoreVersion ?? null, row.at],
       );
     },
     async scansSince(at) {
@@ -97,22 +97,24 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       );
       return Number(r.rows[0]?.n ?? 0);
     },
-    async recent(n) {
-      // B11 + S7: bound to recent 30 days using scans_source_created index, deduplicate by address, skip null scores
+    async recent(n, scoreVersion) {
+      // B11 + S7 + B1.4: bound to recent 30 days, deduplicate by address, skip null scores, filter score_version when supplied
       const cutoff = Date.now() - 30 * 86_400 * 1000;
-      const r = await pool.query<{ address: string; symbol: string; score: number | null; band: string | null; at: string | number }>(
-        "SELECT address, symbol, score, band, at FROM (SELECT DISTINCT ON (address) address, symbol, score, band, created_at AS at FROM scans WHERE source = 'user' AND score IS NOT NULL AND created_at >= $1 ORDER BY address, created_at DESC) sub ORDER BY at DESC LIMIT $2",
-        [cutoff, n],
-      );
-      return r.rows.map((x) => ({ address: x.address, symbol: x.symbol, score: x.score, band: x.band, at: Number(x.at) }));
+      const sql = scoreVersion !== undefined
+        ? "SELECT address, symbol, score, band, score_version, at FROM (SELECT DISTINCT ON (address) address, symbol, score, band, score_version, created_at AS at FROM scans WHERE source = 'user' AND score IS NOT NULL AND score_version = $3 AND created_at >= $1 ORDER BY address, created_at DESC) sub ORDER BY at DESC LIMIT $2"
+        : "SELECT address, symbol, score, band, score_version, at FROM (SELECT DISTINCT ON (address) address, symbol, score, band, score_version, created_at AS at FROM scans WHERE source = 'user' AND score IS NOT NULL AND created_at >= $1 ORDER BY address, created_at DESC) sub ORDER BY at DESC LIMIT $2";
+      const params = scoreVersion !== undefined ? [cutoff, n, scoreVersion] : [cutoff, n];
+      const r = await pool.query<{ address: string; symbol: string; score: number | null; band: string | null; score_version: number | null; at: string | number }>(sql, params);
+      return r.rows.map((x) => ({ address: x.address, symbol: x.symbol, score: x.score, band: x.band, scoreVersion: x.score_version ?? null, at: Number(x.at) }));
     },
-    async lastScan(address) {
-      const r = await pool.query<{ address: string; symbol: string; score: number | null; band: string | null; at: string | number }>(
-        'SELECT address, symbol, score, band, created_at AS at FROM scans WHERE address = $1 ORDER BY created_at DESC LIMIT 1',
-        [address.toLowerCase()],
-      );
+    async lastScan(address, scoreVersion) {
+      const sql = scoreVersion !== undefined
+        ? 'SELECT address, symbol, score, band, score_version, created_at AS at FROM scans WHERE address = $1 AND score_version = $2 ORDER BY created_at DESC LIMIT 1'
+        : 'SELECT address, symbol, score, band, score_version, created_at AS at FROM scans WHERE address = $1 ORDER BY created_at DESC LIMIT 1';
+      const params = scoreVersion !== undefined ? [address.toLowerCase(), scoreVersion] : [address.toLowerCase()];
+      const r = await pool.query<{ address: string; symbol: string; score: number | null; band: string | null; score_version: number | null; at: string | number }>(sql, params);
       const x = r.rows[0];
-      return x ? { address: x.address, symbol: x.symbol, score: x.score, band: x.band, at: Number(x.at) } : null;
+      return x ? { address: x.address, symbol: x.symbol, score: x.score, band: x.band, scoreVersion: x.score_version ?? null, at: Number(x.at) } : null;
     },
     async ping() {
       try { await pool.query('SELECT 1'); return true; } catch { return false; }
@@ -197,12 +199,13 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       );
       return r.rows.map((x) => ({ hour: Number(x.hour), launchpad: x.launchpad, n: Number(x.n) }));
     },
-    async pulseScansSince(at): Promise<PulseScan[]> {
-      const r = await pool.query<{ address: string; symbol: string; score: number | null; band: string | null; launchpad: string | null; at: string | number }>(
-        'SELECT address, symbol, score, band, launchpad, created_at AS at FROM scans WHERE created_at >= $1 ORDER BY created_at DESC LIMIT 5000',
-        [at],
-      );
-      return r.rows.map((x) => ({ address: x.address, symbol: x.symbol, score: x.score, band: x.band, launchpad: x.launchpad, at: Number(x.at) }));
+    async pulseScansSince(at, scoreVersion): Promise<PulseScan[]> {
+      const sql = scoreVersion !== undefined
+        ? 'SELECT address, symbol, score, band, launchpad, score_version, created_at AS at FROM scans WHERE created_at >= $1 AND score_version = $2 ORDER BY created_at DESC LIMIT 5000'
+        : 'SELECT address, symbol, score, band, launchpad, score_version, created_at AS at FROM scans WHERE created_at >= $1 ORDER BY created_at DESC LIMIT 5000';
+      const params = scoreVersion !== undefined ? [at, scoreVersion] : [at];
+      const r = await pool.query<{ address: string; symbol: string; score: number | null; band: string | null; launchpad: string | null; score_version: number | null; at: string | number }>(sql, params);
+      return r.rows.map((x) => ({ address: x.address, symbol: x.symbol, score: x.score, band: x.band, launchpad: x.launchpad, scoreVersion: x.score_version ?? null, at: Number(x.at) }));
     },
     async busiest(day) {
       const r = await pool.query<{ creator: string; launchpad: CreatorRow['launchpad']; last_token: string; n: number }>(

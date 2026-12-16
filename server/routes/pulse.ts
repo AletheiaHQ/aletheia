@@ -1,3 +1,4 @@
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { buildPulse, FARM_THRESHOLD_24H } from '../pulse';
 import { json, type RouteCtx } from './context';
 
@@ -24,7 +25,7 @@ export async function handlePulse(method: string, path: string, ctx: RouteCtx): 
     // M7 #2 / R4: compute farm launches over the exact same 24h rolling hour window and check creator_hours_since coverage
     const [counts, scans, busiest, since, creatorHoursSince, farmLaunches] = await Promise.all([
       ctx.store.counts(nowSec - 25 * 3600),
-      ctx.store.pulseScansSince((nowSec - 24 * 3600) * 1000),
+      ctx.store.pulseScansSince((nowSec - 24 * 3600) * 1000, CURRENT_SCORE_VERSION),
       ctx.store.busiest(today),
       ctx.store.getState('since'),
       ctx.store.getState('creator_hours_since'),
@@ -34,7 +35,7 @@ export async function handlePulse(method: string, path: string, ctx: RouteCtx): 
           ? ctx.store.farmLaunchesOnDay(today, FARM_THRESHOLD_24H)
           : Promise.resolve(0),
     ]);
-    const data = buildPulse(counts, scans, busiest, since, nowSec, farmLaunches, { creatorHoursSince });
+    const data = buildPulse(counts, scans, busiest, since, nowSec, farmLaunches, { creatorHoursSince, scoreVersion: CURRENT_SCORE_VERSION });
     const body = JSON.stringify(data);
     cachedPulse = { at: nowMs, body };
     return new Response(body, {

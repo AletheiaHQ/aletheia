@@ -1,9 +1,11 @@
 // Runs the checks for one address and builds the report.
-import { CHECK_IDS, type CheckId, type CheckResult, type ScanReport, type TokenInfo } from '../lib/types';
+import { CHECK_IDS, type CheckId, type CheckResult, type ForcedHigh, type ScanReport, type TokenInfo } from '../lib/types';
 import { getCode, ethCall, blockNumber, RpcError } from '../chain/rpc';
 import { dexPairs, type DexPair } from '../chain/dex';
 import { readOnChainMarket, type OnChainMarket } from '../chain/poolState';
 import { findLaunch } from './launchInfo';
+import { readFirstBlockBuy, isFirstBlockForcedHigh, isWithinForcedHighAge, formatFirstBlockPct } from './firstBlock';
+import { CURRENT_SCORE_VERSION, SCORE } from './config';
 import { runCreator } from './checks/creator';
 import { runHolders } from './checks/holders';
 import { runLiquidity } from './checks/liquidity';
@@ -63,7 +65,7 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
   // the launch lookup, head block, and DexScreener start at once alongside reading the token
   const settled: { market: OnChainMarket | null; readAtBlock: number | null } = { market: null, readAtBlock: null };
   const launchP = findLaunch(addr).catch(() => null);
-  void blockNumber().then((n) => { settled.readAtBlock = n; }, () => {});
+  const headP = blockNumber().then((n) => { settled.readAtBlock = n; return n; }, () => null);
   const pairs: Promise<DexPair[]> = dexPairs(addr);
   pairs.catch(() => {});
   let meta: { token: TokenInfo; supply: bigint; decimals: number } | null;
@@ -75,6 +77,7 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
     Object.assign(token, {
       launchpad: launch.launchpad,
       createdBlock: launch.createdBlock,
+      createdAtTs: launch.createdAtTs ?? null,
       creator: launch.creator,
       hook: launch.hook,
       dynamicFee: launch.dynamicFee,
@@ -84,6 +87,7 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
       currency1: launch.currency1,
       initTick: launch.initTick,
       initTxHash: launch.initTxHash,
+      otherPools: launch.otherPools ?? [],
     });
   }
 
@@ -100,6 +104,8 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
     : Promise.resolve(null);
   onChainMarketP.then((m) => { settled.market = m; }, () => {});
 
+  const firstBlockP = readFirstBlockBuy(token, supply, { headBlock: headP });
+
   const runners: Record<CheckId, () => Promise<CheckResult>> = {
     creator: () => runCreator(token),
     holders: () => runHolders(token, { pairs, onChainMarket: onChainMarketP }),
@@ -111,12 +117,15 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
   // The 15 s budget covers the whole scan, including the token and launch lookups above.
   const remaining = Math.max(1000, SCAN_TIMEOUT_MS - (Date.now() - t0));
   const deadline = new Promise<'timeout'>((res) => { timer = setTimeout(() => res('timeout'), remaining); });
-  const results = await Promise.all(CHECK_IDS.map(async (id) => {
-    const r = await Promise.race([runners[id]().catch((): CheckResult => ({ id, level: 'unknown', value: 'check failed', evidence: [], incomplete: true })), deadline]);
-    const c: CheckResult = r === 'timeout' ? { id, level: 'unknown', value: 'timed out', evidence: [], incomplete: true } : r;
-    opts.onCheck?.(c);
-    return c;
-  }));
+  const [results, fbRes] = await Promise.all([
+    Promise.all(CHECK_IDS.map(async (id) => {
+      const r = await Promise.race([runners[id]().catch((): CheckResult => ({ id, level: 'unknown', value: 'check failed', evidence: [], incomplete: true })), deadline]);
+      const c: CheckResult = r === 'timeout' ? { id, level: 'unknown', value: 'timed out', evidence: [], incomplete: true } : r;
+      opts.onCheck?.(c);
+      return c;
+    })),
+    Promise.race([firstBlockP, deadline]),
+  ]);
   clearTimeout(timer);
 
   if (settled.market) {
@@ -125,13 +134,50 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
     token.quoteLiquidityUsd = settled.market.quoteLiquidityUsd;
     token.twoSidedLiquidityUsd = settled.market.twoSidedLiquidityUsd;
   }
+
+  // B1.1 + V1 + V3: Merge launch-block net buy check (incomplete on read failure/timeout, NEVER 0%; forces HIGH only within 7 days or unknown age)
+  const fb = fbRes === 'timeout' ? { pct: null, netTokens: null, swapCount: 0, ageSec: null, incomplete: true } : fbRes;
+  const firstBlockIncomplete = fb.incomplete === true;
+  const firstBlockBuyPct = firstBlockIncomplete ? null : fb.pct;
+  let forcedHigh: ForcedHigh | null = null;
+  const holdersCheck = results.find((c) => c.id === 'holders');
+  if (firstBlockIncomplete) {
+    if (holdersCheck) {
+      holdersCheck.incomplete = true;
+      holdersCheck.evidence = [...holdersCheck.evidence, 'Launch-block swaps or launch supply could not be read; first-block buying check is incomplete.'];
+    }
+  } else if (isFirstBlockForcedHigh(firstBlockBuyPct)) {
+    const pctText = formatFirstBlockPct(firstBlockBuyPct!);
+    if (isWithinForcedHighAge(fb.ageSec)) {
+      forcedHigh = {
+        code: 'first_block_snipe',
+        reason: `${pctText}% of supply bought in the launch block`,
+      };
+      if (holdersCheck) {
+        holdersCheck.evidence = [`${pctText}% of supply bought in the launch block (net of sells).`, ...holdersCheck.evidence];
+      }
+    } else {
+      const daysAgo = Math.max(SCORE.firstBlockForcedHighMaxAgeDays, Math.floor((fb.ageSec ?? 0) / 86_400));
+      if (holdersCheck) {
+        holdersCheck.evidence = [
+          `${pctText}% of supply was bought in the launch block, ${daysAgo} ${daysAgo === 1 ? 'day' : 'days'} ago.`,
+          ...holdersCheck.evidence,
+        ];
+      }
+    }
+  }
+
   const readAtBlock = settled.readAtBlock;
-  const scored = score(results);
+  const scored = score(results, { forcedHigh });
   const why = whyScore(results);
   const out: ScanReport = {
     token,
     checks: results,
     ...scored,
+    forcedHigh,
+    firstBlockBuyPct,
+    ...(firstBlockIncomplete ? { firstBlockIncomplete: true } : {}),
+    scoreVersion: CURRENT_SCORE_VERSION,
     why,
     readAtBlock,
     scannedAt: new Date().toISOString(),

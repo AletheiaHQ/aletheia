@@ -2,12 +2,35 @@ import type { CheckResult, TokenInfo } from '../../lib/types';
 import { HOLDERS, usd } from '../config';
 import { getLogs, getLogsBackward, ethCall, blockNumber, type Deadline } from '../../chain/rpc';
 import { balancesOf } from '../../chain/multicall';
-import { TRANSFER_TOPIC, NON_HOLDER_ADDRESSES, BURN_ADDRESSES, LAUNCHPADS } from '../../chain/launchpads';
-import { fromWord } from '../../lib/address';
+import { TRANSFER_TOPIC, BURN_ADDRESSES, LAUNCHPADS } from '../../chain/launchpads';
+import { fromWord, short } from '../../lib/address';
 import type { DexPair } from '../../chain/dex';
 import type { OnChainMarket } from '../../chain/poolState';
+import { readSecondaryPools, type SecondaryPoolHolding } from '../otherPools';
 
 const BURN_SET = new Set(BURN_ADDRESSES.map((a) => a.toLowerCase()));
+
+/**
+ * B1.2: Only the manager of the token's OWN launch pool (plus its hook/launcher and burn addresses)
+ * counts as "the pool" / non-holder. Other PoolManagers are NOT excluded so hidden bags parked in
+ * a second pool on another manager (e.g. Eleos token parked in Shared PM) remain visible.
+ */
+export function launchPoolExclusions(token: TokenInfo): string[] {
+  const out = new Set<string>(BURN_ADDRESSES.map((a) => a.toLowerCase()));
+  if (token.poolManager && /^0x[0-9a-f]{40}$/i.test(token.poolManager)) {
+    out.add(token.poolManager.toLowerCase());
+  }
+  if (token.hook && /^0x[0-9a-f]{40}$/i.test(token.hook)) {
+    out.add(token.hook.toLowerCase());
+  }
+  if (token.launchpad) {
+    const lp = LAUNCHPADS[token.launchpad];
+    if (!token.poolManager || !/^0x[0-9a-f]{40}$/i.test(token.poolManager)) out.add(lp.poolManager.toLowerCase());
+    out.add(lp.hook.toLowerCase());
+    out.add(lp.launcher.toLowerCase());
+  }
+  return [...out];
+}
 
 export interface Transfer { from: string; to: string; value: bigint; block: number }
 export interface MarketContext {
@@ -16,13 +39,13 @@ export interface MarketContext {
   quoteLiquidityUsd?: number | null;
 }
 export interface HoldersResult extends CheckResult {
-  /** wallets sorted by share, largest first (non-holders left out) */
-  holders?: { address: string; share: number }[];
+  /** wallets sorted by share, largest first (non-holders left out; secondary-pool unknown owners carry `label`) */
+  holders?: { address: string; share: number; label?: string }[];
   /** wallets that received tokens in the creation block (excluding non-holders) */
   firstBlockBuyers?: string[];
   /** wallets that received tokens straight from the creator */
   fromCreator?: string[];
-  /** share held by the pool (excluded non-burn contracts), 0..1 */
+  /** share held by the launch pool (excluded non-burn contracts), 0..1 */
   poolShare?: number;
   /** share sitting in standard burn addresses (0x0, 0x...0001, 0x...dead), 0..1 */
   burnShare?: number;
@@ -71,11 +94,19 @@ export function scoreHolders(input: {
   sampled?: number;
   market?: MarketContext;
   totalTransfers?: number;
+  secondaryPools?: SecondaryPoolHolding[];
+  secondaryPoolManagers?: string[];
+  secondaryIncomplete?: boolean;
 }): HoldersResult {
   if (input.truncated && !input.balances) return { id: 'holders', level: 'unknown', value: 'too many transfers to read in time', evidence: [], incomplete: true };
   if (input.supply <= 0n) return { id: 'holders', level: 'unknown', value: 'supply unreadable', evidence: [], incomplete: true };
   const ex = new Set(input.exclude.map((a) => a.toLowerCase()));
+  const secondaryPms = new Set([
+    ...(input.secondaryPools ?? []).map((sp) => sp.poolManager.toLowerCase()),
+    ...(input.secondaryPoolManagers ?? []).map((a) => a.toLowerCase()),
+  ]);
   const bal = new Map<string, bigint>();
+  const holderLabels = new Map<string, string>();
   const firstBlock = new Set<string>(), fromCreator = new Set<string>();
   const creator = input.creator?.toLowerCase();
   for (const t of input.transfers) {
@@ -84,15 +115,66 @@ export function scoreHolders(input: {
       bal.set(from, (bal.get(from) ?? 0n) - t.value);
       bal.set(to, (bal.get(to) ?? 0n) + t.value);
     }
-    if (t.block === input.createdBlock && !ex.has(to) && to !== creator) firstBlock.add(to);
-    if (creator && from === creator && !ex.has(to)) fromCreator.add(to);
+    if (t.block === input.createdBlock && !ex.has(to) && !secondaryPms.has(to) && to !== creator) firstBlock.add(to);
+    if (creator && from === creator && !ex.has(to) && !secondaryPms.has(to)) fromCreator.add(to);
   }
   if (input.balances) for (const [a, v] of input.balances) bal.set(a.toLowerCase(), v);
   const share = (v: bigint) => Number((v * 1_000_000n) / input.supply) / 1_000_000;
+
+  // B1.2: Reattribute tokens parked in any secondary pool (on the SAME manager or ANOTHER manager)
+  // out of that PoolManager's balance and onto the resolved LP wallet (or a single unknown-owner holder).
+  const secondaryEvidence: string[] = [];
+  for (const sp of input.secondaryPools ?? []) {
+    if (sp.tokens <= 0n || share(sp.tokens) < 0.0001) continue;
+    const pm = sp.poolManager.toLowerCase();
+    const curPmBal = bal.get(pm) ?? 0n;
+    let moved = sp.tokens;
+    if (curPmBal > 0n) {
+      const deduct = sp.tokens > curPmBal ? curPmBal : sp.tokens;
+      let rem = curPmBal - deduct;
+      // Absorb tiny (<0.01% supply) float64/v4 rounding residual on a non-launch PoolManager so it never becomes a phantom holder.
+      if (!ex.has(pm) && rem > 0n && share(rem) < 0.0001) {
+        moved += rem;
+        rem = 0n;
+      }
+      bal.set(pm, rem);
+    }
+    const spShare = share(moved);
+    const spPct = Math.round(spShare * 100);
+    const spPctText = spPct === 0 ? '<1' : String(spPct);
+    if (sp.owner) {
+      const owner = sp.owner.toLowerCase();
+      bal.set(owner, (bal.get(owner) ?? 0n) + moved);
+      if (creator && owner === creator) {
+        secondaryEvidence.push(`${spPctText}% of supply sits in a second pool opened by the creator.`);
+      } else {
+        secondaryEvidence.push(`${spPctText}% of supply sits in a second pool held by ${short(owner)}.`);
+      }
+    } else {
+      const syntheticKey = `second-pool:${sp.poolId.slice(0, 10)}`;
+      bal.set(syntheticKey, (bal.get(syntheticKey) ?? 0n) + moved);
+      holderLabels.set(syntheticKey, 'held in a second pool, owner unknown');
+      secondaryEvidence.push(`${spPctText}% of supply sits in a second pool (held in a second pool, owner unknown).`);
+    }
+  }
+  // Clear sub-0.01% v4 rounding dust (e.g. 1 wei left in Shared PM after LP removal) on known secondary PoolManagers.
+  // Any meaningful unattributed balance (>=0.01% of supply) on another PoolManager remains visible as a holder.
+  for (const pm of secondaryPms) {
+    if (ex.has(pm)) continue;
+    const rem = bal.get(pm) ?? 0n;
+    if (rem > 0n && share(rem) < 0.0001) bal.set(pm, 0n);
+  }
+  if (input.secondaryIncomplete) {
+    secondaryEvidence.push('Could not read all secondary pools for this token.');
+  }
+
   const holders = [...bal.entries()]
     .filter(([a, v]) => v > 0n && !ex.has(a) && !BURN_SET.has(a))
     .sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0))
-    .map(([address, v]) => ({ address, share: share(v) }));
+    .map(([address, v]) => {
+      const label = holderLabels.get(address);
+      return label ? { address, share: share(v), label } : { address, share: share(v) };
+    });
   const burn = [...BURN_SET].reduce((s, a) => s + (bal.get(a) && bal.get(a)! > 0n ? share(bal.get(a)!) : 0), 0);
   const pool = [...ex].filter((a) => !BURN_SET.has(a)).reduce((s, a) => s + (bal.get(a) && bal.get(a)! > 0n ? share(bal.get(a)!) : 0), 0);
   const nonPoolShare = holders.reduce((s, h) => s + h.share, 0);
@@ -116,7 +198,7 @@ export function scoreHolders(input: {
     const headline = vol !== null && liq !== null && liq > 0
       ? `Volume ${usd(vol)} on ${usd(liq)} liquidity · holders outside the pool own ${nonPoolPct}% · volume looks circular.`
       : `Holders outside the pool own ${nonPoolPct}% across ${txCount.toLocaleString('en-US')} transfers · volume looks circular.`;
-    const evidence = [headline];
+    const evidence = [headline, ...secondaryEvidence];
     if (roundTrips > 0) evidence.push(`${roundTrips} wallets bought and sold back within minutes.`);
     evidence.push(`${holders.length} ${holders.length === 1 ? 'wallet holds' : 'wallets hold'} the token outside the pool.`);
     return {
@@ -132,6 +214,7 @@ export function scoreHolders(input: {
       organicVolume: false,
       roundTripWallets: roundTrips,
       transferCount: txCount,
+      ...(input.secondaryIncomplete ? { incomplete: true } : {}),
     };
   }
 
@@ -140,7 +223,7 @@ export function scoreHolders(input: {
       id: 'holders',
       level: 'unknown',
       value: 'too early: 0 holders',
-      evidence: ['Every token sits in the pool or burn addresses; no wallet holds any yet.'],
+      evidence: ['Every token sits in the pool or burn addresses; no wallet holds any yet.', ...secondaryEvidence],
       holders,
       firstBlockBuyers: [...firstBlock],
       fromCreator: [...fromCreator],
@@ -149,13 +232,15 @@ export function scoreHolders(input: {
       organicVolume: true,
       roundTripWallets: roundTrips,
       transferCount: txCount,
+      ...(input.secondaryIncomplete ? { incomplete: true } : {}),
     };
   }
 
   const evidence = [`Top 10 wallets hold ${pctText}% of the supply (pool and burn addresses left out).`,
     input.balances
       ? `Busy token: balances were read for ${input.sampled ?? holders.length} wallets from its earliest and latest transfers, so a quiet large holder could be missed.`
-      : `${holders.length} ${holders.length === 1 ? 'wallet holds' : 'wallets hold'} the token.`];
+      : `${holders.length} ${holders.length === 1 ? 'wallet holds' : 'wallets hold'} the token.`,
+    ...secondaryEvidence];
   if (burn >= 0.01) evidence.push(`${Math.round(burn * 100)}% of the supply sits in burn addresses.`);
   if (firstBlock.size) evidence.push(`${firstBlock.size} buyers in the first block`);
   if (fromCreator.size) evidence.push(`${fromCreator.size} wallets received tokens straight from the creator`);
@@ -192,6 +277,7 @@ export function scoreHolders(input: {
     organicVolume: true,
     roundTripWallets: roundTrips,
     transferCount: txCount,
+    ...(input.secondaryIncomplete ? { incomplete: true } : {}),
   };
 }
 
@@ -246,9 +332,25 @@ export async function runHolders(
       };
     })();
 
-    const [{ transfers, truncated }, supplyHex, market] = await Promise.all([early, supplyP, marketP]);
-    const exclude = [...NON_HOLDER_ADDRESSES, ...(token.launchpad ? [LAUNCHPADS[token.launchpad].poolManager] : [])];
-    const base = { createdBlock: token.createdBlock ?? -1, exclude, supply: BigInt(supplyHex), creator: token.creator, market };
+    const secondaryP = token.otherPools?.length
+      ? supplyP
+          .then((h) => readSecondaryPools(token.address, token.otherPools!, BigInt(h), { launchPoolManager: token.poolManager }))
+          .catch(() => ({ holdings: [] as SecondaryPoolHolding[], incomplete: true }))
+      : Promise.resolve({ holdings: [] as SecondaryPoolHolding[], incomplete: false });
+
+    const [{ transfers, truncated }, supplyHex, market, secondary] = await Promise.all([early, supplyP, marketP, secondaryP]);
+    const supply = BigInt(supplyHex);
+    const exclude = launchPoolExclusions(token);
+    const base = {
+      createdBlock: token.createdBlock ?? -1,
+      exclude,
+      supply,
+      creator: token.creator,
+      market,
+      secondaryPools: secondary.holdings,
+      secondaryPoolManagers: (token.otherPools ?? []).map((p) => p.poolManager),
+      secondaryIncomplete: secondary.incomplete,
+    };
     if (!truncated) { recentP.catch(() => {}); return scoreHolders({ ...base, transfers, truncated: false, totalTransfers: transfers.length }); }
     // busy token: read real balances for the wallets in its earliest and newest transfers
     const recent = await recentP;
@@ -258,6 +360,10 @@ export async function runHolders(
     take(transfers, Math.floor(HOLDERS.maxSampled * 0.4));
     take([...recent].reverse(), HOLDERS.maxSampled);
     for (const e of exclude) seen.add(e.toLowerCase());
+    for (const sp of secondary.holdings) {
+      seen.add(sp.poolManager.toLowerCase());
+      if (sp.owner) seen.add(sp.owner.toLowerCase());
+    }
     if (token.creator) seen.add(token.creator.toLowerCase()); // always read the creator's own balance
     seen.delete('0x0000000000000000000000000000000000000000');
     const balances = await balancesOf(token.address, [...seen]);
