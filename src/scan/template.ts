@@ -2,7 +2,7 @@
 import type { CheckResult, ScanReport } from '../lib/types';
 import { forcedHighList, isReportComplete } from './score';
 
-const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
+const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials', live: 'Live behaviour' };
 const RANK = { high: 0, caution: 1, unknown: 2, low: 3 } as const;
 const BAND_TEXT = { low: 'low risk', caution: 'caution', high: 'high risk' } as const;
 
@@ -23,7 +23,7 @@ export function templateSummary(report: ScanReport): string {
   }
 
   const first = `${sym} scores ${report.score}: ${BAND_TEXT[report.band]}.`;
-  if (!worst.length && !fhs.length) return `${first} None of the six checks raised a flag. A low score is a signal, not a guarantee.`;
+  if (!worst.length && !fhs.length) return `${first} None of the seven checks raised a flag. A low score is a signal, not a guarantee.`;
   const tail = report.band === 'low' ? 'A low score is a signal, not a guarantee.' : 'Check the evidence below before you decide.';
   return flags ? `${first}${fhBit} Main flags: ${flags}. ${tail}` : `${first}${fhBit} ${tail}`;
 }

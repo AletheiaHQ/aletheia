@@ -26,11 +26,11 @@ const BAND: Record<string, string> = { low: 'LOW RISK', caution: 'CAUTION', high
 const PAGE_META: Record<string, { title: string; desc: string }> = {
   '/': {
     title: 'Aletheia · Truth before you trade',
-    desc: 'AI risk scanner for new tokens on Elysium. Paste an address, get six on-chain checks: creator history, holders, simulated exit quotes, liquidity, contract + hook and socials.',
+    desc: 'AI risk scanner for new tokens on Elysium. Paste an address, get seven on-chain checks: creator history, holders, simulated exit quotes, liquidity, contract + hook, socials, and live 24 h behaviour.',
   },
   '/live': {
-    title: 'Live Radar & Elysium Pulse · Aletheia',
-    desc: 'Real-time Elysium launch radar, 24-hour Pulse risk split, read-only wallet check, and device watchlist across Montra, Ascend and Eleos.',
+    title: 'Live Radar, Rug Feed & Elysium Pulse · Aletheia',
+    desc: 'Real-time Elysium launch radar, live rug feed, 24-hour Pulse risk split, read-only wallet check, and device watchlist across Montra, Ascend and Eleos.',
   },
   '/intel': {
     title: 'Token Intel · Ask, Dossier, Holder Map & Compare · Aletheia',
@@ -264,7 +264,7 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
       const hasScore = last && last.score !== null && last.band;
       title = hasScore ? `$${last.symbol} · ${last.score} ${BAND[last.band!]} · Aletheia` : 'Scan this token on Aletheia';
       desc = hasScore
-        ? 'Creator, holders, exit, liquidity, contract + hook and socials, checked on Elysium. A score is a signal, not a guarantee.'
+        ? 'Creator, holders, exit, liquidity, contract + hook, socials, and live 24 h behaviour, checked on Elysium. A score is a signal, not a guarantee.'
         : 'AI risk scan for new tokens on Elysium.';
       if (completeRep) ogImg = `${origin}/og/${addr}.png`;
     }

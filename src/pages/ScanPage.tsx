@@ -27,11 +27,13 @@ const NAME: Record<CheckResult['id'], string> = {
   liquidity: 'Liquidity',
   contract: 'Contract + hook',
   socials: 'Socials',
+  live: 'Live behaviour',
 };
 const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
 const BAND_TEXT = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 const RING = 704; // circumference of the r=112 gauge ring
 const EXPLORER_ADDR = (a: string) => `https://elysium.kinetiq.xyz/address/${a}`;
+const EXPLORER_TX = (tx: string) => `https://elysium.kinetiq.xyz/tx/${tx}`;
 
 function formatSimAge(exit: ExitSimulation, cacheAgeSec: number | null, nowMs: number): string {
   const fromTs = exit.simulatedBlockTs !== null ? Math.max(0, Math.floor(nowMs / 1000 - exit.simulatedBlockTs)) : null;
@@ -424,6 +426,23 @@ export default function ScanPage() {
             {fhs.map((fh) => (
               <p key={fh.code} className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '6px 0 2px', fontWeight: 600 }}>
                 Forced HIGH: {fh.reason}
+                {fh.txHashes && fh.txHashes.length > 0 && (
+                  <span className="fh-txs">
+                    {' '}
+                    {fh.txHashes.slice(0, 3).map((tx) => (
+                      <a
+                        key={tx}
+                        className="tl-tx fh-tx"
+                        href={EXPLORER_TX(tx)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={`View transaction ${short(tx)} on Elysium explorer`}
+                      >
+                        {short(tx)} ↗
+                      </a>
+                    ))}
+                  </span>
+                )}
               </p>
             ))}
             {report.score !== null && (() => {

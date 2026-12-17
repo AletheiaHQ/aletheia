@@ -6,7 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rpcConfig, rpcStats, rpcLatencyMs, rpcCallCount, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
-import { scanToken, SERVER_SCAN_TIMEOUT_MS, retryIncompleteChecks, refreshExitOnReport, decodeString } from '../src/scan/scanToken';
+import { scanToken, SERVER_SCAN_TIMEOUT_MS, retryIncompleteChecks, refreshExitOnReport, decodeString, type ResolveLiveFn } from '../src/scan/scanToken';
+import { evaluateLiveFromState, evaluateLiveCheck } from '../src/scan/checks/live';
+import { invalidateFeedCache } from './routes/engine';
 import { CURRENT_SCORE_VERSION } from '../src/scan/config';
 import { short, pad32, isAddress } from '../src/lib/address';
 import { tierFromBalance } from '../src/wallet/tier';
@@ -15,10 +17,17 @@ import { loadConfig, type AppStore, type Freshness, type LaunchRow } from './typ
 import { createMemoryStore } from './db/memoryStore';
 import { createPgStore } from './db/pgStore';
 import { createAiClient } from './ai';
-import { createReportCache, createScanQueue, isReportComplete } from './engine/cache';
+import { createReportCache, createScanQueue, createPartialRetryScheduler, isReportComplete } from './engine/cache';
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
-import { createWatch24, firstScoreFromReport, repairMultiWalletSellEvents, type Watch24 } from './engine/watch24';
+import {
+  createWatch24,
+  createForcedRescoreScheduler,
+  firstScoreFromReport,
+  hasCreatorFirstHourDump,
+  repairMultiWalletSellEvents,
+  type Watch24,
+} from './engine/watch24';
 import { bucketLaunches, bucketCreatorHours, groupCreatorsByDay, createCreatorFarmTracker, createPulseWriter, FARM_THRESHOLD_24H } from './pulse';
 import { createUnifiedServer } from './http';
 import { isOwnToken } from './routes/context';
@@ -101,6 +110,29 @@ async function main() {
   let watcher: ReturnType<typeof startWatcher> | null = null;
   let watch24: Watch24 | null = null;
 
+  const resolveLive: ResolveLiveFn = async (address) => {
+    const k = address.toLowerCase();
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (isOwnToken(k, config)) {
+      return {
+        check: evaluateLiveCheck({ available: true, watchedFromLaunch: false, watchStartAt: null, watchUntilAt: null, events: [], nowSec }),
+        forcedHigh: null,
+      };
+    }
+    try {
+      const [wRow, evs] = await Promise.all([
+        store.getWatchedToken ? store.getWatchedToken(k) : Promise.resolve(null),
+        store.getTokenEvents ? store.getTokenEvents(k, 100) : Promise.resolve([]),
+      ]);
+      return evaluateLiveFromState(wRow, evs, nowSec);
+    } catch {
+      return {
+        check: evaluateLiveCheck({ available: false, watchedFromLaunch: false, watchStartAt: null, watchUntilAt: null, events: [], nowSec }),
+        forcedHigh: null,
+      };
+    }
+  };
+
   const recordFirstCompleteScore = (r: ScanReport) => {
     if (!r.token || !isReportComplete(r) || isOwnToken(r.token.address, config)) return;
     const rec = firstScoreFromReport(r);
@@ -108,79 +140,116 @@ async function main() {
     if (watch24) void watch24.enrichFromReport(r).catch(() => {});
   };
 
-  // H1: Deduplicated single-concurrency background retry for incomplete checks only (never counts against visitor scan limit)
-  const partialRetryPending = new Set<string>();
-  let partialRetryChain: Promise<void> = Promise.resolve();
-  function schedulePartialRetry(address: string, partialReport: ScanReport) {
-    const k = address.toLowerCase();
-    if (partialRetryPending.has(k)) return;
-    partialRetryPending.add(k);
-    setTimeout(() => {
-      partialRetryChain = partialRetryChain
-        .then(async () => {
-          // Wait briefly if visitor scans are currently active so background retries never starve visitor traffic
-          for (let waited = 0; waited < 6 && (queue.waiting.user > 0 || queue.waiting.running > 0); waited++) {
-            await new Promise<void>((res) => setTimeout(res, 5_000).unref());
-          }
-          if (cache.get(k)) return; // complete report already cached meanwhile
-          const rt0 = Date.now();
-          try {
-            const fixed = trimReport(
-              await runWithRpcPriority('auto', () =>
-                retryIncompleteChecks(partialReport, { timeoutMs: SERVER_SCAN_TIMEOUT_MS }),
-              ),
-            );
-            const complete = isReportComplete(fixed);
-            if (complete && fixed.token) {
-              cache.put(k, fixed);
-              recordFirstCompleteScore(fixed);
-              if (!isOwnToken(fixed.token.address, config) && store.putReportSnapshot) {
-                void Promise.resolve(
-                  store.putReportSnapshot(k, fixed.scoreVersion ?? CURRENT_SCORE_VERSION, fixed, Date.now()),
-                ).catch(() => {});
-              }
-              srv.scanned(k, fixed);
-            }
-            log('partial_retry', { token: k, ms: Date.now() - rt0, score: fixed.score, complete });
-          } catch (e) {
-            log('partial_retry_error', { token: k, error: String((e as Error)?.message ?? e).slice(0, 160) });
-          }
-        })
-        .finally(() => {
-          partialRetryPending.delete(k);
-        });
-    }, 10_000).unref();
-  }
+  let forcedRescore!: ReturnType<typeof createForcedRescoreScheduler>;
+  const pendingSnapshotSaves = new Map<string, Promise<boolean>>();
+
+  // Small #3: Send complete report to cache/WS/visitor immediately; DB snapshot save runs asynchronously,
+  // and clearing creator1hRescoreNeeded waits for that DB save to succeed.
+  const saveCompleteReport = (k: string, r: ScanReport, lane: 'user' | 'auto'): void => {
+    if (!r.token || !isReportComplete(r)) return;
+    cache.put(k, r);
+    recordFirstCompleteScore(r);
+    srv.scanned(k, r);
+    if (lane === 'auto' && !isOwnToken(r.token.address, config)) {
+      void store.logScan({
+        address: k,
+        symbol: r.token.symbol.slice(0, 32),
+        score: r.score,
+        band: r.band,
+        launchpad: r.token.launchpad,
+        source: 'auto',
+        scoreVersion: r.scoreVersion ?? CURRENT_SCORE_VERSION,
+        at: Date.now(),
+      }).catch(() => {});
+    }
+    const savePromise: Promise<boolean> =
+      !isOwnToken(r.token.address, config) && store.putReportSnapshot
+        ? Promise.resolve(
+            store.putReportSnapshot(k, r.scoreVersion ?? CURRENT_SCORE_VERSION, r, Date.now()),
+          ).then(
+            () => true,
+            () => false,
+          )
+        : Promise.resolve(true);
+    pendingSnapshotSaves.set(k, savePromise);
+    void savePromise.finally(() => {
+      if (pendingSnapshotSaves.get(k) === savePromise) pendingSnapshotSaves.delete(k);
+    });
+
+    // Clear creator1hRescoreNeeded ONLY after putReportSnapshot actually succeeded;
+    // when forcedRescore is actively awaiting this scan, let forcedRescore.runOne drive onCleared.
+    if (hasCreatorFirstHourDump(r) && !forcedRescore.isActive(k)) {
+      void savePromise.then(async (saved) => {
+        if (!saved) return;
+        if (forcedRescore.has(k)) {
+          await forcedRescore.markDone(k, r.score);
+        } else {
+          await watch24?.markRescoreDone(k).catch(() => {});
+        }
+      });
+    }
+  };
+
+  // Fix 9 + H1: Bounded single-concurrency background partial retry for BOTH visitor and auto scans.
+  // Auto partial retries are capped (max 30 pending, 2 tries) and yield behind visitor scans AND queued/running new launches.
+  const partialRetry = createPartialRetryScheduler({
+    retry: async (partialReport) =>
+      trimReport(
+        await runWithRpcPriority('auto', () =>
+          retryIncompleteChecks(partialReport, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive }),
+        ),
+      ),
+    onComplete: (k, fixed, lane) => {
+      saveCompleteReport(k, fixed, lane);
+    },
+    shouldYield: (lane) =>
+      lane === 'user'
+        ? queue.waiting.user > 0 || queue.waiting.running > 0
+        : queue.waiting.user > 0 || queue.waiting.auto > 0 || queue.waiting.running > 0,
+    alreadyFresh: (k, partialReport) => {
+      const cached = cache.get(k);
+      if (!cached) return false;
+      if (cached.scannedAt < partialReport.scannedAt) return false;
+      if (forcedRescore.has(k) && !hasCreatorFirstHourDump(cached)) return false;
+      return true;
+    },
+    maxAutoPending: 30,
+    userDelaysMs: [10_000],
+    autoDelaysMs: [12_000, 28_000],
+    log,
+  });
 
   const queue = createScanQueue(async (a, lane, prioBox) => {
     const t0 = Date.now();
     const r = trimReport(
-      await runWithRpcPriority(prioBox, () => scanToken(a, { timeoutMs: SERVER_SCAN_TIMEOUT_MS })),
+      await runWithRpcPriority(prioBox, () => scanToken(a, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive })),
     );
-    cache.put(a, r);
     const complete = isReportComplete(r);
     if (complete && r.token) {
-      recordFirstCompleteScore(r);
-      srv.scanned(a, r);
-      if (lane === 'auto' && !isOwnToken(r.token.address, config)) {
-        void store.logScan({
-          address: r.token.address.toLowerCase(),
-          symbol: r.token.symbol.slice(0, 32),
-          score: r.score,
-          band: r.band,
-          launchpad: r.token.launchpad,
-          source: 'auto',
-          scoreVersion: r.scoreVersion ?? CURRENT_SCORE_VERSION,
-          at: Date.now(),
-        }).catch(() => {});
-      }
-    } else if (!complete && r.token && lane === 'user') {
-      // H1: Incomplete server scan — never cache; retry only incomplete checks quietly in background after 10 s
-      schedulePartialRetry(a, r);
+      saveCompleteReport(a, r, lane);
+    } else if (!r.token && !r.error) {
+      cache.put(a, r);
+    } else if (!complete && r.token) {
+      // H1 + Fix 9: Incomplete server scan — never cache; retry only incomplete checks quietly in background
+      partialRetry.schedule(a, r, lane);
     }
     log('scanned', { token: a, lane, prio: prioBox.priority, ms: Date.now() - t0, score: r.score, complete, error: r.error ?? null });
     return r;
   }, { autoConcurrency: config.concurrency, userConcurrency: Math.max(config.concurrency, 2), jobTimeoutMs: 35_000 });
+
+  // Fix 1 (C2.3): Reliable forced-HIGH re-score scheduler with backoff retries and restart/periodic pickup
+  forcedRescore = createForcedRescoreScheduler({
+    requestAuto: (a) => queue.request(a, 'auto'),
+    onCleared: async (a) => {
+      const saveP = pendingSnapshotSaves.get(a);
+      if (saveP) {
+        const ok = await saveP;
+        if (!ok) throw new Error('report_snapshot_save_failed');
+      }
+      await watch24?.markRescoreDone(a);
+    },
+    log,
+  });
 
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidate = path.resolve(here, '..', '..', 'dist');
@@ -268,9 +337,23 @@ async function main() {
     maxSpan: 2_000,
     isUserBusy: () => queue.isUserActive(),
     isOwnToken: (a) => isOwnToken(a, config),
-    onEvent: (ev) => {
-      srv.event(ev.token, ev);
+    onEvent: (ev, meta) => {
+      invalidateFeedCache();
+      const rep = cache.last(ev.token);
+      const validRep = rep && (rep.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION && rep.score !== null ? rep : null;
+      srv.event(ev.token, ev, {
+        symbol: meta?.symbol || validRep?.token?.symbol || short(ev.token),
+        creator: meta?.creator ?? validRep?.token?.creator ?? null,
+        score: validRep?.score ?? null,
+        band: validRep?.band ?? null,
+        scoreVersion: validRep ? CURRENT_SCORE_VERSION : null,
+      });
       log('watch24_event', { token: ev.token, type: ev.type, block: ev.block, tx: ev.txHash });
+    },
+    onCreatorFirstHourDump: (info) => {
+      if (isOwnToken(info.token, config)) return;
+      log('watch24_creator_1h_rescore', { token: info.token, pct: Math.round(info.pct * 10) / 10, txs: info.txHashes.length });
+      forcedRescore.enqueue(info.token);
     },
     onTick: (info) => {
       if (info.events > 0) log('watch24_tick', info);
@@ -282,6 +365,26 @@ async function main() {
   } catch (e) {
     log('watch24_init_error', { error: String((e as Error)?.message ?? e).slice(0, 180) });
   }
+  // Fix 1 + Small #2: Pick up open forced-HIGH re-scores on startup AND every 10 minutes
+  const resumePendingForcedRescores = async () => {
+    if (!store.listPendingForcedRescores) return;
+    try {
+      const pendingRows = await store.listPendingForcedRescores();
+      for (const row of pendingRows) {
+        if (!isOwnToken(row.token, config) && !forcedRescore.has(row.token)) {
+          log('watch24_creator_1h_rescore', { token: row.token, resume: true });
+          forcedRescore.enqueue(row.token);
+        }
+      }
+    } catch (e) {
+      log('watch24_rescore_resume_error', { error: String((e as Error)?.message ?? e).slice(0, 160) });
+    }
+  };
+  await resumePendingForcedRescores();
+  const forcedRescoreSweepTimer = setInterval(() => {
+    void resumePendingForcedRescores();
+  }, 10 * 60_000);
+  forcedRescoreSweepTimer.unref();
   watch24.start();
 
   // Stage 2 C1.1: One-time idempotent startup repair of pre-fix multi-wallet sell rows at low RPC priority.
@@ -335,7 +438,9 @@ async function main() {
       const { counts } = bucketLaunches(chainLaunches, meta.head, meta.ts);
       const creatorsByDay = groupCreatorsByDay(chainLaunches, meta.head, meta.ts);
       const creatorHours = bucketCreatorHours(chainLaunches, meta.head, meta.ts);
-      const oldestTs = rows.length ? Math.min(...rows.map((r) => r.timestamp)) : Math.floor(meta.ts - (meta.head - meta.from) * BLOCK_TIME_S);
+      const oldestTs = Math.floor(
+        rows.length ? Math.min(...rows.map((r) => r.timestamp)) : meta.ts - (meta.head - meta.from) * BLOCK_TIME_S,
+      );
       const batchRes = await pulseWriter.write({
         counts,
         creatorsByDay,
@@ -419,6 +524,8 @@ async function main() {
       rpcCalls: rpcCallCount(),
       latencyMs: rpcLatencyMs(),
       queue: queue.waiting,
+      partialRetry: partialRetry.size,
+      forcedRescore: forcedRescore.stats(),
       lastTickAgeSec: watcher?.lastTickAgeSec() ?? null,
       watch24: watch24?.status() ?? null,
     });
@@ -435,8 +542,11 @@ async function main() {
     log('shutting_down');
     watcher?.stop();
     watch24?.stop();
+    forcedRescore.stop();
+    partialRetry.stop();
     clearInterval(rpcLogTimer);
     clearInterval(pruneTimer);
+    clearInterval(forcedRescoreSweepTimer);
     await srv.close().catch(() => {});
     await store.close().catch(() => {});
     process.exit(0);

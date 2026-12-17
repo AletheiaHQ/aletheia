@@ -17,6 +17,10 @@ const BAND = { low: 'LOW', caution: 'CAUTION', high: 'HIGH' } as const;
 export function radarForcedLabel(fh: ForcedHigh): string {
   if (fh.code === 'cannot_sell') return 'cannot sell';
   if (fh.code === 'transfers_blocked') return 'transfers blocked';
+  if (fh.code === 'creator_first_hour_dump') {
+    const mc = /^Creator sold (\d+(?:\.\d+)?)%/i.exec(fh.reason);
+    return mc ? `creator sold ${Math.round(Number(mc[1]))}% in 1h` : 'creator dumped in 1h';
+  }
   const m = /^(\d+(?:\.\d+)?)%\s+of\s+supply\s+bought\s+in\s+the\s+launch\s+block/i.exec(fh.reason);
   if (m) return `${Math.round(Number(m[1]))}% bought at launch`;
   return fh.reason;

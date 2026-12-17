@@ -12,6 +12,9 @@ import { runExit } from './checks/exit';
 import { runLiquidity } from './checks/liquidity';
 import { runContract, applyHookXRay, type ContractRunResult } from './checks/contract';
 import { runSocials } from './checks/socials';
+import { evaluateLiveCheck } from './checks/live';
+
+export type ResolveLiveFn = (address: string) => Promise<{ check: CheckResult; forcedHigh?: ForcedHigh | null }>;
 import { score, whyScore, reportContentHash, orderForcedHighs, forcedHighList } from './score';
 import { normalise, isWalletCode } from '../lib/address';
 
@@ -153,7 +156,10 @@ const empty = (t0: number, error?: 'unavailable'): ScanReport => ({
   score: null, band: null, scannedAt: new Date().toISOString(), durationMs: Date.now() - t0, ...(error ? { error } : {}),
 });
 
-export async function scanToken(address: string, opts: { signal?: AbortSignal; onCheck?: (c: CheckResult) => void; timeoutMs?: number } = {}): Promise<ScanReport> {
+export async function scanToken(
+  address: string,
+  opts: { signal?: AbortSignal; onCheck?: (c: CheckResult) => void; timeoutMs?: number; resolveLive?: ResolveLiveFn } = {},
+): Promise<ScanReport> {
   const t0 = Date.now();
   const budgetMs = opts.timeoutMs ?? SCAN_TIMEOUT_MS;
   const innerDeadline = t0 + Math.max(3_000, budgetMs - 1_500);
@@ -259,6 +265,22 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
     return check;
   });
 
+  const notReadLive = () => ({
+    check: evaluateLiveCheck({
+      available: false,
+      watchedFromLaunch: false,
+      watchStartAt: null,
+      watchUntilAt: null,
+      events: [],
+      nowSec: Math.floor(Date.now() / 1000),
+    }),
+    forcedHigh: null as ForcedHigh | null,
+  });
+  const liveOutcomeP: Promise<{ check: CheckResult; forcedHigh?: ForcedHigh | null }> = opts.resolveLive
+    ? opts.resolveLive(addr).catch(() => notReadLive())
+    : Promise.resolve(notReadLive());
+  liveOutcomeP.catch(() => {});
+
   const runners: Record<CheckId, Promise<CheckResult>> = {
     creator: creatorP,
     holders: holdersP,
@@ -266,23 +288,34 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
     liquidity: liquidityP,
     contract: contractP.then((c) => ({ id: c.id, level: c.level, value: c.value, evidence: c.evidence, ...(c.incomplete ? { incomplete: true } : {}) })),
     socials: socialsP,
+    live: liveOutcomeP.then((o) => o.check),
   };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The scan budget (15 s browser, 25 s server) covers the whole scan, including the token and launch lookups above.
   const remaining = Math.max(1000, budgetMs - (Date.now() - t0));
   const deadline = new Promise<'timeout'>((res) => { timer = setTimeout(() => res('timeout'), remaining); });
-  const [results, fbRes] = await Promise.all([
+  const [results, fbRes, liveRes] = await Promise.all([
     Promise.all(CHECK_IDS.map(async (id) => {
       const r = await Promise.race([
-        runners[id].catch((): CheckResult => ({ id, level: 'unknown', value: 'check failed', evidence: [], incomplete: true })),
+        runners[id].catch((): CheckResult =>
+          id === 'live'
+            ? notReadLive().check
+            : { id, level: 'unknown', value: 'check failed', evidence: [], incomplete: true },
+        ),
         deadline,
       ]);
-      const c: CheckResult = r === 'timeout' ? { id, level: 'unknown', value: 'timed out', evidence: [], incomplete: true } : r;
+      const c: CheckResult =
+        r === 'timeout'
+          ? id === 'live'
+            ? notReadLive().check
+            : { id, level: 'unknown', value: 'timed out', evidence: [], incomplete: true }
+          : r;
       opts.onCheck?.(c);
       return c;
     })),
     Promise.race([firstBlockP, deadline]),
+    Promise.race([liveOutcomeP, deadline]),
   ]);
   clearTimeout(timer);
 
@@ -311,6 +344,9 @@ export async function scanToken(address: string, opts: { signal?: AbortSignal; o
   }
   if (exitSim?.state === 'transfers_blocked' || exitSim?.transferBlocked === true) {
     rawForced.push({ code: 'transfers_blocked', reason: 'transfers blocked: holder transfers revert' });
+  }
+  if (liveRes !== 'timeout' && liveRes.forcedHigh) {
+    rawForced.push(liveRes.forcedHigh);
   }
 
   const fb = fbRes === 'timeout' ? { pct: null, netTokens: null, swapCount: 0, ageSec: null, incomplete: true } : fbRes;
@@ -416,7 +452,7 @@ export async function refreshExitOnReport(report: ScanReport): Promise<ScanRepor
  */
 export async function retryIncompleteChecks(
   partial: ScanReport,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; resolveLive?: ResolveLiveFn } = {},
 ): Promise<ScanReport> {
   if (!partial.token) return partial;
   const incompleteIds = new Set<CheckId>(
@@ -576,6 +612,17 @@ export async function retryIncompleteChecks(
   if (incompleteIds.has('socials')) {
     runners.socials = runSocials(token, pairsP);
   }
+  const liveRetryOutcomeP = opts.resolveLive
+    ? opts.resolveLive(token.address).catch(() => null)
+    : Promise.resolve(null);
+  if (opts.resolveLive) {
+    runners.live = liveRetryOutcomeP.then(
+      (o) =>
+        o?.check ??
+        partial.checks.find((c) => c.id === 'live') ??
+        evaluateLiveCheck({ available: false, watchedFromLaunch: false, watchStartAt: null, watchUntilAt: null, events: [], nowSec: Math.floor(Date.now() / 1000) }),
+    );
+  }
   if (incompleteIds.has('exit')) {
     const hasPriorTrades = firstBlockP
       ? firstBlockP.then((fb) => (fb.incomplete ? null : fb.swapCount > 0 ? true : false)).catch(() => null)
@@ -605,19 +652,28 @@ export async function retryIncompleteChecks(
   const remaining = Math.max(1000, budgetMs - (Date.now() - t0));
   const deadline = new Promise<'timeout'>((res) => { timer = setTimeout(() => res('timeout'), remaining); });
 
-  const [results, fbRes, keptAgeRes] = await Promise.all([
+  const [results, fbRes, keptAgeRes, liveRetryRes] = await Promise.all([
     Promise.all(CHECK_IDS.map(async (id): Promise<CheckResult> => {
-      const prev = partial.checks.find((c) => c.id === id) ?? { id, level: 'unknown' as const, value: '—', evidence: [] };
+      const prev = partial.checks.find((c) => c.id === id) ?? { id, level: 'unknown' as const, value: id === 'live' ? 'not read' : '—', evidence: [] };
       const runner = runners[id];
       if (!runner) return { ...prev, evidence: [...prev.evidence] };
       const r = await Promise.race([
-        runner.catch((): CheckResult => ({ id, level: 'unknown', value: 'check failed', evidence: [], incomplete: true })),
+        runner.catch((): CheckResult =>
+          id === 'live'
+            ? { ...prev, evidence: [...prev.evidence] }
+            : { id, level: 'unknown', value: 'check failed', evidence: [], incomplete: true },
+        ),
         deadline,
       ]);
-      return r === 'timeout' ? { id, level: 'unknown', value: 'timed out', evidence: [], incomplete: true } : r;
+      return r === 'timeout'
+        ? id === 'live'
+          ? { ...prev, evidence: [...prev.evidence] }
+          : { id, level: 'unknown', value: 'timed out', evidence: [], incomplete: true }
+        : r;
     })),
     firstBlockP ? Promise.race([firstBlockP, deadline]) : Promise.resolve(null),
     keptAgeP ? Promise.race([keptAgeP, deadline]) : Promise.resolve(null),
+    Promise.race([liveRetryOutcomeP, deadline]),
   ]);
   clearTimeout(timer);
 
@@ -649,6 +705,13 @@ export async function retryIncompleteChecks(
   } else {
     for (const f of forcedHighList(partial)) {
       if (f.code === 'cannot_sell' || f.code === 'transfers_blocked') rawForced.push(f);
+    }
+  }
+  if (liveRetryRes && liveRetryRes !== 'timeout' && liveRetryRes.forcedHigh) {
+    rawForced.push(liveRetryRes.forcedHigh);
+  } else {
+    for (const f of forcedHighList(partial)) {
+      if (f.code === 'creator_first_hour_dump') rawForced.push(f);
     }
   }
 

@@ -42,11 +42,30 @@ export const EXIT = {
   /** Loss >= 95% when a size clearly fits the pool triggers high-fee / zero-quote confirmation. */
   zeroQuoteLossPct: 95,
 };
-/** Scoring schema version stored in `scans.score_version` so pre-B2 (null, 1) and current (2, six checks) scores never mix. */
-export const CURRENT_SCORE_VERSION = 2;
+/** Stage 2 C2 thresholds for Live behaviour check #7 (5%), first-hour creator dump Forced HIGH, Rug feed & grouping. */
+export const LIVE = {
+  /** Minimum watched history (seconds) before Live behaviour may score LOW (60 min). */
+  minHistorySec: 3_600,
+  /** Total creator sells >= 10% of supply in first 24 h -> Live behaviour HIGH. */
+  creatorSellHighPct: 10,
+  /** Liquidity drop >= 80% from peak (or died = 100%) -> Live behaviour HIGH. */
+  liquidityDropHighPct: 80,
+  /** Total creator sells >= 50% of supply in first 60 min -> Forced HIGH override. */
+  forcedHighCreator1hPct: 50,
+  /** First-hour window after launch block (60 minutes). */
+  forcedHighWindowSec: 3_600,
+  /** Minimum liquidity drop % to include in the Live page Rug feed. */
+  feedLiqDropMinPct: 50,
+  /** Minimum multi-wallet sell % to include in the Live page Rug feed. */
+  feedMultiSellMinPct: 10,
+  /** Window for collapsing neighbouring events of the same token in Rug feed & Watchlist toasts (2 minutes). */
+  groupWindowSec: 120,
+};
+/** Scoring schema version stored in `scans.score_version` so pre-B2 (null, 1), Stage 1 (2, six checks) and Stage 2 (3, seven checks) scores never mix. */
+export const CURRENT_SCORE_VERSION = 3;
 
 export const SCORE = {
-  weights: { creator: 0.25, holders: 0.20, exit: 0.15, liquidity: 0.15, contract: 0.15, socials: 0.05 },
+  weights: { creator: 0.25, holders: 0.20, exit: 0.15, liquidity: 0.15, contract: 0.15, socials: 0.05, live: 0.05 },
   points: { low: 10, caution: 50, high: 90 },
   bands: { low: 30, caution: 60 }, // 0-30 low, 31-60 caution, 61-100 high
   minKnown: 3,

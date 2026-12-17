@@ -99,5 +99,5 @@ describe('tiers', () => {
     expect(tierFromBalance(e(600_000), 18, th)).toBe('silver');
     expect(tierFromBalance(e(2_000_000), 18, th)).toBe('gold');
   });
-  it('alerts are Bronze and up', () => { expect(tierLimits('scout').alerts).toBe(false); expect(tierLimits('bronze').alerts).toBe(true); });
+  it('alerts are free for every visitor (C2.4)', () => { expect(tierLimits('scout').alerts).toBe(true); expect(tierLimits('bronze').alerts).toBe(true); });
 });

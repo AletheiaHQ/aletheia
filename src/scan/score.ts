@@ -11,12 +11,14 @@ export const CHECK_LABEL: Record<CheckId, string> = {
   liquidity: 'liquidity',
   contract: 'contract + hook',
   socials: 'socials',
+  live: 'live behaviour',
 };
 
 const FORCED_HIGH_PRIORITY: Record<ForcedHigh['code'], number> = {
   cannot_sell: 0,
   transfers_blocked: 1,
-  first_block_snipe: 2,
+  creator_first_hour_dump: 2,
+  first_block_snipe: 3,
 };
 
 /** Orders Forced HIGH reasons most serious first (cannot_sell > transfers_blocked > first_block_snipe) and deduplicates by code. */

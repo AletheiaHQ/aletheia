@@ -197,11 +197,11 @@ function ComparePane({ a }: { a: ScanReport }) {
               {row.cells.map((cell, i) => {
                 const w = cell.level === 'unknown' ? 0 : { low: 10, caution: 50, high: 90 }[cell.level];
                 const cv = <div key={i} className={'cv' + (i ? ' rt' : '')} style={{ ['--c' as string]: COLOR[cell.level] }}><span>{cell.value}</span><div className="bt"><i style={{ width: w + '%' }} /></div></div>;
-                return i === 0 ? [cv, <div key="m" className="m">{row.check === 'contract' ? 'CONTRACT + HOOK' : row.check.toUpperCase()}</div>] : cv;
+                return i === 0 ? [cv, <div key="m" className="m">{row.check === 'contract' ? 'CONTRACT + HOOK' : row.check === 'live' ? 'LIVE BEHAVIOUR' : row.check.toUpperCase()}</div>] : cv;
               })}
             </div>
           ))}
-          <p className="cfoot"><b>{c.sentence}</b></p>
+          <p className="cfoot" style={c.versionMismatch ? { color: 'var(--c2)' } : undefined}><b>{c.sentence}</b></p>
         </div>
       )}
     </div>

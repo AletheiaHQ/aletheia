@@ -3,7 +3,7 @@ import { templateSummary } from '../../src/scan/template';
 import type { CheckResult, ScanReport, Level } from '../../src/lib/types';
 import { CHECK_IDS } from '../../src/lib/types';
 
-const mk = (levels: Level[], values: string[] = []): CheckResult[] => CHECK_IDS.map((id, i) => ({ id, level: levels[i], value: values[i] ?? id, evidence: [] }));
+const mk = (levels: Level[], values: string[] = []): CheckResult[] => CHECK_IDS.map((id, i) => ({ id, level: levels[i] ?? 'unknown', value: values[i] ?? id, evidence: [] }));
 
 describe('score', () => {
   it('all high → 90 high', () => expect(score(mk(['high', 'high', 'high', 'high', 'high', 'high']))).toEqual({ score: 90, band: 'high' }));

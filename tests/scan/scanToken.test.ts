@@ -66,11 +66,11 @@ describe('scanToken', () => {
     rpcMock.ethCall.mockRejectedValue(new RpcError('eth_call timed out', 'timeout'));
     expect((await scanToken(ADDR)).error).toBe('unavailable');
   });
-  it('happy path: 6 checks in order, onCheck called 6 times, score computed', async () => {
+  it('happy path: 7 checks in order, onCheck called 7 times, score computed', async () => {
     const seen: string[] = [];
     const r = await scanToken(ADDR, { onCheck: (c) => seen.push(c.id) });
-    expect(r.checks.map((c) => c.id)).toEqual(['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials']);
-    expect(seen.sort()).toEqual(['contract', 'creator', 'exit', 'holders', 'liquidity', 'socials']);
+    expect(r.checks.map((c) => c.id)).toEqual(['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials', 'live']);
+    expect(seen.sort()).toEqual(['contract', 'creator', 'exit', 'holders', 'liquidity', 'live', 'socials']);
     expect(r.token).toMatchObject({ symbol: 'MOONRA', launchpad: 'montra', createdBlock: 5 });
     expect(r.score).toBe(31); expect(r.band).toBe('caution');
   });

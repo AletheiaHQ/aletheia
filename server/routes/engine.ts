@@ -1,17 +1,24 @@
 import { BLOCK_TIME_S } from '../../src/chain/launchpads';
 import { rpcCallCount, rpcCallCountsByPriority } from '../../src/chain/rpc';
 import { isAddress, normalise } from '../../src/lib/address';
-import type { ScanReport, TokenEventsResponse, TokenTimelineStatus } from '../../src/lib/types';
+import type { RugFeedItem, RugFeedResponse, ScanReport, TokenEventsResponse, TokenTimelineStatus, WatchedEventsResponse } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION, EXIT } from '../../src/scan/config';
 import { refreshExitOnReport } from '../../src/scan/scanToken';
 import { isReportComplete } from '../engine/cache';
 import { firstScoreFromReport, WATCH_WINDOW_SEC } from '../engine/watch24';
+import { readJson } from '../validate';
 import type { LaunchRow } from '../types';
-import { isOwnToken, json, type RouteCtx } from './context';
+import { handleParseError, isOwnToken, json, type RouteCtx } from './context';
 
 export const SCAN_MISS_PER_MINUTE = 20;
 export const SCAN_FRESH_PER_MINUTE = 10;
 export const EXIT_REFRESH_PER_MINUTE = 15;
+export const FEED_PER_MINUTE = 60;
+export const WATCHED_EVENTS_PER_MINUTE = 30;
+const FEED_CACHE_TTL_MS = 3_000;
+const MAX_FEED_LIMIT = 50;
+const MAX_WATCHED_ADDRESSES = 100;
+const MAX_WATCHED_EVENTS = 200;
 const USER_LOG_DEDUP_MS = 5 * 60_000;
 const SNAPSHOT_WRITE_COOLDOWN_MS = 10 * 60_000;
 const STALE_MAX_AGE_MS = 24 * 3600_000;
@@ -33,6 +40,11 @@ const snapshotWriteDedup = new Map<string, { hash: string; at: number }>();
 const exitRefreshCache = new Map<string, { report: ScanReport; at: number }>();
 const exitRefreshInFlight = new Map<string, { promise: Promise<ScanReport>; baseScannedAt: string; baseHash: string }>();
 const staleRefreshInFlight = new Map<string, Promise<ScanReport | null>>();
+const feedCache = new Map<string, { at: number; body: RugFeedResponse }>();
+
+export function invalidateFeedCache() {
+  feedCache.clear();
+}
 
 export function resetScanDedup() {
   userLogDedup.clear();
@@ -40,6 +52,36 @@ export function resetScanDedup() {
   exitRefreshCache.clear();
   exitRefreshInFlight.clear();
   staleRefreshInFlight.clear();
+  feedCache.clear();
+}
+
+function parseFeedCursor(raw: string): { eventAt: number; block: number; logIndex: number; eventKey?: string } | null {
+  const m = /^(\d{1,12}):(\d{1,12}):(\d{1,8})(?::([0-9a-zA-Z:_-]{1,200}))?$/.exec(raw.trim());
+  if (!m) return null;
+  const eventAt = Number(m[1]);
+  const block = Number(m[2]);
+  const logIndex = Number(m[3]);
+  if (!Number.isSafeInteger(eventAt) || !Number.isSafeInteger(block) || !Number.isSafeInteger(logIndex)) return null;
+  return m[4] !== undefined ? { eventAt, block, logIndex, eventKey: m[4] } : { eventAt, block, logIndex };
+}
+
+function formatFeedCursor(item: { eventAt: number; block: number; logIndex: number; eventKey: string }): string {
+  return `${item.eventAt}:${item.block}:${item.logIndex}:${item.eventKey}`;
+}
+
+function enrichScoreFromCache(ctx: RouteCtx, item: RugFeedItem): RugFeedItem {
+  if (item.score !== null) return item;
+  const rep = ctx.cache.last(item.token);
+  if (rep && rep.score !== null && rep.band && (rep.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION) {
+    return {
+      ...item,
+      symbol: item.symbol || rep.token?.symbol || item.symbol,
+      score: rep.score,
+      band: rep.band,
+      scoreVersion: CURRENT_SCORE_VERSION,
+    };
+  }
+  return item;
 }
 
 function estimateLaunchAgeSec(ctx: RouteCtx, addr: string, saved: ScanReport, nowMs: number): number | null {
@@ -143,6 +185,118 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       ...ctx.cache.size,
       queue: ctx.queueInfo(),
     }, ok ? 200 : 503);
+  }
+
+  // Stage 2 C2.1: Global Rug feed (Live page only): GET /v1/events?limit=30&before=<cursor>
+  if (method === 'GET' && path === '/v1/events') {
+    const rawLimit = url.searchParams.get('limit');
+    let limit = 30;
+    if (rawLimit !== null) {
+      if (!/^\d+$/.test(rawLimit)) return json({ error: 'invalid_limit' }, 400);
+      limit = Number(rawLimit);
+      if (limit < 1 || limit > MAX_FEED_LIMIT) return json({ error: 'invalid_limit' }, 400);
+    }
+    const rawBefore = url.searchParams.get('before');
+    let before: { eventAt: number; block: number; logIndex: number; eventKey?: string } | null = null;
+    if (rawBefore !== null && rawBefore !== '') {
+      before = parseFeedCursor(rawBefore);
+      if (!before) return json({ error: 'invalid_cursor' }, 400);
+    }
+
+    const nowMs = now();
+    const minute = Math.floor(nowMs / 60_000);
+    try {
+      if ((await ctx.store.hit('feed:' + ctx.clientIp(req), minute)) > FEED_PER_MINUTE) {
+        return json({ error: 'rate_limited' }, 429, retryAfterHeader(nowMs));
+      }
+    } catch {
+      return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
+
+    const cacheKey = `${limit}:${rawBefore ?? ''}`;
+    const cached = feedCache.get(cacheKey);
+    if (cached && nowMs - cached.at < FEED_CACHE_TTL_MS) {
+      return json(cached.body, 200, { 'cache-control': 'public, max-age=3' });
+    }
+
+    try {
+      const res = ctx.store.listFeedEvents
+        ? await ctx.store.listFeedEvents({ limit, before })
+        : { items: [], hasMore: false, nextCursor: null };
+      const items = res.items
+        .filter((it) => !isOwnToken(it.token, ctx.config))
+        .map((it) => enrichScoreFromCache(ctx, it));
+      const curObj = res.nextCursor ?? (res.hasMore && items.length > 0 ? items[items.length - 1] : null);
+      const nextCursor = res.hasMore && curObj ? formatFeedCursor(curObj) : null;
+      const w24 = ctx.watch24Status ? ctx.watch24Status() : null;
+      const body: RugFeedResponse = {
+        items,
+        nextCursor,
+        watcherBehind: w24 ? w24.behind : false,
+        watcherLagSec: w24 ? w24.lagSec : null,
+      };
+      if (feedCache.size > 100) feedCache.clear();
+      feedCache.set(cacheKey, { at: nowMs, body });
+      return json(body, 200, { 'cache-control': 'public, max-age=3' });
+    } catch {
+      return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
+  }
+
+  // Stage 2 C2.4: Away catch-up for Watchlist tokens & creators (POST so addresses never appear in URLs; never logged/stored).
+  if (method === 'POST' && path === '/v1/events/watched') {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJson(req, 16 * 1024);
+    } catch (e) {
+      return handleParseError(e) ?? json({ error: 'bad_request' }, 400);
+    }
+    const rawTokens = body.tokens === undefined ? [] : body.tokens;
+    const rawCreators = body.creators === undefined ? [] : body.creators;
+    const since = body.since;
+    if (!Array.isArray(rawTokens) || !Array.isArray(rawCreators)) {
+      return json({ error: 'bad_request' }, 400);
+    }
+    if (typeof since !== 'number' || !Number.isFinite(since) || since < 0) {
+      return json({ error: 'invalid_since' }, 400);
+    }
+    if (rawTokens.length + rawCreators.length > MAX_WATCHED_ADDRESSES) {
+      return json({ error: 'too_many_addresses', max: MAX_WATCHED_ADDRESSES }, 400);
+    }
+    const tokens: string[] = [];
+    for (const a of rawTokens) {
+      if (typeof a !== 'string' || !isAddress(a)) return json({ error: 'invalid_address' }, 400);
+      const norm = normalise(a);
+      if (!isOwnToken(norm, ctx.config)) tokens.push(norm);
+    }
+    const creators: string[] = [];
+    for (const a of rawCreators) {
+      if (typeof a !== 'string' || !isAddress(a)) return json({ error: 'invalid_address' }, 400);
+      creators.push(normalise(a));
+    }
+
+    const nowMs = now();
+    const minute = Math.floor(nowMs / 60_000);
+    try {
+      if ((await ctx.store.hit('wev:' + ctx.clientIp(req), minute)) > WATCHED_EVENTS_PER_MINUTE) {
+        return json({ error: 'rate_limited' }, 429, retryAfterHeader(nowMs));
+      }
+      const rows = ctx.store.listWatchedEventsSince
+        ? await ctx.store.listWatchedEventsSince({
+            tokens,
+            creators,
+            since: Math.floor(since),
+            limit: MAX_WATCHED_EVENTS,
+          })
+        : [];
+      const items = rows
+        .filter((it) => !isOwnToken(it.token, ctx.config))
+        .map((it) => enrichScoreFromCache(ctx, it))
+        .slice(0, MAX_WATCHED_EVENTS);
+      return json({ items } satisfies WatchedEventsResponse, 200, { 'cache-control': 'no-store' });
+    } catch {
+      return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
   }
 
   // Stage 2 C1.4: Token 24 h live timeline events & honest watcher state

@@ -1,12 +1,13 @@
 export type Launchpad = 'montra' | 'ascend' | 'eleos';
 export type Level = 'low' | 'caution' | 'high' | 'unknown';
 export type Band = 'low' | 'caution' | 'high';
-export type CheckId = 'creator' | 'holders' | 'exit' | 'liquidity' | 'contract' | 'socials';
-export const CHECK_IDS: CheckId[] = ['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials'];
-export interface CheckResult { id: CheckId; level: Level; value: string; evidence: string[]; incomplete?: boolean }
+export type CheckId = 'creator' | 'holders' | 'exit' | 'liquidity' | 'contract' | 'socials' | 'live';
+export const CHECK_IDS: CheckId[] = ['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials', 'live'];
+export interface CheckResult { id: CheckId; level: Level; value: string; evidence: string[]; incomplete?: boolean; watchUntil?: number }
 export interface ForcedHigh {
-  code: 'first_block_snipe' | 'cannot_sell' | 'transfers_blocked';
+  code: 'first_block_snipe' | 'cannot_sell' | 'transfers_blocked' | 'creator_first_hour_dump';
   reason: string;
+  txHashes?: string[];
 }
 export interface HookPermission {
   bit: number;
@@ -82,7 +83,7 @@ export interface TokenInfo {
 }
 export interface ScanReport {
   token: TokenInfo | null;          // null => not a token
-  checks: CheckResult[];            // always 6 in Stage 1 B2, in CheckId order
+  checks: CheckResult[];            // always 7 in Stage 2 C2, in CheckId order
   score: number | null;             // null when < 3 checks known (unless forcedHigh is set)
   band: Band | null;
   /** Most serious Forced HIGH override (backwards-compatible singular field) */
@@ -194,4 +195,23 @@ export interface FirstScoreRecord {
   score: number | null;
   checks: { id: CheckId; level: Level; value: string }[];
   forcedRules: ForcedHigh[];
+}
+
+export interface RugFeedItem extends TokenEvent {
+  symbol: string;
+  creator?: string | null;
+  score: number | null;
+  band: Band | null;
+  scoreVersion?: number | null;
+}
+
+export interface RugFeedResponse {
+  items: RugFeedItem[];
+  nextCursor: string | null;
+  watcherBehind: boolean;
+  watcherLagSec: number | null;
+}
+
+export interface WatchedEventsResponse {
+  items: RugFeedItem[];
 }

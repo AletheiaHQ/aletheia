@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { useCreatorWatchlist, useWatchlist, watchStore, type WatchItem } from '../watch/watchlist';
-import { startAlerts, type Alert, type Snap } from '../watch/alerts';
+import { isLiveWatchRunning, startAlerts, type Alert, type Snap } from '../watch/alerts';
+import { useWatchAlerts } from '../watch/eventAlerts';
 import { scanServerFirst, RATE_LIMIT_WAIT_MESSAGE } from '../scan/serverFirst';
 import { isReportComplete } from '../scan/score';
 import { dexPairs } from '../chain/dex';
@@ -13,6 +14,16 @@ import type { ScanReport } from '../lib/types';
 
 const COL = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b' } as const;
 const TONE = { low: 'var(--c3)', caution: 'var(--c2)', high: 'var(--c1)' } as const;
+const EXPLORER_TX = (tx: string) => `https://elysium.kinetiq.xyz/tx/${tx}`;
+
+function getNotifPermission(): NotificationPermission | 'unsupported' {
+  try {
+    if (typeof Notification === 'undefined') return 'unsupported';
+    return Notification.permission;
+  } catch {
+    return 'unsupported';
+  }
+}
 
 function Spark({ it }: { it: WatchItem }) {
   const pts = it.history.filter((p) => p.score !== null);
@@ -66,7 +77,7 @@ async function snapshot(t: string): Promise<Snap | null> {
       supply = BigInt(await ethCall(t, '0x18160ddd'));
     } catch { creatorBalance = supply = null; }
   }
-  return { liquidityUsd: liq, liqSource, band: r.band, scoreVersion: r.scoreVersion ?? null, creatorBalance, supply };
+  return { liquidityUsd: liq, liqSource, band: r.band, scoreVersion: r.scoreVersion ?? null, creatorBalance, supply, liveWatchRunning: isLiveWatchRunning(r) };
 }
 
 /** The watchlist card in Elysium Pulse. Saved on this device; alerts are free for every visitor. */
@@ -79,7 +90,64 @@ export function Watchlist() {
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [alerts, setAlerts] = useState<{ t: string; sym: string; a: Alert; at: number }[]>([]);
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() => getNotifPermission());
+  const eventAlerts = useWatchAlerts();
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [cardVisible, setCardVisible] = useState(false);
+  const [tabVisible, setTabVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
   const items = useRef(wl.items); items.current = wl.items;
+
+  // Fix 3 (C2.4): Track real viewport visibility + tab visibility before marking alerts read
+  useEffect(() => {
+    const onVis = () => setTabVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined' && cardRef.current) {
+      io = new IntersectionObserver(
+        (entries) => {
+          const visible = entries.some((e) => {
+            if (!e.isIntersecting) return false;
+            const visH = e.intersectionRect?.height ?? 0;
+            const totalH = e.boundingClientRect?.height ?? 0;
+            if (visH > 0 || totalH > 0) {
+              const neededPx = totalH > 0 ? Math.min(150, totalH * 0.5) : 150;
+              return visH >= neededPx;
+            }
+            return true;
+          });
+          setCardVisible(visible);
+        },
+        { threshold: [0, 0.05, 0.1, 0.25, 0.5, 1] },
+      );
+      io.observe(cardRef.current);
+    }
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      io?.disconnect();
+    };
+  }, []);
+
+  // Fix 3: Mark unread event alerts read ONLY after the Watchlist card has been on screen for ~1 s in a visible tab
+  useEffect(() => {
+    if (!cardVisible || !tabVisible || eventAlerts.unreadCount <= 0) return;
+    const id = window.setTimeout(() => {
+      eventAlerts.markAllRead();
+    }, 1_000);
+    return () => window.clearTimeout(id);
+  }, [cardVisible, tabVisible, eventAlerts.unreadCount, eventAlerts.markAllRead]);
+
+  async function requestBrowserNotifications() {
+    if (typeof Notification === 'undefined' || typeof Notification.requestPermission !== 'function') {
+      setNotifPerm('unsupported');
+      return;
+    }
+    try {
+      const res = await Notification.requestPermission();
+      setNotifPerm(res);
+    } catch {
+      setNotifPerm(getNotifPermission());
+    }
+  }
 
   // refresh each watched token once when the card mounts (server-first, cached scans come back instantly)
   useEffect(() => {
@@ -126,8 +194,18 @@ export function Watchlist() {
   }
 
   return (
-    <div className="card in" id="wlCard">
-      <div className="rhead"><span className="tag">WATCHLIST</span><span>{wl.items.length} OF {lim.watch} SAVED</span></div>
+    <div className="card in" id="wlCard" ref={cardRef}>
+      <div className="rhead">
+        <span className="tag">
+          WATCHLIST
+          {eventAlerts.unreadCount > 0 && (
+            <span className="wl-badge" aria-label={`${eventAlerts.unreadCount} unread alerts`}>
+              {eventAlerts.unreadCount}
+            </span>
+          )}
+        </span>
+        <span>{wl.items.length} OF {lim.watch} SAVED</span>
+      </div>
       <div className="wl">
         {wl.items.map((it) => {
           const last = it.history[it.history.length - 1];
@@ -150,7 +228,40 @@ export function Watchlist() {
       </form>
       {msg && <p className="cnote">{msg}</p>}
       <div className="alerts">
-        {alerts.length === 0 && <p className="cnote">Alerts appear here while the site is open: liquidity down 30% or more, a risk band change, or the creator selling 1% of supply.</p>}
+        <div className="wl-notif-bar">
+          {notifPerm === 'default' && (
+            <button type="button" className="btn ghost wl-notif-btn" onClick={() => void requestBrowserNotifications()}>
+              Allow notifications
+            </button>
+          )}
+          {notifPerm === 'granted' && (
+            <span className="cnote" style={{ margin: 0 }}>Browser notifications on</span>
+          )}
+          {notifPerm === 'denied' && (
+            <span className="cnote" style={{ margin: 0, color: 'var(--c2)' }}>
+              Notifications are blocked in your browser settings. Enable them for this site to turn them back on.
+            </span>
+          )}
+        </div>
+        {alerts.length === 0 && eventAlerts.items.length === 0 && (
+          <p className="cnote">Free alerts for every visitor: creator sells, sniper dumps, liquidity drops, pool drains, fee changes, top-10 sells, and band changes.</p>
+        )}
+        {eventAlerts.items.slice(0, 6).map((ev) => (
+          <div
+            key={ev.eventKey}
+            className="al"
+            style={{ ['--c' as string]: ev.type === 'died' || ev.type === 'creator_sell' || ev.type === 'sniper_dump' ? TONE.high : TONE.caution }}
+          >
+            <i />
+            <span>
+              <Link to={'/scan/' + ev.token}><b>${ev.symbol}</b></Link> · {ev.sentence}{' '}
+              <a className="tl-tx" href={EXPLORER_TX(ev.txHash)} target="_blank" rel="noopener noreferrer" aria-label={`View transaction ${short(ev.txHash)} on Elysium explorer`}>
+                {short(ev.txHash)} ↗
+              </a>
+            </span>
+            <small>{new Date(ev.eventAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small>
+          </div>
+        ))}
         {alerts.map((x) => <div key={x.at} className="al" style={{ ['--c' as string]: TONE[x.a.tone] }}><i /><span><b>${x.sym}</b> · {x.a.text}</span><small>{new Date(x.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small></div>)}
       </div>
       {cwl.items.length > 0 && (

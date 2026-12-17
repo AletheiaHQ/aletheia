@@ -208,3 +208,166 @@ export function createScanQueue(
   };
 }
 export type ScanQueue = ReturnType<typeof createScanQueue>;
+
+export interface PartialRetrySchedulerOpts {
+  retry: (partialReport: ScanReport, lane: 'user' | 'auto') => Promise<ScanReport>;
+  onComplete: (token: string, fixed: ScanReport, lane: 'user' | 'auto') => Promise<void> | void;
+  shouldYield: (lane: 'user' | 'auto') => boolean;
+  alreadyFresh: (token: string, partialReport: ScanReport) => boolean;
+  maxAutoPending?: number;
+  userDelaysMs?: number[];
+  autoDelaysMs?: number[];
+  yieldWaitMs?: number;
+  maxYieldWaits?: number;
+  log?: (event: string, extra?: Record<string, unknown>) => void;
+}
+
+/**
+ * Bounded, single-concurrency background retry scheduler for incomplete (PARTIAL) reports.
+ * Supports both 'user' and 'auto' lanes (Letter 55 Fix 9): user retries always drain ahead of auto,
+ * auto retries are strictly capped and yield behind both visitor scans and queued/running new launches.
+ */
+export function createPartialRetryScheduler(opts: PartialRetrySchedulerOpts) {
+  const maxAutoPending = opts.maxAutoPending ?? 30;
+  const userDelays = opts.userDelaysMs ?? [10_000];
+  const autoDelays = opts.autoDelaysMs ?? [12_000, 28_000];
+  const yieldWaitMs = opts.yieldWaitMs ?? 5_000;
+  const maxYieldWaits = opts.maxYieldWaits ?? 8;
+
+  interface Entry {
+    token: string;
+    lane: 'user' | 'auto';
+    report: ScanReport;
+    attempt: number;
+    timer: ReturnType<typeof setTimeout> | null;
+    queued: boolean;
+  }
+
+  const pending = new Map<string, Entry>();
+  const readyUser: Entry[] = [];
+  const readyAuto: Entry[] = [];
+  let working = false;
+  let stopped = false;
+
+  const autoPendingCount = () => {
+    let n = 0;
+    for (const e of pending.values()) if (e.lane === 'auto') n++;
+    return n;
+  };
+
+  const waitMs = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, ms);
+      if (typeof t.unref === 'function') t.unref();
+    });
+
+  const enqueueAttempt = (entry: Entry, delayMs: number) => {
+    if (stopped) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      if (stopped || pending.get(entry.token) !== entry) return;
+      entry.queued = true;
+      if (entry.lane === 'user') readyUser.push(entry);
+      else readyAuto.push(entry);
+      void drain();
+    }, delayMs);
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+  };
+
+  const drain = async () => {
+    if (working || stopped) return;
+    working = true;
+    try {
+      while (!stopped) {
+        const entry = readyUser.shift() ?? readyAuto.shift();
+        if (!entry) break;
+        entry.queued = false;
+        if (pending.get(entry.token) !== entry) continue;
+
+        // Yield behind visitor scans (and behind new launches for auto retries)
+        for (let waited = 0; waited < maxYieldWaits && !stopped && opts.shouldYield(entry.lane); waited++) {
+          await waitMs(yieldWaitMs);
+        }
+        if (stopped || pending.get(entry.token) !== entry) continue;
+
+        if (opts.alreadyFresh(entry.token, entry.report)) {
+          pending.delete(entry.token);
+          continue;
+        }
+
+        const rt0 = Date.now();
+        const attemptNum = entry.attempt + 1;
+        const delays = entry.lane === 'user' ? userDelays : autoDelays;
+        try {
+          const fixed = await opts.retry(entry.report, entry.lane);
+          if (stopped) break;
+          const complete = isReportComplete(fixed);
+          if (complete && fixed.token) {
+            pending.delete(entry.token);
+            await opts.onComplete(entry.token, fixed, entry.lane);
+            opts.log?.('partial_retry', { token: entry.token, lane: entry.lane, attempt: attemptNum, ms: Date.now() - rt0, score: fixed.score, complete: true });
+          } else {
+            entry.report = fixed;
+            entry.attempt++;
+            if (entry.attempt < delays.length) {
+              opts.log?.('partial_retry', { token: entry.token, lane: entry.lane, attempt: attemptNum, ms: Date.now() - rt0, score: fixed.score, complete: false, willRetry: true });
+              enqueueAttempt(entry, delays[entry.attempt]);
+            } else {
+              pending.delete(entry.token);
+              opts.log?.('partial_retry', { token: entry.token, lane: entry.lane, attempt: attemptNum, ms: Date.now() - rt0, score: fixed.score, complete: false, willRetry: false });
+            }
+          }
+        } catch (e) {
+          entry.attempt++;
+          if (entry.attempt < delays.length && !stopped) {
+            opts.log?.('partial_retry_error', { token: entry.token, lane: entry.lane, attempt: attemptNum, error: String((e as Error)?.message ?? e).slice(0, 160), willRetry: true });
+            enqueueAttempt(entry, delays[entry.attempt]);
+          } else {
+            pending.delete(entry.token);
+            opts.log?.('partial_retry_error', { token: entry.token, lane: entry.lane, attempt: attemptNum, error: String((e as Error)?.message ?? e).slice(0, 160), willRetry: false });
+          }
+        }
+      }
+    } finally {
+      working = false;
+      if (!stopped && (readyUser.length > 0 || readyAuto.length > 0)) {
+        void drain();
+      }
+    }
+  };
+
+  return {
+    schedule(address: string, partialReport: ScanReport, lane: 'user' | 'auto'): boolean {
+      if (stopped) return false;
+      const k = address.toLowerCase();
+      const existing = pending.get(k);
+      if (existing) {
+        // Promote an auto retry to user priority if a visitor later gets a partial for the same token
+        if (lane === 'user' && existing.lane === 'auto') {
+          existing.lane = 'user';
+          existing.report = partialReport;
+        }
+        return false;
+      }
+      if (lane === 'auto' && autoPendingCount() >= maxAutoPending) return false;
+      const delays = lane === 'user' ? userDelays : autoDelays;
+      if (!delays.length) return false;
+      const entry: Entry = { token: k, lane, report: partialReport, attempt: 0, timer: null, queued: false };
+      pending.set(k, entry);
+      enqueueAttempt(entry, delays[0]);
+      return true;
+    },
+    stop() {
+      stopped = true;
+      for (const e of pending.values()) if (e.timer) clearTimeout(e.timer);
+      pending.clear();
+      readyUser.length = 0;
+      readyAuto.length = 0;
+    },
+    get size() {
+      const auto = autoPendingCount();
+      return { user: pending.size - auto, auto, total: pending.size };
+    },
+  };
+}

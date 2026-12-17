@@ -2,7 +2,7 @@
 /* eslint-disable */
 import { RISK, fib } from './shared';
 
-/** Starts the "six truths stage" animation inside root; returns a function that stops and cleans up everything. */
+/** Starts the "seven truths stage" animation inside root; returns a function that stops and cleans up everything. */
 export function mount(root: HTMLElement, opts: Record<string, any> = {}): () => void {
 
   let alive = true;
@@ -27,7 +27,7 @@ const decomp = document.querySelector('.decomp'), stage = document.getElementByI
 const raySvg = document.getElementById('rays'), NSV = 'http://www.w3.org/2000/svg';
 const RC = { low: 'g', mid: 'y', high: 'r', unknown: '' };
 const N = nodes.length;
-// nothing is shown until a real scan: the stage explains the six checks with no values
+// nothing is shown until a real scan: the stage explains the seven checks with no values
 const IDLE = { name: 'NO TOKEN YET', score: null, lvl: 'SCAN ONE ABOVE', c: RISK.unknown, rows: Array.from({ length: N }, () => ['', 'waiting', 'unknown']) };
 let tk = IDLE, live = false;
 const label = document.getElementById('stlabel');
@@ -78,7 +78,7 @@ function setK(i, k) {
 }
 function resetAll() { nodes.forEach(n => n.classList.remove('on')); steps.forEach(s => s.classList.remove('on', 'done')); rays.forEach((_, i) => setK(i, 0)); stage.classList.remove('final'); progs.forEach(b => b.style.transform = 'scaleX(0)'); csc.textContent = tk.score === null ? '—' : 0; }
 const sdesc = document.getElementById('sdesc');
-const IDLE_DESC = 'Paste a token address at the top and Aletheia reads these six checks for it.';
+const IDLE_DESC = 'Paste a token address at the top and Aletheia reads these seven checks for it.';
 let coreDirty = true;
 /** Waiting for a scan: the whole stage shown at once and standing still. */
 function showIdle() {

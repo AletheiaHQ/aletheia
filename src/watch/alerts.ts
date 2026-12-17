@@ -1,5 +1,5 @@
-// Watchlist alerts. Holders only (Bronze and up); they run while the site is open.
-import type { Band } from '../lib/types';
+// Watchlist snapshot alerts: free for every visitor while the site is open.
+import type { Band, ScanReport } from '../lib/types';
 
 export interface Snap {
   liquidityUsd: number | null;
@@ -8,8 +8,18 @@ export interface Snap {
   scoreVersion?: number | null;
   creatorBalance: bigint | null;
   supply: bigint | null;
+  /** True ONLY while the 24 h live watcher is actively running for this token (suppresses duplicate liquidity/creator snapshot alerts). */
+  liveWatchRunning?: boolean;
+  /** @deprecated Alias kept for existing callers; prefer liveWatchRunning. */
+  hasLiveTimeline?: boolean;
 }
 export interface Alert { kind: 'liquidity' | 'band' | 'creator'; text: string; tone: 'low' | 'caution' | 'high' }
+
+/** True only when the token's 24 h live watch is actively running (based on watchUntil timestamp, never check text). */
+export function isLiveWatchRunning(r: Pick<ScanReport, 'checks'>, nowSec = Math.floor(Date.now() / 1000)): boolean {
+  const live = r.checks.find((c) => c.id === 'live');
+  return typeof live?.watchUntil === 'number' && Number.isFinite(live.watchUntil) && nowSec < live.watchUntil;
+}
 
 const RANK: Record<Band, number> = { low: 0, caution: 1, high: 2 };
 const NAME: Record<Band, string> = { low: 'low risk', caution: 'caution', high: 'high risk' };
@@ -17,9 +27,10 @@ const NAME: Record<Band, string> = { low: 'low risk', caution: 'caution', high: 
 /** What changed between two looks at one token that is worth telling someone about. */
 export function diffSnapshot(prev: Snap, next: Snap): Alert[] {
   const out: Alert[] = [];
+  const suppressLiveDupes = Boolean(next.liveWatchRunning ?? next.hasLiveTimeline);
   // A7: compare liquidity only when both measurements come from the same source
   const sameLiqSource = (prev.liqSource ?? null) === (next.liqSource ?? null);
-  if (sameLiqSource && prev.liquidityUsd !== null && next.liquidityUsd !== null && prev.liquidityUsd > 0) {
+  if (!suppressLiveDupes && sameLiqSource && prev.liquidityUsd !== null && next.liquidityUsd !== null && prev.liquidityUsd > 0) {
     const drop = (prev.liquidityUsd - next.liquidityUsd) / prev.liquidityUsd;
     if (drop >= 0.3) out.push({ kind: 'liquidity', text: `liquidity down ${Math.round(drop * 100)}%`, tone: 'high' });
   }
@@ -28,7 +39,7 @@ export function diffSnapshot(prev: Snap, next: Snap): Alert[] {
   if (sameVersion && prev.band && next.band && prev.band !== next.band) {
     out.push({ kind: 'band', text: `now ${NAME[next.band]} (was ${NAME[prev.band]})`, tone: RANK[next.band] > RANK[prev.band] ? 'high' : 'low' });
   }
-  if (prev.creatorBalance !== null && next.creatorBalance !== null && next.supply && next.supply > 0n) {
+  if (!suppressLiveDupes && prev.creatorBalance !== null && next.creatorBalance !== null && next.supply && next.supply > 0n) {
     const sold = prev.creatorBalance - next.creatorBalance;
     // 1% of supply or more, in basis points to stay in bigint
     if (sold * 10000n >= next.supply * 100n) out.push({ kind: 'creator', text: `creator sold ${(Number((sold * 10000n) / next.supply) / 100).toFixed(1)}% of supply`, tone: 'caution' });

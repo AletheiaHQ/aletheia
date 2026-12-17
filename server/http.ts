@@ -409,7 +409,11 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     broadcast,
     launch: (l: LaunchRow) => broadcast({ type: 'launch', launch: launchView(l, undefined) }),
     scanned: (address: string, r: ScanReport) => broadcast({ type: 'scan', address: address.toLowerCase(), report: r, score: r.score, band: r.band, forcedHigh: r.forcedHigh ?? null, forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []) }),
-    event: (address: string, ev: TokenEvent) => broadcast({ type: 'event', address: address.toLowerCase(), event: ev }),
+    event: (
+      address: string,
+      ev: TokenEvent,
+      meta?: { symbol?: string; creator?: string | null; score?: number | null; band?: ScanReport['band']; scoreVersion?: number | null },
+    ) => broadcast({ type: 'event', address: address.toLowerCase(), event: ev, ...(meta ?? {}) }),
     head: (f: Freshness) => broadcast({ type: 'head', freshness: f }),
     get clients() { return wss.clients.size; },
     close,

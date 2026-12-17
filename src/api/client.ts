@@ -1,5 +1,5 @@
 // Browser client for the unified Aletheia server routes. Every call resolves safely; none throws.
-import type { ScanReport, Stats, PulseData, AskReply as Reply, TokenEventsResponse } from '../lib/types';
+import type { ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, WatchedEventsResponse } from '../lib/types';
 export type AskReply = Reply & { left: number };
 export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy' | 'limit';
 export type ScanApiResult = {
@@ -168,6 +168,27 @@ export const api = {
   events: async (address: string, signal?: AbortSignal): Promise<TokenEventsResponse | null> => {
     const res = await call<TokenEventsResponse>(`/v1/events/${encodeURIComponent(address)}`, { signal }, 10_000);
     if (!res || !Array.isArray(res.events) || !Array.isArray(res.gaps)) return null;
+    return res;
+  },
+  rugFeed: async (limit = 30, before?: string | null, signal?: AbortSignal): Promise<RugFeedResponse | null> => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (before) qs.set('before', before);
+    const res = await call<RugFeedResponse>(`/v1/events?${qs.toString()}`, { signal }, 10_000);
+    if (!res || !Array.isArray(res.items)) return null;
+    return res;
+  },
+  watchedEvents: async (
+    tokens: string[],
+    creators: string[],
+    since: number,
+    signal?: AbortSignal,
+  ): Promise<WatchedEventsResponse | null> => {
+    const res = await call<WatchedEventsResponse>(
+      '/v1/events/watched',
+      { method: 'POST', body: JSON.stringify({ tokens, creators, since }), signal },
+      10_000,
+    );
+    if (!res || !Array.isArray(res.items)) return null;
     return res;
   },
   launches: (limit = 20) => call<{ launches: { token: string; symbol: string; launchpad: string; creator: string; block: number; timestamp: number; score: number | null; band: ScanReport['band']; scanned: boolean; liquidityUsd?: number | null; quoteLiquidityUsd?: number | null; launchFarm?: boolean; creatorLaunches24h?: number }[]; freshness: { head: number; indexed: number; ts: number } | null }>(`/v1/launches?limit=${limit}`),

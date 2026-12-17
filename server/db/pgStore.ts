@@ -1,5 +1,7 @@
 import { Pool } from 'pg';
-import type { Band, FirstScoreRecord, Launchpad, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
+import type { Band, FirstScoreRecord, Launchpad, RugFeedItem, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
+import { short } from '../../src/lib/address';
+import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../../src/scan/score';
 import { SCHEMA_SQL } from './schema';
@@ -15,6 +17,8 @@ import {
   type ScanRow,
   type WatchedTokenRow,
 } from '../types';
+
+const cleanText = (s: string) => s.replace(/\u0000/g, '');
 
 export interface QueryResultLike<R = Record<string, unknown>> {
   rows: R[];
@@ -310,10 +314,10 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
           ev.eventKey,
           ev.token.toLowerCase(),
           ev.type,
-          ev.block,
+          Math.trunc(ev.block),
           ev.txHash.toLowerCase(),
-          ev.logIndex,
-          ev.eventAt,
+          Math.trunc(ev.logIndex),
+          Math.floor(ev.eventAt),
           ev.sentence,
           JSON.stringify(ev.data ?? {}),
         ],
@@ -424,20 +428,220 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         [eventKey, sentence, JSON.stringify(data ?? {})],
       );
     },
+    async listFeedEvents({ limit, before }) {
+      type FeedRow = {
+        event_key: string;
+        token: string;
+        type: TokenEventType;
+        block: string | number;
+        tx_hash: string;
+        log_index: number;
+        event_at: string | number;
+        sentence: string;
+        data_json: string;
+        symbol: string | null;
+        creator: string | null;
+        report_json: string | null;
+      };
+      const items: RugFeedItem[] = [];
+      let cur: { eventAt: number; block: number; logIndex: number; eventKey?: string } | null = before ?? null;
+      let exhausted = false;
+      // Pre-filter wash_pattern and single-wallet top10_sell in SQL so 1000/hr single sells never swamp the query;
+      // loop up to 4 batches in case liquidity_drop (<50%) or multi-wallet (<10%) rows are filtered out in JS.
+      // Order + cursor include event_key so sibling events sharing (event_at, block, log_index) are never dropped.
+      for (let round = 0; round < 4 && items.length <= limit; round++) {
+        const batchLim = Math.min(200, Math.max(60, (limit + 1) * 3));
+        const params: unknown[] = [CURRENT_SCORE_VERSION, batchLim];
+        let curClause = '';
+        if (cur) {
+          if (cur.eventKey !== undefined) {
+            params.push(cur.eventAt, cur.block, cur.logIndex, cur.eventKey);
+            curClause = 'AND (e.event_at, e.block, e.log_index, e.event_key) < ($3, $4, $5, $6)';
+          } else {
+            params.push(cur.eventAt, cur.block, cur.logIndex);
+            curClause = 'AND (e.event_at, e.block, e.log_index) < ($3, $4, $5)';
+          }
+        }
+        const r = await pool.query<FeedRow>(
+          `SELECT e.event_key, e.token, e.type, e.block, e.tx_hash, e.log_index, e.event_at, e.sentence, e.data_json,
+                  w.symbol, w.creator, rs.report_json
+           FROM token_events e
+           LEFT JOIN watched_tokens w ON w.token = e.token
+           LEFT JOIN report_snapshots rs ON rs.address = e.token AND rs.score_version = $1
+           WHERE (
+             e.type IN ('creator_sell', 'sniper_dump', 'died', 'fee_change', 'liquidity_drop')
+             OR (e.type = 'top10_sell' AND e.data_json LIKE '%"wallets":%')
+           )
+           ${curClause}
+           ORDER BY e.event_at DESC, e.block DESC, e.log_index DESC, e.event_key DESC
+           LIMIT $2`,
+          params,
+        );
+        if (!r.rows.length) {
+          exhausted = true;
+          break;
+        }
+        for (const x of r.rows) {
+          let data: Record<string, unknown> = {};
+          try { data = JSON.parse(x.data_json) as Record<string, unknown>; } catch { /* empty */ }
+          const ev: TokenEvent = {
+            eventKey: x.event_key,
+            token: x.token,
+            type: x.type,
+            block: Number(x.block),
+            txHash: x.tx_hash,
+            logIndex: Number(x.log_index),
+            eventAt: Number(x.event_at),
+            sentence: x.sentence,
+            data,
+          };
+          if (!isRugFeedEvent(ev)) continue;
+          let snapScore: number | null = null;
+          let snapBand: Band | null = null;
+          let snapSym: string | null = null;
+          if (x.report_json) {
+            try {
+              const rep = JSON.parse(x.report_json) as ScanReport;
+              if (rep.score !== null && rep.score !== undefined && rep.band) {
+                snapScore = rep.score;
+                snapBand = rep.band;
+              }
+              if (rep.token?.symbol) snapSym = rep.token.symbol;
+            } catch { /* ignore */ }
+          }
+          items.push({
+            ...ev,
+            symbol: x.symbol || snapSym || short(x.token),
+            creator: x.creator ?? null,
+            score: snapScore,
+            band: snapBand,
+            scoreVersion: snapScore !== null ? CURRENT_SCORE_VERSION : null,
+          });
+          if (items.length > limit) break;
+        }
+        const tail = r.rows[r.rows.length - 1];
+        cur = { eventAt: Number(tail.event_at), block: Number(tail.block), logIndex: Number(tail.log_index), eventKey: tail.event_key };
+        if (r.rows.length < batchLim) {
+          exhausted = true;
+          break;
+        }
+      }
+      if (items.length > limit) {
+        const page = items.slice(0, limit);
+        const last = page[page.length - 1];
+        return {
+          items: page,
+          hasMore: true,
+          nextCursor: { eventAt: last.eventAt, block: last.block, logIndex: last.logIndex, eventKey: last.eventKey },
+        };
+      }
+      // After 4 rounds with fewer items than limit and more DB rows left, return tail cursor instead of "no more"
+      if (!exhausted && cur && cur.eventKey) {
+        return {
+          items,
+          hasMore: true,
+          nextCursor: { eventAt: cur.eventAt, block: cur.block, logIndex: cur.logIndex, eventKey: cur.eventKey },
+        };
+      }
+      return { items, hasMore: false, nextCursor: null };
+    },
+    async listWatchedEventsSince({ tokens, creators, since, limit }) {
+      const toks = [...new Set(tokens.map((t) => t.toLowerCase()))];
+      const crs = [...new Set(creators.map((c) => c.toLowerCase()))];
+      if (!toks.length && !crs.length) return [];
+      const tokSet = new Set(toks);
+      type WRow = {
+        event_key: string;
+        token: string;
+        type: TokenEventType;
+        block: string | number;
+        tx_hash: string;
+        log_index: number;
+        event_at: string | number;
+        sentence: string;
+        data_json: string;
+        symbol: string | null;
+        creator: string | null;
+        report_json: string | null;
+      };
+      const fetchLim = Math.min(600, Math.max(limit * 2, 200));
+      const r = await pool.query<WRow>(
+        `SELECT e.event_key, e.token, e.type, e.block, e.tx_hash, e.log_index, e.event_at, e.sentence, e.data_json,
+                w.symbol, w.creator, rs.report_json
+         FROM token_events e
+         LEFT JOIN watched_tokens w ON w.token = e.token
+         LEFT JOIN report_snapshots rs ON rs.address = e.token AND rs.score_version = $1
+         WHERE e.event_at > $2
+           AND (
+             (e.token = ANY($3::text[]) AND e.type <> 'wash_pattern')
+             OR (
+               w.creator IS NOT NULL AND w.creator = ANY($4::text[])
+               AND (
+                 e.type IN ('creator_sell', 'sniper_dump', 'died', 'fee_change', 'liquidity_drop')
+                 OR (e.type = 'top10_sell' AND e.data_json LIKE '%"wallets":%')
+               )
+             )
+           )
+         ORDER BY e.event_at DESC, e.block DESC, e.log_index DESC, e.event_key DESC
+         LIMIT $5`,
+        [CURRENT_SCORE_VERSION, since, toks, crs, fetchLim],
+      );
+      const out: RugFeedItem[] = [];
+      for (const x of r.rows) {
+        let data: Record<string, unknown> = {};
+        try { data = JSON.parse(x.data_json) as Record<string, unknown>; } catch { /* empty */ }
+        const ev: TokenEvent = {
+          eventKey: x.event_key,
+          token: x.token,
+          type: x.type,
+          block: Number(x.block),
+          txHash: x.tx_hash,
+          logIndex: Number(x.log_index),
+          eventAt: Number(x.event_at),
+          sentence: x.sentence,
+          data,
+        };
+        const isWT = tokSet.has(ev.token);
+        if (!isWatchAlertEvent(ev, isWT)) continue;
+        let snapScore: number | null = null;
+        let snapBand: Band | null = null;
+        let snapSym: string | null = null;
+        if (x.report_json) {
+          try {
+            const rep = JSON.parse(x.report_json) as ScanReport;
+            if (rep.score !== null && rep.score !== undefined && rep.band) {
+              snapScore = rep.score;
+              snapBand = rep.band;
+            }
+            if (rep.token?.symbol) snapSym = rep.token.symbol;
+          } catch { /* ignore */ }
+        }
+        out.push({
+          ...ev,
+          symbol: x.symbol || snapSym || short(x.token),
+          creator: x.creator ?? null,
+          score: snapScore,
+          band: snapBand,
+          scoreVersion: snapScore !== null ? CURRENT_SCORE_VERSION : null,
+        });
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
     async putWatchedToken(row) {
       await pool.query(
         'INSERT INTO watched_tokens (token, symbol, launchpad, creator, created_block, created_at, watch_until, watched_from_launch, state_json, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (token) DO UPDATE SET symbol = EXCLUDED.symbol, launchpad = EXCLUDED.launchpad, creator = EXCLUDED.creator, watch_until = EXCLUDED.watch_until, state_json = EXCLUDED.state_json, updated_at = EXCLUDED.updated_at',
         [
           row.token.toLowerCase(),
-          row.symbol,
+          cleanText(row.symbol),
           row.launchpad ?? null,
           row.creator ? row.creator.toLowerCase() : null,
-          row.createdBlock,
-          row.createdAt,
-          row.watchUntil,
+          Math.trunc(row.createdBlock),
+          Math.floor(row.createdAt),
+          Math.floor(row.watchUntil),
           row.watchedFromLaunch,
-          row.stateJson,
-          row.updatedAt,
+          cleanText(row.stateJson),
+          Math.floor(row.updatedAt),
         ],
       );
     },
@@ -502,13 +706,42 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         updatedAt: Number(x.updated_at),
       }));
     },
+    async listPendingForcedRescores() {
+      const r = await pool.query<{
+        token: string;
+        symbol: string;
+        launchpad: Launchpad | null;
+        creator: string | null;
+        created_block: string | number;
+        created_at: string | number;
+        watch_until: string | number;
+        watched_from_launch: boolean;
+        state_json: string;
+        updated_at: string | number;
+      }>(
+        'SELECT token, symbol, launchpad, creator, created_block, created_at, watch_until, watched_from_launch, state_json, updated_at FROM watched_tokens WHERE state_json LIKE $1 ORDER BY updated_at DESC LIMIT 500',
+        ['%"creator1hRescoreNeeded":true%'],
+      );
+      return r.rows.map((x) => ({
+        token: x.token,
+        symbol: x.symbol,
+        launchpad: x.launchpad,
+        creator: x.creator,
+        createdBlock: Number(x.created_block),
+        createdAt: Number(x.created_at),
+        watchUntil: Number(x.watch_until),
+        watchedFromLaunch: Boolean(x.watched_from_launch),
+        stateJson: x.state_json,
+        updatedAt: Number(x.updated_at),
+      }));
+    },
     async putFirstScore(rec) {
       const r = await pool.query<{ token: string }>(
         'INSERT INTO first_scores (token, block, scored_at, score_version, band, score, checks_json, forced_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (token) DO NOTHING RETURNING token',
         [
           rec.token.toLowerCase(),
-          rec.block,
-          rec.scoredAt,
+          rec.block !== null ? Math.trunc(rec.block) : null,
+          Math.floor(rec.scoredAt),
           rec.scoreVersion,
           rec.band,
           rec.score,
@@ -548,7 +781,7 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
     async recordWatchGap(gap) {
       await pool.query(
         'INSERT INTO watch24_gaps (from_block, to_block, reason, recorded_at) VALUES ($1, $2, $3, $4)',
-        [gap.fromBlock, gap.toBlock, gap.reason, gap.recordedAt],
+        [Math.trunc(gap.fromBlock), Math.trunc(gap.toBlock), gap.reason, Math.floor(gap.recordedAt)],
       );
     },
     async getWatchGaps(sinceBlock, limit = 50) {
@@ -584,13 +817,39 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         pool.query('DELETE FROM creator_counts WHERE day < $1', [minDay]),
         pool.query('DELETE FROM creator_hour_counts WHERE hour < $1', [minHour]),
         pool.query('DELETE FROM token_events WHERE event_at < $1', [minEventSec]),
-        pool.query('DELETE FROM watched_tokens WHERE watch_until < $1', [minWatchedUntil]),
+        pool.query(
+          'DELETE FROM watched_tokens WHERE watch_until < $1 AND state_json NOT LIKE $2',
+          [minWatchedUntil, '%"creator1hForcedFired":true%'],
+        ),
         pool.query('DELETE FROM watch24_gaps WHERE recorded_at < $1', [minGapSec]),
         pool.query(
           'DELETE FROM report_snapshots WHERE score_version <> $1 OR updated_at < $2 OR address IN (SELECT address FROM report_snapshots WHERE score_version = $1 ORDER BY updated_at DESC OFFSET $3)',
           [CURRENT_SCORE_VERSION, minSnapMs, REPORT_SNAPSHOT_MAX_ROWS],
         ),
       ]);
+      // Compact post-24h forced-HIGH rows to only their first-hour fields so long-term DB footprint stays tiny
+      const toCompact = await pool.query<{ token: string; state_json: string }>(
+        `SELECT token, state_json FROM watched_tokens
+         WHERE watch_until < $1 AND state_json LIKE $2 AND state_json LIKE '%"pools":%'
+         LIMIT 500`,
+        [nowSec, '%"creator1hForcedFired":true%'],
+      );
+      for (const row of toCompact.rows) {
+        try {
+          const st = JSON.parse(row.state_json) as Record<string, unknown>;
+          const compact: Record<string, unknown> = {
+            creator1hSoldWei: st.creator1hSoldWei ?? '0',
+            creator1hSoldPct: st.creator1hSoldPct ?? 0,
+            creator1hTxHashes: Array.isArray(st.creator1hTxHashes) ? st.creator1hTxHashes.slice(0, 20) : [],
+            creator1hForcedFired: true,
+          };
+          if (st.creator1hRescoreNeeded === true) compact.creator1hRescoreNeeded = true;
+          await pool.query('UPDATE watched_tokens SET state_json = $2 WHERE token = $1', [
+            row.token,
+            JSON.stringify(compact),
+          ]);
+        } catch { /* ignore */ }
+      }
     },
     async close() { await pool.end(); },
   };

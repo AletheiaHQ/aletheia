@@ -11,7 +11,7 @@ import type { CheckResult, Launch, ScanReport } from '../lib/types';
 
 const COLOR = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', none: '#8a8984' };
 const ROW_LEVEL = { low: 'low', caution: 'mid', high: 'high', unknown: 'unknown' } as const;
-const NAMES: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
+const NAMES: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials', live: 'Live behaviour' };
 const IDS = Object.keys(NAMES) as CheckResult['id'][];
 const ago = (ts: number) => { const s = Math.max(0, Math.round(Date.now() / 1000 - ts)); return s < 60 ? s + 's ago' : Math.round(s / 60) + 'm ago'; };
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));

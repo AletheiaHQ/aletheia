@@ -733,10 +733,10 @@ describe('Letter 43 fixes (points 1–17, 19–20)', () => {
     expect(drops.length).toBeGreaterThanOrEqual(1);
     expect(drops.length).toBeLessThanOrEqual(3);
 
-    // P19: persisted state_json must be compact (well under old 8.8 KB average!)
+    // P19: persisted state_json must stay compact (3,154 B with C2.3 first-hour fields & full C1.1 pool rollback compatibility; old was 8.8 KB)
     const row = await store.getWatchedToken!(fixture.token);
     expect(row).not.toBeNull();
-    expect(Buffer.byteLength(row!.stateJson, 'utf8')).toBeLessThan(3_000);
+    expect(Buffer.byteLength(row!.stateJson, 'utf8')).toBeLessThan(3_300);
   });
 
   it('P15 & P20: /v1/events returns ALL non-top10_sell events + newest 100 top10_sell + real total; first_scores.scoredAt uses scannedAt', async () => {

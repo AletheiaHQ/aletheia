@@ -40,7 +40,7 @@ function useScanSlots(ref: React.RefObject<HTMLDivElement>) {
 const LV = { low: 'low', caution: 'mid', high: 'high', unknown: 'unknown' } as const;
 const COL = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b' } as const;
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
-/** A real report in the shape the six-truths stage draws. */
+/** A real report in the shape the seven-truths stage draws. */
 function toStage(r: ScanReport) {
   const partial = !isReportComplete(r);
   const neutralLow = partial && r.band === 'low' && forcedHighList(r).length === 0;
@@ -59,7 +59,7 @@ export default function Home() {
   const scanInHero = useLiveHero(ref, go);
   const [report, setReport] = useState<ScanReport | null>(null);
   const [scanning, setScanning] = useState(false);
-  // one scan feeds the hero card, the six-truths stage and the report section; before it, all three wait
+  // one scan feeds the hero card, the seven-truths stage and the report section; before it, all three wait
   // instant = coming back to Home: show the saved result as it was, without replaying the animation
   const scan = useCallback(async (a: string, instant = false) => {
     setScanning(true); setReport(null);

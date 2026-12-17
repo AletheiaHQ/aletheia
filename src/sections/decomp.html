@@ -2,7 +2,7 @@
   <div class="pin"><div class="wrap">
     <div>
       <div class="kicker rv">HOW ALETHEIA READS A TOKEN</div>
-      <h2>One token in.<br><em>Six truths</em> out.</h2>
+      <h2>One token in.<br><em>Seven truths</em> out.</h2>
       <div class="steps" id="steps">
         <div class="step"><span class="no">01</span><h3>Creator</h3><span class="res">waiting</span><p>Every token this wallet launched before on Montra, Ascend and Eleos, and whether its pool still has liquidity.</p></div>
         <div class="step"><span class="no">02</span><h3>Holders</h3><span class="res">waiting</span><p>How much of the supply the ten largest wallets hold, launch-block buying, and tokens parked in secondary pools.</p></div>
@@ -10,6 +10,7 @@
         <div class="step"><span class="no">04</span><h3>Liquidity</h3><span class="res">waiting</span><p>Real on-chain quote depth and two-sided curve value read straight from the Uniswap v4 pool manager.</p></div>
         <div class="step"><span class="no">05</span><h3>Contract + hook</h3><span class="res">waiting</span><p>Standard launchpad code vs. owner powers, upgradeable proxies, and every Uniswap v4 hook permission in plain English.</p></div>
         <div class="step"><span class="no">06</span><h3>Socials</h3><span class="res">waiting</span><p>Whether the token lists a website and social accounts.</p></div>
+        <div class="step"><span class="no">07</span><h3>Live behaviour</h3><span class="res">waiting</span><p>First 24 h on-chain events: creator sells, sniper dumps, liquidity drops and pool drains.</p></div>
       </div>
       <p class="sdesc" id="sdesc">Every token this wallet launched before on Montra, Ascend and Eleos, and whether its pool still has liquidity.</p>
     </div>
@@ -17,13 +18,14 @@
       <span class="exlabel stagelabel" id="stlabel">WAITING FOR A SCAN</span><canvas id="core"></canvas>
       <svg id="rays"></svg>
       <div class="node" data-i="0" style="left:50%;top:9%;--c:#8a8984"><div class="t">CREATOR</div><div class="v"><i></i>—</div></div>
-      <div class="node" data-i="1" style="left:85%;top:29%;--c:#8a8984"><div class="t">HOLDERS</div><div class="v"><i></i>—</div></div>
-      <div class="node" data-i="2" style="left:85%;top:71%;--c:#8a8984"><div class="t">EXIT</div><div class="v"><i></i>—</div></div>
-      <div class="node" data-i="3" style="left:50%;top:91%;--c:#8a8984"><div class="t">LIQUIDITY</div><div class="v"><i></i>—</div></div>
-      <div class="node" data-i="4" style="left:15%;top:71%;--c:#8a8984"><div class="t">CONTRACT + HOOK</div><div class="v"><i></i>—</div></div>
-      <div class="node" data-i="5" style="left:15%;top:29%;--c:#8a8984"><div class="t">SOCIALS</div><div class="v"><i></i>—</div></div>
+      <div class="node" data-i="1" style="left:79%;top:24%;--c:#8a8984"><div class="t">HOLDERS</div><div class="v"><i></i>—</div></div>
+      <div class="node" data-i="2" style="left:86%;top:59%;--c:#8a8984"><div class="t">EXIT</div><div class="v"><i></i>—</div></div>
+      <div class="node" data-i="3" style="left:66%;top:87%;--c:#8a8984"><div class="t">LIQUIDITY</div><div class="v"><i></i>—</div></div>
+      <div class="node" data-i="4" style="left:34%;top:87%;--c:#8a8984"><div class="t">CONTRACT + HOOK</div><div class="v"><i></i>—</div></div>
+      <div class="node" data-i="5" style="left:14%;top:59%;--c:#8a8984"><div class="t">SOCIALS</div><div class="v"><i></i>—</div></div>
+      <div class="node" data-i="6" style="left:21%;top:24%;--c:#8a8984"><div class="t">LIVE BEHAVIOUR</div><div class="v"><i></i>—</div></div>
       <div class="center"><div class="tk">NO TOKEN YET</div><div class="sc" id="csc">—</div><div class="lv">SCAN ONE ABOVE</div></div>
-      <div class="progress" id="prog"><i><b></b></i><i><b></b></i><i><b></b></i><i><b></b></i><i><b></b></i><i><b></b></i></div>
+      <div class="progress" id="prog"><i><b></b></i><i><b></b></i><i><b></b></i><i><b></b></i><i><b></b></i><i><b></b></i><i><b></b></i></div>
     </div>
   </div></div>
 </section>

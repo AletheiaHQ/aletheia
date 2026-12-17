@@ -11,6 +11,7 @@ import { api } from '../api/client';
 import { pagesFor, useSession } from '../wallet/session';
 import { signOut } from '../wallet/connect';
 import { short } from '../lib/address';
+import { useWatchAlerts } from '../watch/eventAlerts';
 
 /** The menu pages, in order. Holders joins this list on launch day. */
 const usePages = () => pagesFor(useSession().launched);
@@ -36,7 +37,7 @@ function WalletButton() {
   );
 }
 
-function Nav({ block }: { block: number | null }) {
+function Nav({ block, unreadAlerts }: { block: number | null; unreadAlerts: number }) {
   const PAGES = usePages();
   const [scrolled, setScrolled] = useState(false);
   useEffect(() => {
@@ -48,7 +49,16 @@ function Nav({ block }: { block: number | null }) {
     <nav id="nav" className={scrolled ? 'scrolled' : ''}><div className="wrap">
       <Link className="logo" to="/"><Logo />ALETHEIA</Link>
       <div className="links" id="pages">
-        {PAGES.map((p) => <NavLink key={p.path} to={p.path} end={p.path === '/'} className={({ isActive }) => (isActive ? 'cur' : '')}>{p.name}</NavLink>)}
+        {PAGES.map((p) => (
+          <NavLink key={p.path} to={p.path} end={p.path === '/'} className={({ isActive }) => (isActive ? 'cur' : '')}>
+            {p.name}
+            {p.path === '/live' && unreadAlerts > 0 && (
+              <span className="nav-badge" aria-label={`${unreadAlerts} unread watchlist alerts`}>
+                {unreadAlerts > 99 ? '99+' : unreadAlerts}
+              </span>
+            )}
+          </NavLink>
+        ))}
       </div>
       <div className="navr">
         <span className="chip" title="Elysium is answering">
@@ -68,13 +78,19 @@ const ICONS: Record<string, ReactNode> = {
   Docs: <><path d="M6 3h9l4 4v14H6Z" /><path d="M9 12h7M9 16h7" /></>,
 };
 
-function TabBar() {
+function TabBar({ unreadAlerts }: { unreadAlerts: number }) {
   const PAGES = usePages();
   return (
     <div className="tabbar" id="tabbar" role="navigation" aria-label="Pages">
       {PAGES.map((p) => (
         <NavLink key={p.path} to={p.path} end={p.path === '/'} className={({ isActive }) => (isActive ? 'cur' : '')}>
-          <svg viewBox="0 0 24 24">{ICONS[p.name]}</svg>{p.name}
+          <svg viewBox="0 0 24 24">{ICONS[p.name]}</svg>
+          {p.name}
+          {p.path === '/live' && unreadAlerts > 0 && (
+            <span className="nav-badge" aria-label={`${unreadAlerts} unread watchlist alerts`}>
+              {unreadAlerts > 99 ? '99+' : unreadAlerts}
+            </span>
+          )}
         </NavLink>
       ))}
     </div>
@@ -142,6 +158,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const [loaded, setLoaded] = useState(false);
   const { hash } = useLocation();
   const navigate = useNavigate();
+  const { unreadCount } = useWatchAlerts();
   // new page: top, or the section named in the hash (e.g. /live#walletCard)
   useEffect(() => {
     try {
@@ -182,12 +199,12 @@ export function Shell({ children }: { children: ReactNode }) {
     <>
       <div className="grain" />
       <div className={'loader-wrap' + (loaded ? ' done' : '')} dangerouslySetInnerHTML={{ __html: loaded ? loaderHtml.replace('class="loader"', 'class="loader done"') : loaderHtml }} />
-      <Nav block={block} />
+      <Nav block={block} unreadAlerts={unreadCount} />
       <ChainBanner />
       <main key={pathname}>{children}</main>
       <Pager />
       <Footer />
-      <TabBar />
+      <TabBar unreadAlerts={unreadCount} />
       <Toasts />
     </>
   );

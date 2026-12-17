@@ -21,7 +21,16 @@ export type WsEvent =
   | { type: 'hello'; freshness: WsFreshness | null; launches: WsLaunch[] }
   | { type: 'launch'; launch: WsLaunch }
   | { type: 'scan'; address: string; report: ScanReport; score: number | null; band: ScanReport['band']; forcedHigh?: ForcedHigh | null; forcedHighs?: ForcedHigh[] }
-  | { type: 'event'; address: string; event: TokenEvent }
+  | {
+      type: 'event';
+      address: string;
+      event: TokenEvent;
+      symbol?: string;
+      creator?: string | null;
+      score?: number | null;
+      band?: ScanReport['band'];
+      scoreVersion?: number | null;
+    }
   | { type: 'head'; freshness: WsFreshness };
 
 type Listener = (ev: WsEvent) => void;

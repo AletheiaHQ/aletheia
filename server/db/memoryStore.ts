@@ -1,4 +1,6 @@
-import type { FirstScoreRecord, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
+import type { FirstScoreRecord, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
+import { short } from '../../src/lib/address';
+import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../../src/scan/score';
 import {
@@ -300,6 +302,79 @@ export function createMemoryStore(): AppStore {
       if (!prev) return;
       tokenEvents.set(eventKey, { ...prev, sentence, data: { ...data } });
     },
+    async listFeedEvents({ limit, before }) {
+      const enrich = (e: TokenEvent): RugFeedItem => {
+        const w = watchedTokens.get(e.token);
+        const snap = reportSnapshots.get(e.token);
+        const validSnap = snap && snap.scoreVersion === CURRENT_SCORE_VERSION ? snap.report : null;
+        return {
+          ...e,
+          data: { ...(e.data ?? {}) },
+          symbol: w?.symbol || validSnap?.token?.symbol || short(e.token),
+          creator: w?.creator ?? validSnap?.token?.creator ?? null,
+          score: validSnap?.score ?? null,
+          band: validSnap?.band ?? null,
+          scoreVersion: validSnap ? CURRENT_SCORE_VERSION : null,
+        };
+      };
+      const filtered = [...tokenEvents.values()]
+        .filter((e) => {
+          if (!isRugFeedEvent(e)) return false;
+          if (!before) return true;
+          if (e.eventAt !== before.eventAt) return e.eventAt < before.eventAt;
+          if (e.block !== before.block) return e.block < before.block;
+          if (e.logIndex !== before.logIndex) return e.logIndex < before.logIndex;
+          if (before.eventKey !== undefined) return e.eventKey < before.eventKey;
+          return false;
+        })
+        .sort(
+          (a, b) =>
+            b.eventAt - a.eventAt ||
+            b.block - a.block ||
+            b.logIndex - a.logIndex ||
+            (b.eventKey > a.eventKey ? 1 : b.eventKey < a.eventKey ? -1 : 0),
+        );
+      const hasMore = filtered.length > limit;
+      const slice = filtered.slice(0, limit).map(enrich);
+      const last = slice.length > 0 ? slice[slice.length - 1] : null;
+      const nextCursor = hasMore && last
+        ? { eventAt: last.eventAt, block: last.block, logIndex: last.logIndex, eventKey: last.eventKey }
+        : null;
+      return { items: slice, hasMore, nextCursor };
+    },
+    async listWatchedEventsSince({ tokens, creators, since, limit }) {
+      const tokSet = new Set(tokens.map((t) => t.toLowerCase()));
+      const crSet = new Set(creators.map((c) => c.toLowerCase()));
+      if (!tokSet.size && !crSet.size) return [];
+      const creatorTokens = new Set<string>();
+      for (const w of watchedTokens.values()) {
+        if (w.creator && crSet.has(w.creator.toLowerCase())) creatorTokens.add(w.token);
+      }
+      const out: RugFeedItem[] = [];
+      const sorted = [...tokenEvents.values()]
+        .filter((e) => e.eventAt > since)
+        .sort((a, b) => b.eventAt - a.eventAt || b.block - a.block || b.logIndex - a.logIndex);
+      for (const e of sorted) {
+        const isWT = tokSet.has(e.token);
+        const isWC = creatorTokens.has(e.token);
+        if (!isWT && !isWC) continue;
+        if (!isWatchAlertEvent(e, isWT)) continue;
+        const w = watchedTokens.get(e.token);
+        const snap = reportSnapshots.get(e.token);
+        const validSnap = snap && snap.scoreVersion === CURRENT_SCORE_VERSION ? snap.report : null;
+        out.push({
+          ...e,
+          data: { ...(e.data ?? {}) },
+          symbol: w?.symbol || validSnap?.token?.symbol || short(e.token),
+          creator: w?.creator ?? validSnap?.token?.creator ?? null,
+          score: validSnap?.score ?? null,
+          band: validSnap?.band ?? null,
+          scoreVersion: validSnap ? CURRENT_SCORE_VERSION : null,
+        });
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
     async putWatchedToken(row) {
       watchedTokens.set(row.token.toLowerCase(), { ...row, token: row.token.toLowerCase(), creator: row.creator ? row.creator.toLowerCase() : null });
     },
@@ -308,6 +383,9 @@ export function createMemoryStore(): AppStore {
     },
     async listActiveWatchedTokens(nowSec) {
       return [...watchedTokens.values()].filter((r) => r.watchUntil >= nowSec);
+    },
+    async listPendingForcedRescores() {
+      return [...watchedTokens.values()].filter((r) => r.stateJson.includes('"creator1hRescoreNeeded":true'));
     },
     async putFirstScore(rec) {
       const k = rec.token.toLowerCase();
@@ -343,7 +421,26 @@ export function createMemoryStore(): AppStore {
       const minEventSec = nowSec - 30 * 86_400;
       for (const [k, v] of tokenEvents) if (v.eventAt < minEventSec) tokenEvents.delete(k);
       const minWatchedUntil = nowSec - 7 * 86_400;
-      for (const [k, v] of watchedTokens) if (v.watchUntil < minWatchedUntil) watchedTokens.delete(k);
+      for (const [k, v] of watchedTokens) {
+        if (v.watchUntil < nowSec && v.stateJson.includes('"creator1hForcedFired":true')) {
+          try {
+            const st = JSON.parse(v.stateJson) as Record<string, unknown>;
+            if (st.pools !== undefined || st.liveBalances !== undefined || st.recentBuys !== undefined) {
+              const compact: Record<string, unknown> = {
+                creator1hSoldWei: st.creator1hSoldWei ?? '0',
+                creator1hSoldPct: st.creator1hSoldPct ?? 0,
+                creator1hTxHashes: Array.isArray(st.creator1hTxHashes) ? st.creator1hTxHashes.slice(0, 20) : [],
+                creator1hForcedFired: true,
+              };
+              if (st.creator1hRescoreNeeded === true) compact.creator1hRescoreNeeded = true;
+              v.stateJson = JSON.stringify(compact);
+            }
+          } catch { /* keep as-is */ }
+        }
+        if (v.watchUntil < minWatchedUntil && !v.stateJson.includes('"creator1hForcedFired":true')) {
+          watchedTokens.delete(k);
+        }
+      }
       const minGapSec = nowSec - 7 * 86_400;
       for (let i = watchGaps.length - 1; i >= 0; i--) if (watchGaps[i].recordedAt < minGapSec) watchGaps.splice(i, 1);
       trimSnapshots(nowMs, CURRENT_SCORE_VERSION);

@@ -208,10 +208,10 @@ describe('Stage 1 B2: Hook X-ray, Exit simulator, six checks, Refresh & Ask quot
     expect(blocked.testedCount).toBe(2);
   });
 
-  it('B2.5 Six checks, CURRENT_SCORE_VERSION = 2, multi-reason Forced HIGH ordering & compact Radar', () => {
-    expect(CURRENT_SCORE_VERSION).toBe(2);
-    expect(CHECK_IDS).toEqual(['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials']);
-    expect(SCORE.weights).toEqual({ creator: 0.25, holders: 0.20, exit: 0.15, liquidity: 0.15, contract: 0.15, socials: 0.05 });
+  it('B2.5 Seven checks (C2.2), CURRENT_SCORE_VERSION = 3, multi-reason Forced HIGH ordering & compact Radar', () => {
+    expect(CURRENT_SCORE_VERSION).toBe(3);
+    expect(CHECK_IDS).toEqual(['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials', 'live']);
+    expect(SCORE.weights).toEqual({ creator: 0.25, holders: 0.20, exit: 0.15, liquidity: 0.15, contract: 0.15, socials: 0.05, live: 0.05 });
 
     const ordered = orderForcedHighs([
       { code: 'first_block_snipe', reason: '60% of supply bought in the launch block' },
@@ -231,7 +231,7 @@ describe('Stage 1 B2: Hook X-ray, Exit simulator, six checks, Refresh & Ask quot
     expect(radarForcedLabel({ code: 'first_block_snipe', reason: '59.9% of supply bought in the launch block' })).toBe('60% bought at launch');
   });
 
-  it('B2.6 Six-check surfaces: OG SVG has 6 checks (no slice(0,5)), Compare has 6 rows, Methodology has six checks and never mentions seven or live behaviour', () => {
+  it('B2.6 Seven-check surfaces (C2.2): OG SVG has 7 checks, Compare has 7 rows, Methodology has seven checks including live behaviour', () => {
     const rep: ScanReport = {
       token: { address: '0x' + 'a'.repeat(40), name: 'Six', symbol: 'SIX', launchpad: 'montra', createdBlock: 100 },
       score: 50,
@@ -245,14 +245,13 @@ describe('Stage 1 B2: Hook X-ray, Exit simulator, six checks, Refresh & Ask quot
     for (const id of CHECK_IDS) expect(svg).toContain(`val-${id}`);
 
     const cmp = compareReports([rep, rep]);
-    expect(cmp.rows).toHaveLength(6);
-    expect(cmp.sentence).toContain('six checks');
+    expect(cmp.rows).toHaveLength(7);
+    expect(cmp.sentence).toContain('seven checks');
 
     const { container } = render(<Methodology />);
     const text = container.textContent ?? '';
-    expect(text).toMatch(/six checks/i);
-    expect(text).not.toMatch(/\bseven\b/i);
-    expect(text).not.toMatch(/live behaviour/i);
+    expect(text).toMatch(/seven checks/i);
+    expect(text).toMatch(/live behaviour/i);
   });
 
   it('B2.7 Refresh Exit endpoint (30s shared cache + honest exitCacheAgeSec + updated reportHash) and Ask sell-amount parser', async () => {

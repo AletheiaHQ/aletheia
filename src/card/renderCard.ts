@@ -2,7 +2,7 @@ import type { CheckId, Level, ScanReport } from '../lib/types';
 import { forcedHighList, isReportComplete } from '../scan/score';
 
 const W = 1200, H = 630;
-const NAME: Record<CheckId, string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
+const NAME: Record<CheckId, string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials', live: 'Live behaviour' };
 const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 const SANS = "'Instrument Sans', system-ui, sans-serif", MONO = "'JetBrains Mono', ui-monospace, monospace", SERIF = "'Instrument Serif', Georgia, serif";
@@ -51,13 +51,13 @@ export async function renderCard(report: ScanReport, opts: Opts): Promise<Blob> 
   ctx.font = `400 16px ${MONO}`; ctx.fillStyle = '#f3f2ee70';
   ctx.fillText(t.address.slice(0, 10) + '…' + t.address.slice(-8), 82, 234);
 
-  // checks (all 6)
-  report.checks.slice(0, 6).forEach((ch, i) => {
-    const y = 286 + i * 42, col = COLOR[ch.level];
-    ctx.fillStyle = '#ffffff12'; ctx.fillRect(80, y - 26, 600, 1);
+  // checks (all 7)
+  report.checks.slice(0, 7).forEach((ch, i) => {
+    const y = 282 + i * 37, col = COLOR[ch.level];
+    ctx.fillStyle = '#ffffff12'; ctx.fillRect(80, y - 24, 600, 1);
     ctx.fillStyle = col; ctx.beginPath(); ctx.arc(88, y - 6, 5, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#f3f2ee'; ctx.font = `600 17px ${SANS}`; ctx.fillText(NAME[ch.id], 106, y);
-    ctx.fillStyle = '#f3f2eeb0'; ctx.font = `400 16px ${SANS}`; ctx.fillText(fit(ctx, ch.value, 424), 254, y);
+    ctx.fillStyle = '#f3f2ee'; ctx.font = `600 16px ${SANS}`; ctx.fillText(NAME[ch.id], 106, y);
+    ctx.fillStyle = '#f3f2eeb0'; ctx.font = `400 15px ${SANS}`; ctx.fillText(fit(ctx, ch.value, 424), 254, y);
   });
 
   // score ring

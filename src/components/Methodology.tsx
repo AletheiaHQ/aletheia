@@ -1,4 +1,4 @@
-import { CREATOR, EXIT, HOLDERS, LIQUIDITY, SCORE, RISKY_SELECTORS, usd } from '../scan/config';
+import { CREATOR, EXIT, HOLDERS, LIQUIDITY, LIVE, SCORE, RISKY_SELECTORS, usd } from '../scan/config';
 import { LAUNCHPADS } from '../chain/launchpads';
 
 const totalWeight = Object.values(SCORE.weights).reduce((a, b) => a + b, 0);
@@ -10,10 +10,10 @@ export function Methodology() {
   const w = SCORE.weights;
   return (
     <section id="method" style={{ paddingTop: 130 }}><div className="wrap">
-      <div className="shead"><div><div className="kicker in">METHODOLOGY</div><h2>Every rule, <em>written out.</em></h2></div><p className="sub2">The score is plain arithmetic over six checks. Nothing here is hidden, and nothing is paid for.</p></div>
+      <div className="shead"><div><div className="kicker in">METHODOLOGY</div><h2>Every rule, <em>written out.</em></h2></div><p className="sub2">The score is plain arithmetic over seven checks. Nothing here is hidden, and nothing is paid for.</p></div>
       <div className="method">
         <div className="card in mrow2">
-          <h3>The six checks</h3>
+          <h3>The seven checks</h3>
           <div className="mtable" role="table">
             <div className="mtr mth" role="row"><span>Check</span><span>Weight</span><span>Low</span><span>Caution</span><span>High</span></div>
             <div className="mtr" role="row">
@@ -58,14 +58,21 @@ export function Methodology() {
               <span data-label="Caution">Only one listed, or none listed (weak signal, never HIGH alone)</span>
               <span data-label="High">Not used (socials alone cannot push a token to HIGH)</span>
             </div>
+            <div className="mtr" role="row">
+              <b>Live behaviour</b>
+              <span data-label="Weight">{effPct(w.live)}</span>
+              <span data-label="Low">At least {Math.round(LIVE.minHistorySec / 60)} min of watched first-24 h history with no creator sell, sniper dump, liquidity drop or pool drain</span>
+              <span data-label="Caution">Any creator sell event under {LIVE.creatorSellHighPct}%, sniper dump, or liquidity drop under {LIVE.liquidityDropHighPct}%</span>
+              <span data-label="High">Creator sold ≥ {LIVE.creatorSellHighPct}% of supply in total, liquidity fell ≥ {LIVE.liquidityDropHighPct}%, or pool emptied (died = 100% drop)</span>
+            </div>
           </div>
-          <p className="cnote" style={{ marginTop: 10 }}>Base weights are Creator {Math.round(w.creator * 100)}, Holders {Math.round(w.holders * 100)}, Exit {Math.round(w.exit * 100)}, Liquidity {Math.round(w.liquidity * 100)}, Contract + hook {Math.round(w.contract * 100)}, Socials {Math.round(w.socials * 100)}, renormalised over whichever checks are readable.</p>
+          <p className="cnote" style={{ marginTop: 10 }}>Base weights are Creator {Math.round(w.creator * 100)}, Holders {Math.round(w.holders * 100)}, Exit {Math.round(w.exit * 100)}, Liquidity {Math.round(w.liquidity * 100)}, Contract + hook {Math.round(w.contract * 100)}, Socials {Math.round(w.socials * 100)}, Live behaviour {Math.round(w.live * 100)}, renormalised over whichever checks are readable (tokens under 1 h old, launched before the watcher started, stopped by a gap, or scanned browser-only leave Live behaviour unknown without marking the scan PARTIAL).</p>
         </div>
         <div className="mgrid">
           <div className="card in">
             <h3>The score</h3>
             <p>Each check gives points: low {SCORE.points.low}, caution {SCORE.points.caution}, high {SCORE.points.high}. The base score is the weighted average from 0 (lowest risk) to 100.</p>
-            <p><b>Risk floors &amp; forced HIGH:</b> a HIGH contract + hook check floors the score at {SCORE.floors.contractHigh}; a HIGH exit, liquidity or holders check floors it at {SCORE.floors.exitHigh}; two or more HIGH on-chain checks (creator, holders, exit, liquidity, contract + hook) floor it at {SCORE.floors.twoCriticalHigh}. Three <b>Forced HIGH</b> overrides set the score to at least {SCORE.forcedHighFloor} (even with fewer than {SCORE.minKnown} readable checks), listed in priority order: (1) <b>cannot sell</b> — sell simulation reverts on every fitting size across two blocks while a control pool succeeds; (2) <b>transfers blocked</b> — at least 2 real EOA holders revert on simulated ERC-20 transfer to the pool manager or a fresh address; (3) <b>&gt;{SCORE.firstBlockForcedHighPct}% launch-block buying</b> (net of sells) during the first {SCORE.firstBlockForcedHighMaxAgeDays} days after launch (or when age cannot be read; after {SCORE.firstBlockForcedHighMaxAgeDays} days the share stays in Holders evidence without forcing HIGH).</p>
+            <p><b>Risk floors &amp; forced HIGH:</b> a HIGH contract + hook check floors the score at {SCORE.floors.contractHigh}; a HIGH exit, liquidity or holders check floors it at {SCORE.floors.exitHigh}; two or more HIGH on-chain checks (creator, holders, exit, liquidity, contract + hook) floor it at {SCORE.floors.twoCriticalHigh}. Four <b>Forced HIGH</b> overrides set the score to at least {SCORE.forcedHighFloor} (even with fewer than {SCORE.minKnown} readable checks), listed in priority order: (1) <b>cannot sell</b> — sell simulation reverts on every fitting size across two blocks while a control pool succeeds; (2) <b>transfers blocked</b> — at least 2 real EOA holders revert on simulated ERC-20 transfer to the pool manager or a fresh address; (3) <b>creator sold ≥ {LIVE.forcedHighCreator1hPct}% within the first hour</b> — sums all creator sells inside the first {Math.round(LIVE.forcedHighWindowSec / 60)} minutes after launch (including micro-sells under 1% and the creator&apos;s own share in multi-wallet swaps), triggers a one-time re-score, and stays true after the 24 h watch ends; (4) <b>&gt;{SCORE.firstBlockForcedHighPct}% launch-block buying</b> (net of sells) during the first {SCORE.firstBlockForcedHighMaxAgeDays} days after launch (or when age cannot be read; after {SCORE.firstBlockForcedHighMaxAgeDays} days the share stays in Holders evidence without forcing HIGH).</p>
             <p><b className="g">0–{SCORE.bands.low} low risk</b> · <b className="y">{SCORE.bands.low + 1}–{SCORE.bands.caution} caution</b> · <b className="r">{SCORE.bands.caution + 1}–100 high risk</b></p>
             <p>A check that cannot be read is left out and the others are weighted up. Tokens with fewer than {HOLDERS.minHoldersForLow} exact holders mark Holders as "too early" (unknown) rather than LOW. Never-traded pools with under $1 quote mark Exit as "no buyers yet" (unknown), whereas drained pools that traded before mark Exit as HIGH ("pool is empty"). With fewer than {SCORE.minKnown} checks readable and no Forced HIGH, there is no score, only "Not enough data".</p>
           </div>

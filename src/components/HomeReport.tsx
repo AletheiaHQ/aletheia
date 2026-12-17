@@ -8,14 +8,15 @@ import { SCORE } from '../scan/config';
 import { whyScore, forcedHighList, isReportComplete } from '../scan/score';
 import { CHECK_IDS, type CheckResult, type Level, type ScanReport } from '../lib/types';
 
-const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
+const NAME: Record<CheckResult['id'], string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials', live: 'Live behaviour' };
 const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 const RING = 704;
+const EXPLORER_TX = (tx: string) => `https://elysium.kinetiq.xyz/tx/${tx}`;
 
 /**
  * Home's "The report" section. It stays empty until a token is scanned in the hero, then shows that scan:
- * the plain-words summary, the six check points (10 / 50 / 90) and the score. No example data.
+ * the plain-words summary, the seven check points (10 / 50 / 90) and the score. No example data.
  */
 export function HomeReport({ report, scanning }: { report: ScanReport | null; scanning: boolean }) {
   const [summary, setSummary] = useState<string | null>(null);
@@ -83,7 +84,26 @@ export function HomeReport({ report, scanning }: { report: ScanReport | null; sc
             return <span key={b} className={'vd' + (band === b ? ' on' : '')} style={band === b ? { color: vc, borderColor: vc + '66', background: vc + '12' } : undefined}>{b.toUpperCase()}</span>;
           })}</div>
           {fhs.map((fh) => (
-            <p key={fh.code} className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '8px 0 0', fontWeight: 600 }}>Forced HIGH: {fh.reason}</p>
+            <p key={fh.code} className="forced-high" style={{ fontSize: 12, color: COLOR.high, textAlign: 'center', margin: '8px 0 0', fontWeight: 600 }}>
+              Forced HIGH: {fh.reason}
+              {fh.txHashes && fh.txHashes.length > 0 && (
+                <span className="fh-txs">
+                  {' '}
+                  {fh.txHashes.slice(0, 3).map((tx) => (
+                    <a
+                      key={tx}
+                      className="tl-tx fh-tx"
+                      href={EXPLORER_TX(tx)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`View transaction ${short(tx)} on Elysium explorer`}
+                    >
+                      {short(tx)} ↗
+                    </a>
+                  ))}
+                </span>
+              )}
+            </p>
           ))}
           {ok && report!.score !== null && (() => {
             const reasons = (report!.why && report!.why.length ? report!.why : whyScore(report!.checks)).slice(0, 2);

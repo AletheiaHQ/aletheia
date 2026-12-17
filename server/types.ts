@@ -1,4 +1,4 @@
-import type { FirstScoreRecord, Launch, Launchpad, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
+import type { Band, FirstScoreRecord, Launch, Launchpad, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
 
 export const REPORT_SNAPSHOT_MAX_ROWS = 5_000;
 export const REPORT_SNAPSHOT_TTL_MS = 30 * 86_400 * 1000;
@@ -142,9 +142,27 @@ export interface AppStore {
   getTokenEventsPage?(token: string, top10Limit?: number): Promise<{ events: TokenEvent[]; total: number }>;
   listSellEventsForRepair?(limit?: number): Promise<TokenEvent[]>;
   updateTokenEvent?(eventKey: string, sentence: string, data: Record<string, unknown>): Promise<void>;
+  /** Stage 2 C2.1: Paginated Rug feed query (already filtered by isRugFeedEvent, enriched with symbol/creator/saved score). */
+  listFeedEvents?(opts: {
+    limit: number;
+    before?: { eventAt: number; block: number; logIndex: number; eventKey?: string } | null;
+  }): Promise<{
+    items: RugFeedItem[];
+    hasMore: boolean;
+    nextCursor?: { eventAt: number; block: number; logIndex: number; eventKey: string } | null;
+  }>;
+  /** Stage 2 C2.4: Away catch-up events for watched tokens (feed + any top10_sell) and watched creators (feed). Never logged/stored. */
+  listWatchedEventsSince?(opts: {
+    tokens: string[];
+    creators: string[];
+    since: number;
+    limit: number;
+  }): Promise<RugFeedItem[]>;
   putWatchedToken?(row: WatchedTokenRow): Promise<void>;
   getWatchedToken?(token: string): Promise<WatchedTokenRow | null>;
   listActiveWatchedTokens?(nowSec: number): Promise<WatchedTokenRow[]>;
+  /** Stage 2 C2.3: Returns watched tokens whose creator1hRescoreNeeded flag is still open (survives restarts & 24h expiry). */
+  listPendingForcedRescores?(): Promise<WatchedTokenRow[]>;
   putFirstScore?(rec: FirstScoreRecord): Promise<boolean>;
   getFirstScore?(token: string): Promise<FirstScoreRecord | null>;
   recordWatchGap?(gap: WatchGap): Promise<void>;

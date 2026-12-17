@@ -28,7 +28,7 @@ import {
 import { blockTimestamp, ethCall, getCode, rpc, RpcError } from '../../src/chain/rpc';
 import { headInfo as chainHead } from '../../src/chain/launches';
 import { fromWord, isWalletCode, short } from '../../src/lib/address';
-import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
+import { CURRENT_SCORE_VERSION, LIVE } from '../../src/scan/config';
 import { V4_POSITION_MANAGER } from '../../src/scan/otherPools';
 import { forcedHighList, isReportComplete } from '../../src/scan/score';
 import type { HoldersResult } from '../../src/scan/checks/holders';
@@ -293,6 +293,13 @@ export interface WatchedTokenState {
   lastLogIndex: number;
   /** Set when watching stops early because a block gap overlapped this token's watch window (L45.3). */
   gapStopped?: { fromBlock: number; toBlock: number; reason: string } | null;
+  /** C2.3: Exact cumulative creator sells (wei + % + tx hashes) within the first 60 min after launch block. */
+  creator1hSoldWei: string;
+  creator1hSoldPct: number;
+  creator1hTxHashes: string[];
+  creator1hForcedFired: boolean;
+  /** True from the moment >=50% is crossed until a complete report containing creator_first_hour_dump is saved. */
+  creator1hRescoreNeeded?: boolean;
 }
 
 interface WatchedTokenMem {
@@ -364,7 +371,8 @@ export interface Watch24Opts {
   isContract?: (address: string) => Promise<boolean>;
   txFrom?: (txHash: string) => Promise<string | null>;
   hypePriceUsd?: () => Promise<number | null>;
-  onEvent?: (ev: TokenEvent) => void;
+  onEvent?: (ev: TokenEvent, meta?: { symbol: string; creator: string | null }) => void;
+  onCreatorFirstHourDump?: (info: { token: string; pct: number; txHashes: string[] }) => void;
   onTick?: (info: { from: number; to: number; head: number; watching: number; events: number; ms: number }) => void;
   onError?: (err: unknown) => void;
 }
@@ -412,11 +420,61 @@ function emptyState(supply: string, decimals: number, primaryPool: WatchedPoolSt
     lastWashAt: null,
     lastLogBlock: 0,
     lastLogIndex: -1,
+    creator1hSoldWei: '0',
+    creator1hSoldPct: 0,
+    creator1hTxHashes: [],
+    creator1hForcedFired: false,
+    creator1hRescoreNeeded: false,
   };
 }
 
 /** Normalizes any persisted state JSON (including older schemas) cleanly into WatchedTokenState. */
-function hydrateState(raw: Record<string, unknown>): WatchedTokenState {
+function hydratePool(p: Record<string, unknown>, tokenAddr?: string): WatchedPoolState {
+  const c0Raw = p.currency0 !== undefined ? String(p.currency0) : p.c0 !== undefined ? String(p.c0) : ZERO_ADDR;
+  const fallbackC1 = tokenAddr ? tokenAddr.toLowerCase() : ZERO_ADDR;
+  const c1Raw = p.currency1 !== undefined ? String(p.currency1) : p.c1 !== undefined ? String(p.c1) : fallbackC1;
+  const decBig = (v: unknown) => {
+    if (typeof v !== 'string' || !v) return '0';
+    try { return BigInt(v).toString(); } catch { return '0'; }
+  };
+  return {
+    poolId: String(p.poolId ?? p.id ?? '').toLowerCase(),
+    poolManager: String(p.poolManager ?? p.pm ?? '').toLowerCase(),
+    currency0: c0Raw === '0' ? ZERO_ADDR : c0Raw.toLowerCase(),
+    currency1: c1Raw === '0' ? ZERO_ADDR : c1Raw.toLowerCase(),
+    tokenIs1: p.tokenIs1 !== undefined ? Boolean(p.tokenIs1) : p.t1 !== undefined ? Boolean(p.t1) : true,
+    quoteDecimals: typeof p.quoteDecimals === 'number' ? p.quoteDecimals : typeof p.qd === 'number' ? p.qd : 18,
+    quoteIsUsdStable: p.quoteIsUsdStable !== undefined ? Boolean(p.quoteIsUsdStable) : Boolean(p.usd),
+    quoteHuman: typeof p.quoteHuman === 'number' ? p.quoteHuman : typeof p.qh === 'number' ? p.qh : 0,
+    activeLiq: decBig(p.activeLiq ?? p.liq),
+    sqrtPriceX96: decBig(p.sqrtPriceX96 ?? p.sq),
+    lastTick: typeof p.lastTick === 'number' ? p.lastTick : typeof p.tk === 'number' ? p.tk : null,
+    lastFeePpm: typeof p.lastFeePpm === 'number' ? p.lastFeePpm : typeof p.fee === 'number' ? p.fee : null,
+    isPrimary: p.isPrimary !== undefined ? Boolean(p.isPrimary) : p.pri !== undefined ? Boolean(p.pri) : true,
+  };
+}
+
+function serializePool(p: WatchedPoolState): WatchedPoolState {
+  // Fix 1 (rollback safety): always persist ALL 13 C1.1 fields including defaults & nulls
+  // so a rollback to fe515d6 reads tokenIs1/currency0/quoteDecimals/etc. identically.
+  return {
+    poolId: p.poolId,
+    poolManager: p.poolManager,
+    currency0: p.currency0,
+    currency1: p.currency1,
+    tokenIs1: p.tokenIs1,
+    quoteDecimals: p.quoteDecimals,
+    quoteIsUsdStable: p.quoteIsUsdStable,
+    quoteHuman: Math.round(p.quoteHuman * 1e6) / 1e6,
+    activeLiq: p.activeLiq,
+    sqrtPriceX96: p.sqrtPriceX96,
+    lastTick: p.lastTick,
+    lastFeePpm: p.lastFeePpm,
+    isPrimary: p.isPrimary,
+  };
+}
+
+function hydrateState(raw: Record<string, unknown>, tokenAddr?: string): WatchedTokenState {
   const normSellArr = (arr: unknown): SellTuple[] => {
     if (!Array.isArray(arr)) return [];
     const out: SellTuple[] = [];
@@ -463,10 +521,20 @@ function hydrateState(raw: Record<string, unknown>): WatchedTokenState {
       }
     }
   }
+  const rawSupply = typeof raw.supply === 'string' ? raw.supply : (1_000_000_000n * 10n ** 18n).toString();
+  let normSupply = rawSupply;
+  try { normSupply = BigInt(rawSupply).toString(); } catch { normSupply = (1_000_000_000n * 10n ** 18n).toString(); }
+  const rawC1hWei = typeof raw.creator1hSoldWei === 'string' ? raw.creator1hSoldWei : '0';
+  let normC1hWei = '0';
+  try { normC1hWei = BigInt(rawC1hWei).toString(); } catch { normC1hWei = '0'; }
   return {
-    supply: typeof raw.supply === 'string' ? raw.supply : (1_000_000_000n * 10n ** 18n).toString(),
+    supply: normSupply,
     decimals: typeof raw.decimals === 'number' ? raw.decimals : 18,
-    pools: Array.isArray(raw.pools) ? (raw.pools as WatchedPoolState[]) : [],
+    pools: Array.isArray(raw.pools)
+      ? (raw.pools as unknown[])
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+          .map((p) => hydratePool(p, tokenAddr))
+      : [],
     firstBlockBuyers: Array.isArray(raw.firstBlockBuyers) ? (raw.firstBlockBuyers as string[]).slice(0, 20) : [],
     liveBalances: raw.liveBalances && typeof raw.liveBalances === 'object' ? (raw.liveBalances as Record<string, string>) : {},
     peakQuote: typeof raw.peakQuote === 'number' ? raw.peakQuote : 0,
@@ -492,6 +560,13 @@ function hydrateState(raw: Record<string, unknown>): WatchedTokenState {
       raw.gapStopped && typeof raw.gapStopped === 'object'
         ? (raw.gapStopped as { fromBlock: number; toBlock: number; reason: string })
         : null,
+    creator1hSoldWei: normC1hWei,
+    creator1hSoldPct: typeof raw.creator1hSoldPct === 'number' && Number.isFinite(raw.creator1hSoldPct) ? raw.creator1hSoldPct : 0,
+    creator1hTxHashes: Array.isArray(raw.creator1hTxHashes)
+      ? (raw.creator1hTxHashes as unknown[]).filter((h): h is string => typeof h === 'string').slice(0, 20)
+      : [],
+    creator1hForcedFired: Boolean(raw.creator1hForcedFired),
+    creator1hRescoreNeeded: Boolean(raw.creator1hRescoreNeeded),
   };
 }
 
@@ -588,41 +663,69 @@ function trimLiveBalances(st: WatchedTokenState, cap: number): void {
   st.liveBalances = Object.fromEntries(kept.map(([k, v]) => [k, '0x' + v.toString(16)]));
 }
 
-/** Prunes expired rolling windows and enforces identical caps in memory & saved state (P12, P19, L45.1). */
-function pruneTransientState(st: WatchedTokenState, refTs: number, liveCap = LIVE_BALANCES_CAP, recentCap = RECENT_BUYS_CAP): void {
-  if (st.creatorSells.length) {
-    st.creatorSells = st.creatorSells.filter((s) => refTs - s[0] <= SPLIT_SELL_WINDOW_SEC);
-  }
-  for (const [k, list] of Object.entries(st.top10Sells)) {
-    const kept = list.filter((s) => refTs - s[0] <= SPLIT_SELL_WINDOW_SEC);
-    if (kept.length) st.top10Sells[k] = kept;
-    else delete st.top10Sells[k];
-  }
-  if (st.sniperSells.length) {
-    st.sniperSells = st.sniperSells.filter((s) => refTs - s[1] <= SNIPER_DUMP_WINDOW_SEC);
-  }
-  if (st.lastWashAt !== null && refTs - st.lastWashAt < WASH_COOLDOWN_SEC - WASH_WINDOW_SEC) {
-    // Wash detection is in its 4 h cooldown; no need to persist wash buffers until 5 min before cooldown ends
-    st.recentBuys = {};
-    st.roundTrips = [];
-    st.washWinBuyers = [];
-    st.washWinStartTs = null;
-    st.washWinStartPrice = null;
-    st.washWinSwaps = 0;
+/**
+ * Prunes expired rolling windows strictly against `refTs` (the processed block time, NEVER wall clock)
+ * and enforces identical caps in memory & saved state (P12, P19, L45.1).
+ * When `refTs` is null/0 (e.g. enrichFromReport, markRescoreDone, or empty catch-up range), time-based
+ * windows are NOT pruned so catch-up ranges after an outage never lose in-progress windows.
+ */
+function pruneTransientState(
+  st: WatchedTokenState,
+  refTs: number | null,
+  liveCap = LIVE_BALANCES_CAP,
+  recentCap = RECENT_BUYS_CAP,
+  createdAt?: number,
+): void {
+  if (refTs !== null && refTs > 0) {
+    if (createdAt !== undefined && refTs > createdAt + LIVE.forcedHighWindowSec && !st.creator1hForcedFired) {
+      // First-hour window ended in processed block time without reaching 50%; drop dead first-hour tracking fields
+      st.creator1hSoldWei = '0';
+      st.creator1hSoldPct = 0;
+      st.creator1hTxHashes = [];
+    }
+    if (st.creatorSells.length) {
+      st.creatorSells = st.creatorSells.filter((s) => refTs - s[0] <= SPLIT_SELL_WINDOW_SEC);
+    }
+    for (const [k, list] of Object.entries(st.top10Sells)) {
+      const kept = list.filter((s) => refTs - s[0] <= SPLIT_SELL_WINDOW_SEC);
+      if (kept.length) st.top10Sells[k] = kept;
+      else delete st.top10Sells[k];
+    }
+    if (st.sniperSells.length) {
+      st.sniperSells = st.sniperSells.filter((s) => refTs - s[1] <= SNIPER_DUMP_WINDOW_SEC);
+    }
+    if (st.lastWashAt !== null && refTs - st.lastWashAt < WASH_COOLDOWN_SEC - WASH_WINDOW_SEC) {
+      // Wash detection is in its 4 h cooldown; no need to persist wash buffers until 5 min before cooldown ends
+      st.recentBuys = {};
+      st.roundTrips = [];
+      st.washWinBuyers = [];
+      st.washWinStartTs = null;
+      st.washWinStartPrice = null;
+      st.washWinSwaps = 0;
+    } else {
+      const buyEntries = Object.entries(st.recentBuys).filter(([, v]) => refTs - v[0] <= WASH_WINDOW_SEC);
+      if (buyEntries.length > recentCap) {
+        buyEntries.sort((a, b) => b[1][0] - a[1][0]);
+        st.recentBuys = Object.fromEntries(buyEntries.slice(0, recentCap));
+      } else {
+        st.recentBuys = Object.fromEntries(buyEntries);
+      }
+      if (st.roundTrips.length) {
+        st.roundTrips = st.roundTrips.filter((r) => refTs - r[1] <= WASH_WINDOW_SEC).slice(-10);
+      }
+      if (st.washWinBuyers.length > 4) {
+        st.washWinBuyers = st.washWinBuyers.slice(0, 4);
+      }
+    }
   } else {
-    const buyEntries = Object.entries(st.recentBuys).filter(([, v]) => refTs - v[0] <= WASH_WINDOW_SEC);
+    // Non-time memory caps still apply even when refTs is null
+    const buyEntries = Object.entries(st.recentBuys);
     if (buyEntries.length > recentCap) {
       buyEntries.sort((a, b) => b[1][0] - a[1][0]);
       st.recentBuys = Object.fromEntries(buyEntries.slice(0, recentCap));
-    } else {
-      st.recentBuys = Object.fromEntries(buyEntries);
     }
-    if (st.roundTrips.length) {
-      st.roundTrips = st.roundTrips.filter((r) => refTs - r[1] <= WASH_WINDOW_SEC).slice(-10);
-    }
-    if (st.washWinBuyers.length > 4) {
-      st.washWinBuyers = st.washWinBuyers.slice(0, 4);
-    }
+    if (st.roundTrips.length > 10) st.roundTrips = st.roundTrips.slice(-10);
+    if (st.washWinBuyers.length > 4) st.washWinBuyers = st.washWinBuyers.slice(0, 4);
   }
   if (st.firstBlockBuyers.length > 20) {
     st.firstBlockBuyers = st.firstBlockBuyers.slice(0, 20);
@@ -633,11 +736,11 @@ function pruneTransientState(st: WatchedTokenState, refTs: number, liveCap = LIV
   }
 }
 
-/** Strips default/empty fields before JSON persistence so state_json stays minimal (P19). */
+/** Strips default/empty top-level fields before JSON persistence while preserving all C1.1 pool fields. */
 function serializeState(st: WatchedTokenState): string {
   const out: Record<string, unknown> = {
     supply: st.supply,
-    pools: st.pools,
+    pools: st.pools.map(serializePool),
     peakQuote: Math.round(st.peakQuote * 1e6) / 1e6,
     lastLogBlock: st.lastLogBlock,
     lastLogIndex: st.lastLogIndex,
@@ -664,6 +767,25 @@ function serializeState(st: WatchedTokenState): string {
   }
   if (st.lastWashAt !== null) out.lastWashAt = st.lastWashAt;
   if (st.gapStopped) out.gapStopped = st.gapStopped;
+  if (st.creator1hSoldWei && st.creator1hSoldWei !== '0') {
+    out.creator1hSoldWei = st.creator1hSoldWei;
+    out.creator1hSoldPct = Math.round(st.creator1hSoldPct * 1000) / 1000;
+  }
+  if (st.creator1hTxHashes.length) out.creator1hTxHashes = st.creator1hTxHashes.slice(0, 20);
+  if (st.creator1hForcedFired) out.creator1hForcedFired = true;
+  if (st.creator1hRescoreNeeded) out.creator1hRescoreNeeded = true;
+  return JSON.stringify(out);
+}
+
+/** Compact post-24h state containing ONLY first-hour creator dump fields (drops pools/balances/wash buffers). */
+export function compactPost24hForcedState(st: Pick<WatchedTokenState, 'creator1hSoldWei' | 'creator1hSoldPct' | 'creator1hTxHashes' | 'creator1hForcedFired' | 'creator1hRescoreNeeded'>): string {
+  const out: Record<string, unknown> = {
+    creator1hSoldWei: st.creator1hSoldWei || '0',
+    creator1hSoldPct: Math.round((st.creator1hSoldPct || 0) * 1000) / 1000,
+    creator1hTxHashes: (st.creator1hTxHashes ?? []).slice(0, 20),
+    creator1hForcedFired: true,
+  };
+  if (st.creator1hRescoreNeeded) out.creator1hRescoreNeeded = true;
   return JSON.stringify(out);
 }
 
@@ -759,6 +881,7 @@ export function createWatch24(opts: Watch24Opts) {
   let rangeHeadWorkedDuringFail = false;
   let lastHead = 0;
   let lastHeadTs = 0;
+  let lastProcessedBlockTs = 0;
   let lastSuccessTs = 0;
   let lastSuccessWallSec = 0;
   let yieldStartMs: number | null = null;
@@ -803,9 +926,8 @@ export function createWatch24(opts: Watch24Opts) {
     }
   };
 
-  const toRow = (w: WatchedTokenMem, refTs?: number): WatchedTokenRow => {
-    const ts = refTs ?? Math.floor(now() / 1000);
-    pruneTransientState(w.state, ts, liveCap, recentCap);
+  const toRow = (w: WatchedTokenMem, refTs: number | null = null): WatchedTokenRow => {
+    pruneTransientState(w.state, refTs, liveCap, recentCap, w.createdAt);
     const stateJson = serializeState(w.state);
     return {
       token: w.token,
@@ -821,7 +943,7 @@ export function createWatch24(opts: Watch24Opts) {
     };
   };
 
-  const persistWatchedToken = async (w: WatchedTokenMem, refTs?: number): Promise<void> => {
+  const persistWatchedToken = async (w: WatchedTokenMem, refTs: number | null = null): Promise<void> => {
     if (!opts.store.putWatchedToken) return;
     const row = toRow(w, refTs);
     await opts.store.putWatchedToken(row); // P10: never swallow DB write errors
@@ -877,7 +999,7 @@ export function createWatch24(opts: Watch24Opts) {
         const tok = r.token.toLowerCase();
         if (watched.has(tok)) continue;
         try {
-          const parsed = hydrateState(JSON.parse(r.stateJson) as Record<string, unknown>);
+          const parsed = hydrateState(JSON.parse(r.stateJson) as Record<string, unknown>, r.token);
           if (parsed.gapStopped) continue; // L45.3: never resume tokens ended by a block gap
           const mem: WatchedTokenMem = {
             token: tok,
@@ -904,7 +1026,8 @@ export function createWatch24(opts: Watch24Opts) {
   async function registerLaunchInner(input: RegisterLaunchInput): Promise<void> {
     const tok = input.token.toLowerCase();
     const nowSec = Math.floor(now() / 1000);
-    const watchUntil = input.timestamp + WATCH_WINDOW_SEC;
+    const createdAt = Math.floor(input.timestamp);
+    const watchUntil = createdAt + WATCH_WINDOW_SEC;
     if (watchUntil < nowSec) return;
     const existing = watched.get(tok);
     if (existing) {
@@ -920,7 +1043,7 @@ export function createWatch24(opts: Watch24Opts) {
         existing.dirty = true;
       }
       if (existing.dirty) {
-        await persistWatchedToken(existing, input.timestamp);
+        await persistWatchedToken(existing, createdAt);
         existing.dirty = false;
       }
       return;
@@ -943,8 +1066,8 @@ export function createWatch24(opts: Watch24Opts) {
       symbol: input.symbol || short(tok),
       launchpad: input.launchpad,
       creator: input.creator ? input.creator.toLowerCase() : null,
-      createdBlock: input.block,
-      createdAt: input.timestamp,
+      createdBlock: Math.trunc(input.block),
+      createdAt,
       watchUntil,
       watchedFromLaunch: true,
       state: emptyState(sup, input.decimals ?? 18, primary, input.firstBlockBuyers ?? []),
@@ -952,7 +1075,7 @@ export function createWatch24(opts: Watch24Opts) {
     };
     watched.set(tok, mem);
     indexTokenPools(mem);
-    await persistWatchedToken(mem, input.timestamp);
+    await persistWatchedToken(mem, createdAt);
     mem.dirty = false;
   }
 
@@ -1202,11 +1325,30 @@ export function createWatch24(opts: Watch24Opts) {
 
   async function processRange(fromBlock: number, toBlock: number, headTs: number): Promise<number> {
     const nowSec = Math.max(headTs, Math.floor(now() / 1000));
-    // Evict tokens whose 24 h watch window has ended
-    for (const [k, w] of watched) {
-      if (nowSec > w.watchUntil + 300) {
-        removeTokenFromIndex(w);
-        watched.delete(k);
+    const caughtUp = lastHead > 0 ? toBlock >= lastHead : true;
+    // Only evict tokens once processed block time (not wall clock during catch-up!) has passed watchUntil + 300s
+    const evictClock = caughtUp ? headTs : lastProcessedBlockTs;
+    if (evictClock > 0) {
+      for (const [k, w] of watched) {
+        if (evictClock > w.watchUntil + 300) {
+          if (w.state.creator1hForcedFired && opts.store.putWatchedToken) {
+            const compactJson = compactPost24hForcedState(w.state);
+            await opts.store.putWatchedToken({
+              token: w.token,
+              symbol: w.symbol,
+              launchpad: w.launchpad,
+              creator: w.creator,
+              createdBlock: w.createdBlock,
+              createdAt: w.createdAt,
+              watchUntil: w.watchUntil,
+              watchedFromLaunch: w.watchedFromLaunch,
+              stateJson: compactJson,
+              updatedAt: nowSec,
+            }).catch(() => {});
+          }
+          removeTokenFromIndex(w);
+          watched.delete(k);
+        }
       }
     }
 
@@ -1221,16 +1363,24 @@ export function createWatch24(opts: Watch24Opts) {
       .sort((a, b) => parseInt(a.blockNumber, 16) - parseInt(b.blockNumber, 16) || parseInt(a.logIndex, 16) - parseInt(b.logIndex, 16));
 
     const blockTsLocal = new Map<number, number>();
+    let rangeMaxTs = 0;
     const getLogTs = async (l: RpcLog): Promise<number> => {
       if (l.blockTimestamp) {
         const parsed = parseInt(l.blockTimestamp, 16);
-        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+        if (Number.isFinite(parsed) && parsed > 0) {
+          if (parsed > rangeMaxTs) rangeMaxTs = parsed;
+          return parsed;
+        }
       }
       const blk = parseInt(l.blockNumber, 16);
       const cached = blockTsLocal.get(blk);
-      if (cached !== undefined) return cached;
+      if (cached !== undefined) {
+        if (cached > rangeMaxTs) rangeMaxTs = cached;
+        return cached;
+      }
       const ts = await blockTsFn(blk);
       blockTsLocal.set(blk, ts);
+      if (ts > rangeMaxTs) rangeMaxTs = ts;
       return ts;
     };
 
@@ -1328,13 +1478,16 @@ export function createWatch24(opts: Watch24Opts) {
     }
 
     if (relevantLogs.length === 0) {
-      // Persist any tokens dirtied by Initialize updates above (P10: never swallow DB errors)
+      // Persist any tokens dirtied by Initialize updates using processed block time (never wall clock during catch-up)
+      const rangeEndTs = caughtUp ? Math.max(rangeMaxTs, headTs) : (rangeMaxTs > 0 ? rangeMaxTs : lastProcessedBlockTs);
+      const saveRefTs = rangeEndTs > 0 ? rangeEndTs : null;
       for (const w of watched.values()) {
         if (w.dirty) {
-          await persistWatchedToken(w, nowSec);
+          await persistWatchedToken(w, saveRefTs);
           w.dirty = false;
         }
       }
+      if (rangeEndTs > lastProcessedBlockTs) lastProcessedBlockTs = rangeEndTs;
       return 0;
     }
 
@@ -1365,7 +1518,34 @@ export function createWatch24(opts: Watch24Opts) {
     // P3: Require a real positive HYPE USD price before processing swaps/liquidity (never invent 60).
     const hypeUsd = await getHypeUsd();
     const beforeEmitted = eventsEmitted;
-    let latestEventTs = nowSec;
+    const pendingForcedRescores: { token: string; pct: number; txHashes: string[] }[] = [];
+
+    const recordCreatorFirstHourSell = (
+      draft: WatchedTokenState,
+      w: WatchedTokenMem,
+      supply: bigint,
+      creatorWei: bigint,
+      ts: number,
+      txHash: string,
+    ): { token: string; pct: number; txHashes: string[] } | null => {
+      if (!w.watchedFromLaunch || !w.creator || creatorWei <= 0n || supply <= 0n) return null;
+      // C2.3: Count ALL creator sells in the first 60 minutes after the launch block (even <1% micro-sells)
+      if (ts < w.createdAt || ts - w.createdAt > LIVE.forcedHighWindowSec) return null;
+      let prev = 0n;
+      try { prev = BigInt(draft.creator1hSoldWei || '0'); } catch { prev = 0n; }
+      const next = prev + creatorWei;
+      draft.creator1hSoldWei = next.toString();
+      draft.creator1hSoldPct = Number((next * 100_000n) / supply) / 1_000;
+      if (!draft.creator1hTxHashes.includes(txHash) && draft.creator1hTxHashes.length < 20) {
+        draft.creator1hTxHashes.push(txHash);
+      }
+      if (draft.creator1hSoldPct >= LIVE.forcedHighCreator1hPct && !draft.creator1hForcedFired) {
+        draft.creator1hForcedFired = true;
+        draft.creator1hRescoreNeeded = true;
+        return { token: w.token, pct: draft.creator1hSoldPct, txHashes: [...draft.creator1hTxHashes] };
+      }
+      return null;
+    };
 
     for (const item of relevantLogs) {
       const w = watched.get(item.token);
@@ -1379,7 +1559,6 @@ export function createWatch24(opts: Watch24Opts) {
       }
       const txHash = item.log.transactionHash.toLowerCase();
       const ts = await getLogTs(item.log);
-      if (ts > latestEventTs) latestEventTs = ts;
       if (ts > w.watchUntil) continue; // Strictly inside first 24 h
 
       // P1: Work on a deep clone `draft` of token state; commit ONLY after all events for this log are stored!
@@ -1387,6 +1566,7 @@ export function createWatch24(opts: Watch24Opts) {
       const pool = draft.pools.find((p) => p.poolId === item.poolId && p.poolManager === item.pm);
       if (!pool) continue;
       const pending: TokenEvent[] = [];
+      let forcedRescoreItem: { token: string; pct: number; txHashes: string[] } | null = null;
 
       if (item.kind === 'modliq') {
         const raw = item.log.data.replace(/^0x/, '');
@@ -1562,7 +1742,7 @@ export function createWatch24(opts: Watch24Opts) {
           const top10Now = liveTop10Set(draft, w.creator);
 
           if (contributors.length === 1) {
-            // Single-wallet sell (direct or through a router) — exact existing behaviour (L49.5)
+            // Single-wallet sell (direct or through a router) — exact existing C1.1 behaviour (L49.5)
             updateLiveBalance(draft, w.creator, actorLow, -tokenAbs);
 
             // P7: Wallet counts as round-trip ONLY if buy & sell are in same 5-min window AND cumulative sold >= 50% of bought
@@ -1578,8 +1758,10 @@ export function createWatch24(opts: Watch24Opts) {
               }
             }
 
-            // 1) creator_sell (rolling 60-min window > 1%)
+            // 1) creator_sell (rolling 60-min window > 1%) + C2.3 first-hour cumulative sum
             if (w.creator && actorLow === w.creator) {
+              const hit = recordCreatorFirstHourSell(draft, w, supply, tokenAbs, ts, txHash);
+              if (hit) forcedRescoreItem = hit;
               draft.creatorSells = draft.creatorSells.filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
               const sellPctR = Math.round(sellPct * 100) / 100;
               draft.creatorSells.push([ts, sellPctR]);
@@ -1686,8 +1868,10 @@ export function createWatch24(opts: Watch24Opts) {
               }
             }
 
-            // 1) creator_sell using ONLY creator's own amount, next to the multi-wallet row (L49.3)
+            // 1) creator_sell using ONLY creator's own amount, next to the multi-wallet row (L49.3) + C2.3 first-hour cumulative sum
             if (w.creator && creatorOwnAmt > 0n) {
+              const hit = recordCreatorFirstHourSell(draft, w, supply, creatorOwnAmt, ts, txHash);
+              if (hit) forcedRescoreItem = hit;
               const creatorOwnPct = supply > 0n ? Number((creatorOwnAmt * 100_000n) / supply) / 1_000 : 0;
               if (creatorOwnPct > 0) {
                 draft.creatorSells = draft.creatorSells.filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
@@ -1753,6 +1937,23 @@ export function createWatch24(opts: Watch24Opts) {
                 draft.lastSniperDumpAt = ts;
                 draft.sniperSells = [];
               }
+            }
+          }
+        } else if (tokenAbs > 0n && w.creator) {
+          // Dust sells (sellPct === 0) count ONLY toward the C2.3 first-hour creator sum — never wash/round-trips/top10/snipers.
+          if (contributors.length === 1) {
+            if (actorLow === w.creator) {
+              const hit = recordCreatorFirstHourSell(draft, w, supply, tokenAbs, ts, txHash);
+              if (hit) forcedRescoreItem = hit;
+            }
+          } else {
+            let creatorOwnAmt = 0n;
+            for (const c of contributors) {
+              if (c.wallet === w.creator) creatorOwnAmt += c.amount;
+            }
+            if (creatorOwnAmt > 0n) {
+              const hit = recordCreatorFirstHourSell(draft, w, supply, creatorOwnAmt, ts, txHash);
+              if (hit) forcedRescoreItem = hit;
             }
           }
         }
@@ -1841,19 +2042,28 @@ export function createWatch24(opts: Watch24Opts) {
       draft.lastLogIndex = logIdx;
       w.state = draft;
       w.dirty = true;
+      if (forcedRescoreItem) pendingForcedRescores.push(forcedRescoreItem);
       for (const ev of insertedEvents) {
         eventsEmitted++;
         eventsByType[ev.type]++;
-        opts.onEvent?.(ev);
+        opts.onEvent?.(ev, { symbol: w.symbol, creator: w.creator });
       }
     }
 
-    // P10: Persist ALL dirty token states BEFORE returning so cursor never advances past unsaved state!
+    // P10 + Fix 4: Persist ALL dirty token states using processed block time (NEVER wall clock during catch-up!)
+    const rangeEndTs = caughtUp ? Math.max(rangeMaxTs, headTs) : (rangeMaxTs > 0 ? rangeMaxTs : lastProcessedBlockTs);
+    const saveRefTs = rangeEndTs > 0 ? rangeEndTs : null;
     for (const w of watched.values()) {
       if (w.dirty) {
-        await persistWatchedToken(w, latestEventTs);
+        await persistWatchedToken(w, saveRefTs);
         w.dirty = false;
       }
+    }
+    if (rangeEndTs > lastProcessedBlockTs) lastProcessedBlockTs = rangeEndTs;
+
+    // C2.3: Fire one-time forced-HIGH re-score callbacks AFTER state is persisted so re-scores read exact creator1h data
+    for (const item of pendingForcedRescores) {
+      opts.onCreatorFirstHourDump?.(item);
     }
 
     return eventsEmitted - beforeEmitted;
@@ -1873,7 +2083,7 @@ export function createWatch24(opts: Watch24Opts) {
         w.state.gapStopped = { fromBlock, toBlock, reason };
         w.watchUntil = Math.min(w.watchUntil, stopAtSec);
         w.dirty = true;
-        await persistWatchedToken(w, stopAtSec).catch(() => {});
+        await persistWatchedToken(w, null).catch(() => {});
         w.dirty = false;
         removeTokenFromIndex(w);
         watched.delete(tok);
@@ -2081,6 +2291,31 @@ export function createWatch24(opts: Watch24Opts) {
     start();
   }
 
+  function markRescoreDone(token: string): Promise<void> {
+    const k = token.toLowerCase();
+    return runExclusive(async () => {
+      const w = watched.get(k);
+      if (w) {
+        if (!w.state.creator1hRescoreNeeded) return;
+        w.state.creator1hRescoreNeeded = false;
+        await persistWatchedToken(w);
+        w.dirty = false;
+        return;
+      }
+      const row = opts.store.getWatchedToken ? await opts.store.getWatchedToken(k).catch(() => null) : null;
+      if (!row || !row.stateJson.includes('"creator1hRescoreNeeded":true')) return;
+      try {
+        const parsed = JSON.parse(row.stateJson) as Record<string, unknown>;
+        delete parsed.creator1hRescoreNeeded;
+        await opts.store.putWatchedToken?.({
+          ...row,
+          stateJson: JSON.stringify(parsed),
+          updatedAt: Math.floor(now() / 1000),
+        });
+      } catch { /* ignore */ }
+    });
+  }
+
   return {
     init,
     start,
@@ -2088,11 +2323,139 @@ export function createWatch24(opts: Watch24Opts) {
     tick,
     registerLaunch,
     enrichFromReport,
+    markRescoreDone,
     recordGap,
     status,
   };
 }
 export type Watch24 = ReturnType<typeof createWatch24>;
+
+export function hasCreatorFirstHourDump(r: ScanReport | null | undefined): boolean {
+  if (!r || !r.token || !isReportComplete(r)) return false;
+  const fhs = r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []);
+  return fhs.some((f) => f.code === 'creator_first_hour_dump');
+}
+
+export interface ForcedRescoreSchedulerOpts {
+  requestAuto: (token: string) => Promise<ScanReport> | null;
+  onCleared: (token: string) => Promise<void>;
+  retryDelaysMs?: number[];
+  log?: (event: string, extra?: Record<string, unknown>) => void;
+}
+
+/**
+ * Reliable C2.3 re-score scheduler (Letter 55 Fix 1):
+ * Retries with backoff if the auto lane is full, if an overlapping pre-dump scan ran, if the scan failed,
+ * or if the scan was PARTIAL. Clears creator1hRescoreNeeded ONLY after a complete report containing
+ * `creator_first_hour_dump` is saved.
+ */
+export function createForcedRescoreScheduler(opts: ForcedRescoreSchedulerOpts) {
+  const delays = opts.retryDelaysMs ?? [5_000, 15_000, 30_000, 60_000, 120_000];
+  const pending = new Map<string, { attempts: number; timer: ReturnType<typeof setTimeout> | null; active: boolean }>();
+  let asked = 0;
+  let finished = 0;
+  let retried = 0;
+  let failed = 0;
+  let stopped = false;
+
+  const scheduleAttempt = (k: string, delayMs: number) => {
+    if (stopped) return;
+    const entry = pending.get(k);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      const cur = pending.get(k);
+      if (!cur || cur.active || stopped) return;
+      cur.timer = null;
+      cur.active = true;
+      void runOne(k);
+    }, delayMs);
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+  };
+
+  const retryOrGiveUp = (k: string, reason: string) => {
+    const entry = pending.get(k);
+    if (!entry) return;
+    entry.active = false;
+    const idx = entry.attempts;
+    entry.attempts++;
+    if (idx < delays.length) {
+      retried++;
+      opts.log?.('watch24_creator_1h_rescore_retry', { token: k, attempt: entry.attempts, delayMs: delays[idx], reason });
+      scheduleAttempt(k, delays[idx]);
+    } else {
+      failed++;
+      pending.delete(k);
+      opts.log?.('watch24_creator_1h_rescore_failed', { token: k, attempts: entry.attempts, reason });
+    }
+  };
+
+  const runOne = async (k: string) => {
+    const p = opts.requestAuto(k);
+    if (!p) {
+      retryOrGiveUp(k, 'auto_lane_full');
+      return;
+    }
+    try {
+      const rep = await p;
+      if (!pending.has(k)) return;
+      if (hasCreatorFirstHourDump(rep)) {
+        // Small #3: wait for DB snapshot save + flag clear BEFORE marking finished; retry if clear fails!
+        await opts.onCleared(k);
+        if (!pending.has(k)) return;
+        finished++;
+        pending.delete(k);
+        opts.log?.('watch24_creator_1h_rescore_done', { token: k, score: rep.score });
+      } else {
+        const why = !rep?.token ? 'no_token' : !isReportComplete(rep) ? 'partial' : 'missing_forced_high';
+        retryOrGiveUp(k, why);
+      }
+    } catch {
+      if (!pending.has(k)) return;
+      retryOrGiveUp(k, 'scan_error');
+    }
+  };
+
+  return {
+    enqueue(token: string) {
+      if (stopped) return;
+      const k = token.toLowerCase();
+      if (pending.has(k)) return;
+      asked++;
+      pending.set(k, { attempts: 0, timer: null, active: false });
+      scheduleAttempt(k, 0);
+    },
+    has(token: string): boolean {
+      return pending.has(token.toLowerCase());
+    },
+    isActive(token: string): boolean {
+      return Boolean(pending.get(token.toLowerCase())?.active);
+    },
+    async markDone(token: string, score: number | null = null): Promise<void> {
+      const k = token.toLowerCase();
+      const entry = pending.get(k);
+      if (entry) {
+        try {
+          await opts.onCleared(k);
+        } catch {
+          return;
+        }
+        if (entry.timer) clearTimeout(entry.timer);
+        pending.delete(k);
+        finished++;
+        opts.log?.('watch24_creator_1h_rescore_done', { token: k, score, via: 'saved' });
+      }
+    },
+    stop() {
+      stopped = true;
+      for (const e of pending.values()) if (e.timer) clearTimeout(e.timer);
+      pending.clear();
+    },
+    stats() {
+      return { asked, finished, retried, failed, pending: pending.size };
+    },
+  };
+}
 
 export interface RepairReceiptLike {
   logs?: Array<{
@@ -2242,9 +2605,9 @@ export async function repairMultiWalletSellEvents(opts: RepairMultiWalletOpts): 
         let tokenAbs = 0n;
         if (w?.stateJson && swapLog.topics?.[1]) {
           try {
-            const st = JSON.parse(w.stateJson) as { pools?: WatchedPoolState[] };
+            const st = hydrateState(JSON.parse(w.stateJson) as Record<string, unknown>, tok);
             const pid = swapLog.topics[1].toLowerCase();
-            const matchedPool = st.pools?.find((p) => p.poolId === pid && p.poolManager === pm);
+            const matchedPool = st.pools.find((p) => p.poolId === pid && p.poolManager === pm);
             if (matchedPool) {
               const td = matchedPool.tokenIs1 ? a1 : a0;
               tokenAbs = td < 0n ? -td : td;

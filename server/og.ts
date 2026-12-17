@@ -9,7 +9,7 @@ import { whyScore, reportContentHash, forcedHighList } from '../src/scan/score';
 
 const W = 1200;
 const H = 630;
-const NAME: Record<CheckId, string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
+const NAME: Record<CheckId, string> = { creator: 'Creator', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials', live: 'Live behaviour' };
 const COLOR: Record<Level, string> = { low: '#6ef3a5', caution: '#ffc96b', high: '#ff6b6b', unknown: '#8a8984' };
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 
@@ -198,15 +198,15 @@ export function buildTokenOgSvg(report: ScanReport, domain = 'aletheiascan.xyz')
   const pct = report.score === null ? 0 : Math.max(0, Math.min(100, report.score)) / 100;
   const dashOffset = (circ * (1 - pct)).toFixed(2);
 
-  const checkRows = report.checks.slice(0, 6).map((ch, i) => {
-    const y = 294 + i * 41;
+  const checkRows = report.checks.slice(0, 7).map((ch, i) => {
+    const y = 290 + i * 36;
     const col = COLOR[ch.level];
     const val = fitLabel(ch.value, 46);
     return `
-      <line x1="80" y1="${y - 25}" x2="680" y2="${y - 25}" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
+      <line x1="80" y1="${y - 23}" x2="680" y2="${y - 23}" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
       <circle cx="88" cy="${y - 6}" r="5" fill="${col}"/>
-      <text x="106" y="${y}" fill="#f3f2ee" font-family="Instrument Sans, sans-serif" font-size="17" font-weight="600">${escXml(NAME[ch.id])}</text>
-      <text x="248" y="${y}" fill="#f3f2ee" fill-opacity="0.72" font-family="Instrument Sans, sans-serif" font-size="16" font-weight="400">${escXml(val)}</text>`;
+      <text x="106" y="${y}" fill="#f3f2ee" font-family="Instrument Sans, sans-serif" font-size="16" font-weight="600">${escXml(NAME[ch.id])}</text>
+      <text x="248" y="${y}" fill="#f3f2ee" fill-opacity="0.72" font-family="Instrument Sans, sans-serif" font-size="15" font-weight="400">${escXml(val)}</text>`;
   }).join('');
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
@@ -231,7 +231,7 @@ export function buildTokenOgSvg(report: ScanReport, domain = 'aletheiascan.xyz')
   <text x="82" y="230" fill="#f3f2ee" fill-opacity="0.55" font-family="JetBrains Mono, monospace" font-size="16" font-weight="400">${escXml(shortAddr)}</text>
   ${whyLine ? `<text x="82" y="258" fill="${accent}" fill-opacity="0.92" font-family="Instrument Sans, sans-serif" font-size="15" font-weight="400">${escXml(whyLine)}</text>` : ''}
 
-  <!-- Six checks -->
+  <!-- Seven checks -->
   ${checkRows}
 
   <!-- Score ring -->

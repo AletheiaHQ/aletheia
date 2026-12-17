@@ -113,6 +113,8 @@ CREATE TABLE IF NOT EXISTS token_events (
 );
 CREATE INDEX IF NOT EXISTS token_events_token_at ON token_events(token, event_at DESC, block DESC, log_index DESC);
 CREATE INDEX IF NOT EXISTS token_events_at ON token_events(event_at DESC);
+CREATE INDEX IF NOT EXISTS token_events_feed_at ON token_events(event_at DESC, block DESC, log_index DESC);
+CREATE INDEX IF NOT EXISTS token_events_feed_cur ON token_events(event_at DESC, block DESC, log_index DESC, event_key DESC);
 
 CREATE TABLE IF NOT EXISTS watched_tokens (
   token TEXT PRIMARY KEY,
@@ -127,6 +129,7 @@ CREATE TABLE IF NOT EXISTS watched_tokens (
   updated_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS watched_tokens_until ON watched_tokens(watch_until DESC);
+CREATE INDEX IF NOT EXISTS watched_tokens_creator ON watched_tokens(creator) WHERE creator IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS first_scores (
   token TEXT PRIMARY KEY,

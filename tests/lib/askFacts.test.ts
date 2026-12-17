@@ -57,6 +57,6 @@ describe('askFacts grounding', () => {
     r.band = 'high';
     const text = factsText(factsFrom(r)!);
     expect(text).toContain('floored at 65');
-    expect(text).toContain('weighted average alone is 23');
+    expect(text).toContain('weighted average alone is 22');
   });
 });

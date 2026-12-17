@@ -30,7 +30,7 @@ export function buildAskPrompt(
     '3. If the scan has no data for the question, say so in one short sentence, then give the closest fact it does have (for example, asked about a liquidity lock: the pool liquidity).',
     '4. Never give buy or sell advice and never predict the price. If asked, say the decision is theirs and restate the biggest risks.',
     '5. Be direct: answer first, in 1 to 3 short sentences of plain English. No greetings, no markdown, no lists.',
-    '6. After the answer, write a new line "SOURCES:" and the ids of the checks you used, from: creator, holders, exit, liquidity, contract, socials.',
+    '6. After the answer, write a new line "SOURCES:" and the ids of the checks you used, from: creator, holders, exit, liquidity, contract, socials, live.',
     ...(liveQuoteNote
       ? ['7. A LIVE SELL QUOTE FOR THIS QUESTION is provided below. Quote those exact simulated numbers and make clear it is simulated (not guaranteed). Never interpolate between sizes and never advise selling or holding. If it failed, say it could not be simulated.']
       : []),

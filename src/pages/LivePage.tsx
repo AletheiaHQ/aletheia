@@ -4,6 +4,7 @@ import { Section } from '../components/Section';
 import { Numbers } from '../components/Numbers';
 import { Pulse } from '../components/Pulse';
 import { Watchlist } from '../components/Watchlist';
+import { RugFeed } from '../components/RugFeed';
 import { mount as common } from '../widgets/common';
 import { useLivePage } from '../hooks/useLivePage';
 import liveHtml from '../sections/live.html?raw';
@@ -18,6 +19,7 @@ export default function LivePage() {
     <div ref={ref} style={{ display: 'contents' }}>
       <Numbers />
       <Pulse><Watchlist /></Pulse>
+      <RugFeed />
       <Section html={liveHtml} widgets={[common]} />
     </div>
   );

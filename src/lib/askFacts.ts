@@ -63,7 +63,7 @@ export function factsFrom(r: ScanReport): AskFacts | null {
   };
 }
 
-const NAME: Record<CheckId, string> = { creator: 'Creator history', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials' };
+const NAME: Record<CheckId, string> = { creator: 'Creator history', holders: 'Holders', exit: 'Exit', liquidity: 'Liquidity', contract: 'Contract + hook', socials: 'Socials', live: 'Live behaviour' };
 const PAD: Record<string, string> = { montra: 'Montra', ascend: 'Ascend', eleos: 'Eleos' };
 
 /** The facts as plain lines for the prompt. */
