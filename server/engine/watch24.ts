@@ -25,7 +25,7 @@ import {
   USDC_ADDRESS,
   WHYPE_ADDRESS,
 } from '../../src/chain/poolState';
-import { blockTimestamp, getCode, rpc, RpcError } from '../../src/chain/rpc';
+import { blockTimestamp, ethCall, getCode, rpc, RpcError } from '../../src/chain/rpc';
 import { headInfo as chainHead } from '../../src/chain/launches';
 import { fromWord, isWalletCode, short } from '../../src/lib/address';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
@@ -84,6 +84,152 @@ function fmtFeePct(ppm: number): string {
   const pct = ppm / 10_000;
   const r = Math.round(pct * 100) / 100;
   return Number.isInteger(r) ? String(r) : String(r);
+}
+
+export const MULTI_WALLET_REPAIR_KEY = 'watch24_repair_multi_v1';
+
+export interface TxTransfer {
+  from: string;
+  to: string;
+  value: bigint;
+  logIndex: number;
+}
+
+export interface SwapContributor {
+  wallet: string;
+  amount: bigint;
+}
+
+/**
+ * C1.1 (L49): Pure transfer-graph tracer for a swap touching `pm`.
+ * Traces back (for sells) or forward (for buys) across up to 3 intermediate router/collector hops,
+ * collecting EVERY distinct contributing wallet with its own transfer amount (never attributing a
+ * multi-wallet batch collector swap to only the first wallet).
+ */
+export function traceSwapContributors(
+  txTransfers: TxTransfer[],
+  pm: string,
+  isSell: boolean,
+  tokenAbs: bigint,
+  swapLogIndex?: number,
+): { contributors: SwapContributor[]; hops: string[] } {
+  const pmLow = pm.toLowerCase();
+  const pmTransfers = txTransfers.filter((t) => t.value > 0n && (isSell ? t.to === pmLow : t.from === pmLow));
+  if (!pmTransfers.length) return { contributors: [], hops: [] };
+
+  let seeds: TxTransfer[] = [];
+  const exactMatches = pmTransfers.filter((t) => t.value === tokenAbs);
+  if (exactMatches.length === 1) {
+    seeds = [exactMatches[0]];
+  } else if (exactMatches.length > 1) {
+    const sorted = [...exactMatches].sort((a, b) => {
+      if (swapLogIndex === undefined) return a.logIndex - b.logIndex;
+      const aAfter = a.logIndex >= swapLogIndex ? 0 : 1;
+      const bAfter = b.logIndex >= swapLogIndex ? 0 : 1;
+      if (aAfter !== bAfter) return aAfter - bAfter;
+      return Math.abs(a.logIndex - swapLogIndex) - Math.abs(b.logIndex - swapLogIndex);
+    });
+    seeds = [sorted[0]];
+  } else if (pmTransfers.length > 1 && tokenAbs > 0n) {
+    const allLess = pmTransfers.every((t) => t.value < tokenAbs);
+    const totalPm = pmTransfers.reduce((acc, t) => acc + t.value, 0n);
+    const diff = totalPm > tokenAbs ? totalPm - tokenAbs : tokenAbs - totalPm;
+    if (allLess && diff * 100n <= tokenAbs * 5n) {
+      seeds = pmTransfers;
+    } else {
+      let best = pmTransfers[0];
+      let bestDiff = best.value > tokenAbs ? best.value - tokenAbs : tokenAbs - best.value;
+      for (const cand of pmTransfers.slice(1)) {
+        const d = cand.value > tokenAbs ? cand.value - tokenAbs : tokenAbs - cand.value;
+        if (
+          d < bestDiff ||
+          (d === bestDiff &&
+            swapLogIndex !== undefined &&
+            Math.abs(cand.logIndex - swapLogIndex) < Math.abs(best.logIndex - swapLogIndex))
+        ) {
+          best = cand;
+          bestDiff = d;
+        }
+      }
+      seeds = [best];
+    }
+  } else {
+    seeds = [pmTransfers[0]];
+  }
+
+  // Avoid walking back through a buy-leg router in same-tx arbitrage (pm -> router -> bot -> router2 -> pm)
+  const isPoolFunded = (addr: string, beforeIdx: number): boolean =>
+    txTransfers.some((t) => t.from === pmLow && t.to === addr && t.value > 0n && t.logIndex < beforeIdx);
+  const isPoolDrained = (addr: string, afterIdx: number): boolean =>
+    txTransfers.some((t) => t.from === addr && t.to === pmLow && t.value > 0n && t.logIndex > afterIdx);
+
+  const byWallet = new Map<string, bigint>();
+  const hops = new Set<string>();
+  const seedSet = new Set<TxTransfer>(seeds);
+
+  const addWallet = (w: string, amt: bigint) => {
+    if (!w || w === ZERO_ADDR || w === pmLow || amt <= 0n) return;
+    byWallet.set(w, (byWallet.get(w) ?? 0n) + amt);
+  };
+
+  const expand = (node: string, amount: bigint, edgeIdx: number, depth: number, path: Set<string>) => {
+    if (!node || node === ZERO_ADDR || node === pmLow || amount <= 0n) return;
+    if (depth < 3) {
+      const nextEdges = txTransfers.filter((t) => {
+        if (seedSet.has(t) || t.value <= 0n) return false;
+        if (isSell) {
+          return (
+            t.to === node &&
+            t.from !== pmLow &&
+            t.from !== ZERO_ADDR &&
+            !BURN_SET.has(t.from) &&
+            !path.has(t.from) &&
+            t.logIndex <= edgeIdx &&
+            !isPoolFunded(t.from, t.logIndex)
+          );
+        }
+        return (
+          t.from === node &&
+          t.to !== pmLow &&
+          t.to !== ZERO_ADDR &&
+          !BURN_SET.has(t.to) &&
+          !path.has(t.to) &&
+          t.logIndex >= edgeIdx &&
+          !isPoolDrained(t.to, t.logIndex)
+        );
+      });
+
+      if (nextEdges.length > 0) {
+        hops.add(node);
+        const nextPath = new Set(path);
+        nextPath.add(node);
+        const totalIn = nextEdges.reduce((acc, t) => acc + t.value, 0n);
+        if (totalIn > 0n) {
+          for (const t of nextEdges) {
+            const share = totalIn > amount ? (t.value * amount) / totalIn : t.value;
+            const nextNode = isSell ? t.from : t.to;
+            expand(nextNode, share, t.logIndex, depth + 1, nextPath);
+          }
+          // Credit node with non-trivial pre-existing balance (>5%) if feeders alone didn't supply the swap
+          if (totalIn < amount && (amount - totalIn) * 100n > amount * 5n) {
+            addWallet(node, amount - totalIn);
+          }
+          return;
+        }
+      }
+    }
+    addWallet(node, amount);
+  };
+
+  for (const seed of seeds) {
+    const startNode = isSell ? seed.from : seed.to;
+    expand(startNode, seed.value, seed.logIndex, 0, new Set([pmLow]));
+  }
+
+  const contributors: SwapContributor[] = [...byWallet.entries()]
+    .filter(([, amount]) => amount > 0n)
+    .map(([wallet, amount]) => ({ wallet, amount }));
+  return { contributors, hops: [...hops] };
 }
 
 export interface WatchedPoolState {
@@ -1312,30 +1458,18 @@ export function createWatch24(opts: Watch24Opts) {
         const supply = BigInt(draft.supply || '0');
         const sellPct = supply > 0n ? Number((tokenAbs * 100_000n) / supply) / 1_000 : 0;
 
-        // Resolve real seller / buyer BEFORE mutating/storing events (throws on RPC failure so range retries — P2)
+        // Resolve real seller(s) / buyer(s) BEFORE mutating/storing events (throws on RPC failure so range retries — P2)
         const swapSender = item.log.topics.length >= 3 ? fromWord(item.log.topics[2]) : null;
         const txTransfers = transfersByTxToken.get(`${txHash}:${w.token}`) ?? [];
-        const pmTransfers = txTransfers.filter((t) => (isSell ? t.to === item.pm : t.from === item.pm));
-        let chosenTr = pmTransfers[0];
-        for (const cand of pmTransfers) {
-          if (cand.value === tokenAbs) { chosenTr = cand; break; }
-          if (chosenTr && cand.value > chosenTr.value) chosenTr = cand;
-        }
-        let actor: string | null = chosenTr ? (isSell ? chosenTr.from : chosenTr.to) : null;
-        for (let hop = 0; hop < 2 && actor; hop++) {
-          const nextTr = txTransfers.find((t) =>
-            t !== chosenTr &&
-            (isSell
-              ? t.to === actor && t.from !== item.pm && t.from !== ZERO_ADDR
-              : t.from === actor && t.to !== item.pm && t.to !== ZERO_ADDR),
-          );
-          if (!nextTr) break;
-          codeCache.set(actor, true);
-          actor = isSell ? nextTr.from : nextTr.to;
-        }
-        if (!actor) {
-          actor = await txFromFn(txHash);
-        } else {
+        const { contributors: rawContributors, hops } = traceSwapContributors(txTransfers, item.pm, isSell, tokenAbs, logIdx);
+        for (const h of hops) codeCache.set(h, true);
+
+        let contributors: SwapContributor[];
+        if (rawContributors.length === 0) {
+          const fallback = (await txFromFn(txHash)).toLowerCase();
+          contributors = [{ wallet: fallback, amount: tokenAbs }];
+        } else if (rawContributors.length === 1) {
+          let actor = rawContributors[0].wallet;
           const knownC = KNOWN_CONTRACTS.has(actor) || actor === ZERO_ADDR || BURN_SET.has(actor) || codeCache.get(actor) === true;
           if (knownC) {
             actor = await txFromFn(txHash);
@@ -1347,8 +1481,11 @@ export function createWatch24(opts: Watch24Opts) {
               actor = await txFromFn(txHash);
             }
           }
+          contributors = [{ wallet: actor.toLowerCase(), amount: tokenAbs }];
+        } else {
+          contributors = rawContributors;
         }
-        const actorLow = actor.toLowerCase();
+        const actorLow = contributors[0].wallet;
 
         // Update pool reserves, price peak, and active liquidity on `draft`
         const quoteAddr = pool.tokenIs1 ? pool.currency0 : pool.currency1;
@@ -1400,17 +1537,20 @@ export function createWatch24(opts: Watch24Opts) {
 
         const amtPpm = supply > 0n ? Math.max(1, Number((tokenAbs * 1_000_000n) / supply)) : 1;
         if (!isSell) {
-          updateLiveBalance(draft, w.creator, actorLow, tokenAbs);
-          if (blk === w.createdBlock && actorLow !== w.creator && !isNonHolder(draft.pools, actorLow)) {
-            if (!draft.firstBlockBuyers.includes(actorLow) && draft.firstBlockBuyers.length < 20) {
-              draft.firstBlockBuyers.push(actorLow);
+          for (const c of contributors) {
+            const cPpm = supply > 0n ? Math.max(1, Number((c.amount * 1_000_000n) / supply)) : 1;
+            updateLiveBalance(draft, w.creator, c.wallet, c.amount);
+            if (blk === w.createdBlock && c.wallet !== w.creator && !isNonHolder(draft.pools, c.wallet)) {
+              if (!draft.firstBlockBuyers.includes(c.wallet) && draft.firstBlockBuyers.length < 20) {
+                draft.firstBlockBuyers.push(c.wallet);
+              }
             }
-          }
-          const prevBuy = draft.recentBuys[actorLow];
-          if (prevBuy && ts - prevBuy[0] <= WASH_WINDOW_SEC) {
-            draft.recentBuys[actorLow] = [prevBuy[0], prevBuy[1] + amtPpm, prevBuy[2]];
-          } else {
-            draft.recentBuys[actorLow] = [ts, amtPpm, 0];
+            const prevBuy = draft.recentBuys[c.wallet];
+            if (prevBuy && ts - prevBuy[0] <= WASH_WINDOW_SEC) {
+              draft.recentBuys[c.wallet] = [prevBuy[0], prevBuy[1] + cPpm, prevBuy[2]];
+            } else {
+              draft.recentBuys[c.wallet] = [ts, cPpm, 0];
+            }
           }
           const rbEntries = Object.entries(draft.recentBuys);
           if (rbEntries.length > recentCap) {
@@ -1420,89 +1560,199 @@ export function createWatch24(opts: Watch24Opts) {
         } else if (sellPct > 0) {
           // P8: Single live top-10 ranking at the exact moment of the sell (before deducting this sell)
           const top10Now = liveTop10Set(draft, w.creator);
-          updateLiveBalance(draft, w.creator, actorLow, -tokenAbs);
 
-          // P7: Wallet counts as round-trip ONLY if buy & sell are in same 5-min window AND cumulative sold >= 50% of bought
-          const bought = draft.recentBuys[actorLow];
-          if (bought && ts >= bought[0] && ts - bought[0] <= WASH_WINDOW_SEC) {
-            const newSold = bought[2] + amtPpm;
-            bought[2] = newSold;
-            if (bought[1] > 0 && newSold * 2 >= bought[1]) {
-              const idx = draft.roundTrips.findIndex((r) => r[0] === actorLow);
-              if (idx >= 0) draft.roundTrips[idx] = [actorLow, bought[0], ts];
-              else draft.roundTrips.push([actorLow, bought[0], ts]);
-              delete draft.recentBuys[actorLow];
-            }
-          }
+          if (contributors.length === 1) {
+            // Single-wallet sell (direct or through a router) — exact existing behaviour (L49.5)
+            updateLiveBalance(draft, w.creator, actorLow, -tokenAbs);
 
-          // 1) creator_sell (rolling 60-min window > 1%)
-          if (w.creator && actorLow === w.creator) {
-            draft.creatorSells = draft.creatorSells.filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
-            const sellPctR = Math.round(sellPct * 100) / 100;
-            draft.creatorSells.push([ts, sellPctR]);
-            const cumPct = draft.creatorSells.reduce((acc, s) => acc + s[1], 0);
-            if (cumPct > SELL_THRESHOLD_PCT) {
-              const count = draft.creatorSells.length;
-              const sentence = count === 1
-                ? `Creator sold ${fmtPct(cumPct)}% of supply`
-                : `Creator sold ${fmtPct(cumPct)}% of supply across ${count} sells`;
-              pending.push(
-                makeEvent(w.token, 'creator_sell', blk, txHash, logIdx, ts, sentence, {
-                  pct: Math.round(cumPct * 100) / 100,
-                  sells: count,
-                  windowSec: SPLIT_SELL_WINDOW_SEC,
-                  seller: actorLow,
-                }),
-              );
-              draft.creatorSells = [];
+            // P7: Wallet counts as round-trip ONLY if buy & sell are in same 5-min window AND cumulative sold >= 50% of bought
+            const bought = draft.recentBuys[actorLow];
+            if (bought && ts >= bought[0] && ts - bought[0] <= WASH_WINDOW_SEC) {
+              const newSold = bought[2] + amtPpm;
+              bought[2] = newSold;
+              if (bought[1] > 0 && newSold * 2 >= bought[1]) {
+                const idx = draft.roundTrips.findIndex((r) => r[0] === actorLow);
+                if (idx >= 0) draft.roundTrips[idx] = [actorLow, bought[0], ts];
+                else draft.roundTrips.push([actorLow, bought[0], ts]);
+                delete draft.recentBuys[actorLow];
+              }
             }
-          } else if (top10Now.has(actorLow)) {
-            // 2) top10_sell (rolling 60-min window > 1%)
-            const list = (draft.top10Sells[actorLow] ?? []).filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
-            const sellPctR = Math.round(sellPct * 100) / 100;
-            list.push([ts, sellPctR]);
-            const cumPct = list.reduce((acc, s) => acc + s[1], 0);
-            if (cumPct > SELL_THRESHOLD_PCT) {
-              const count = list.length;
-              const sentence = count === 1
-                ? `Top-10 holder ${short(actorLow)} sold ${fmtPct(cumPct)}% of supply`
-                : `Top-10 holder ${short(actorLow)} sold ${fmtPct(cumPct)}% of supply across ${count} sells`;
-              pending.push(
-                makeEvent(w.token, 'top10_sell', blk, txHash, logIdx, ts, sentence, {
-                  pct: Math.round(cumPct * 100) / 100,
-                  sells: count,
-                  windowSec: SPLIT_SELL_WINDOW_SEC,
-                  seller: actorLow,
-                }),
-              );
-              delete draft.top10Sells[actorLow];
-            } else {
-              draft.top10Sells[actorLow] = list;
-            }
-          }
 
-          // 3) sniper_dump (>= 3 distinct launch-block buyers selling within 2 min)
-          if (draft.firstBlockBuyers.includes(actorLow) && actorLow !== w.creator) {
-            draft.sniperSells = draft.sniperSells.filter((s) => ts - s[1] <= SNIPER_DUMP_WINDOW_SEC);
-            draft.sniperSells.push([actorLow, ts, sellPct]);
-            const distinct = new Set(draft.sniperSells.map((s) => s[0]));
-            const cooled = draft.lastSniperDumpAt === null || ts - draft.lastSniperDumpAt >= 300;
-            if (distinct.size >= 3 && cooled) {
-              const totalPct = draft.sniperSells.reduce((acc, s) => acc + s[2], 0);
+            // 1) creator_sell (rolling 60-min window > 1%)
+            if (w.creator && actorLow === w.creator) {
+              draft.creatorSells = draft.creatorSells.filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
+              const sellPctR = Math.round(sellPct * 100) / 100;
+              draft.creatorSells.push([ts, sellPctR]);
+              const cumPct = draft.creatorSells.reduce((acc, s) => acc + s[1], 0);
+              if (cumPct > SELL_THRESHOLD_PCT) {
+                const count = draft.creatorSells.length;
+                const sentence = count === 1
+                  ? `Creator sold ${fmtPct(cumPct)}% of supply`
+                  : `Creator sold ${fmtPct(cumPct)}% of supply across ${count} sells`;
+                pending.push(
+                  makeEvent(w.token, 'creator_sell', blk, txHash, logIdx, ts, sentence, {
+                    pct: Math.round(cumPct * 100) / 100,
+                    sells: count,
+                    windowSec: SPLIT_SELL_WINDOW_SEC,
+                    seller: actorLow,
+                  }),
+                );
+                draft.creatorSells = [];
+              }
+            } else if (top10Now.has(actorLow)) {
+              // 2) top10_sell (rolling 60-min window > 1%)
+              const list = (draft.top10Sells[actorLow] ?? []).filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
+              const sellPctR = Math.round(sellPct * 100) / 100;
+              list.push([ts, sellPctR]);
+              const cumPct = list.reduce((acc, s) => acc + s[1], 0);
+              if (cumPct > SELL_THRESHOLD_PCT) {
+                const count = list.length;
+                const sentence = count === 1
+                  ? `Top-10 holder ${short(actorLow)} sold ${fmtPct(cumPct)}% of supply`
+                  : `Top-10 holder ${short(actorLow)} sold ${fmtPct(cumPct)}% of supply across ${count} sells`;
+                pending.push(
+                  makeEvent(w.token, 'top10_sell', blk, txHash, logIdx, ts, sentence, {
+                    pct: Math.round(cumPct * 100) / 100,
+                    sells: count,
+                    windowSec: SPLIT_SELL_WINDOW_SEC,
+                    seller: actorLow,
+                  }),
+                );
+                delete draft.top10Sells[actorLow];
+              } else {
+                draft.top10Sells[actorLow] = list;
+              }
+            }
+
+            // 3) sniper_dump (>= 3 distinct launch-block buyers selling within 2 min)
+            if (draft.firstBlockBuyers.includes(actorLow) && actorLow !== w.creator) {
+              draft.sniperSells = draft.sniperSells.filter((s) => ts - s[1] <= SNIPER_DUMP_WINDOW_SEC);
+              draft.sniperSells.push([actorLow, ts, sellPct]);
+              const distinct = new Set(draft.sniperSells.map((s) => s[0]));
+              const cooled = draft.lastSniperDumpAt === null || ts - draft.lastSniperDumpAt >= 300;
+              if (distinct.size >= 3 && cooled) {
+                const totalPct = draft.sniperSells.reduce((acc, s) => acc + s[2], 0);
+                pending.push(
+                  makeEvent(
+                    w.token,
+                    'sniper_dump',
+                    blk,
+                    txHash,
+                    logIdx,
+                    ts,
+                    `${distinct.size} launch-block buyers sold ${fmtPct(totalPct)}% of supply within 2 min`,
+                    { wallets: distinct.size, pct: Math.round(totalPct * 100) / 100 },
+                  ),
+                );
+                draft.lastSniperDumpAt = ts;
+                draft.sniperSells = [];
+              }
+            }
+          } else {
+            // Multi-wallet sell in one transaction (L49.1–4): credit every wallet strictly with its own transfer amount
+            const totalAmt = contributors.reduce((acc, c) => acc + c.amount, 0n);
+            const totalPct = supply > 0n ? Number((totalAmt * 100_000n) / supply) / 1_000 : 0;
+            let anyTop10 = false;
+            let creatorOwnAmt = 0n;
+            let anySniper = false;
+
+            for (const c of contributors) {
+              const ownPct = supply > 0n ? Number((c.amount * 100_000n) / supply) / 1_000 : 0;
+              const ownPpm = supply > 0n ? Math.max(1, Number((c.amount * 1_000_000n) / supply)) : 1;
+              if (top10Now.has(c.wallet)) anyTop10 = true;
+              if (w.creator && c.wallet === w.creator) creatorOwnAmt += c.amount;
+
+              // Lower each wallet's live balance by its OWN sold amount
+              updateLiveBalance(draft, w.creator, c.wallet, -c.amount);
+
+              // Round-trip check using this wallet's own sold amount
+              const bought = draft.recentBuys[c.wallet];
+              if (bought && ts >= bought[0] && ts - bought[0] <= WASH_WINDOW_SEC) {
+                const newSold = bought[2] + ownPpm;
+                bought[2] = newSold;
+                if (bought[1] > 0 && newSold * 2 >= bought[1]) {
+                  const idx = draft.roundTrips.findIndex((r) => r[0] === c.wallet);
+                  if (idx >= 0) draft.roundTrips[idx] = [c.wallet, bought[0], ts];
+                  else draft.roundTrips.push([c.wallet, bought[0], ts]);
+                  delete draft.recentBuys[c.wallet];
+                }
+              }
+
+              // Launch-block buyer sell using this wallet's own sold amount
+              if (draft.firstBlockBuyers.includes(c.wallet) && c.wallet !== w.creator && ownPct > 0) {
+                draft.sniperSells = draft.sniperSells.filter((s) => ts - s[1] <= SNIPER_DUMP_WINDOW_SEC);
+                draft.sniperSells.push([c.wallet, ts, ownPct]);
+                anySniper = true;
+              }
+            }
+
+            // 1) creator_sell using ONLY creator's own amount, next to the multi-wallet row (L49.3)
+            if (w.creator && creatorOwnAmt > 0n) {
+              const creatorOwnPct = supply > 0n ? Number((creatorOwnAmt * 100_000n) / supply) / 1_000 : 0;
+              if (creatorOwnPct > 0) {
+                draft.creatorSells = draft.creatorSells.filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
+                const ownPctR = Math.round(creatorOwnPct * 100) / 100;
+                draft.creatorSells.push([ts, ownPctR]);
+                const cumPct = draft.creatorSells.reduce((acc, s) => acc + s[1], 0);
+                if (cumPct > SELL_THRESHOLD_PCT) {
+                  const count = draft.creatorSells.length;
+                  const sentence = count === 1
+                    ? `Creator sold ${fmtPct(cumPct)}% of supply`
+                    : `Creator sold ${fmtPct(cumPct)}% of supply across ${count} sells`;
+                  pending.push(
+                    makeEvent(w.token, 'creator_sell', blk, txHash, logIdx, ts, sentence, {
+                      pct: Math.round(cumPct * 100) / 100,
+                      sells: count,
+                      windowSec: SPLIT_SELL_WINDOW_SEC,
+                      seller: w.creator,
+                    }),
+                  );
+                  draft.creatorSells = [];
+                }
+              }
+            }
+
+            // 2) One multi-wallet top10_sell row if any contributor is top-10 OR total >= 1% of supply (L49.2)
+            if (totalPct >= 0.05 && (anyTop10 || totalPct >= SELL_THRESHOLD_PCT)) {
               pending.push(
                 makeEvent(
                   w.token,
-                  'sniper_dump',
+                  'top10_sell',
                   blk,
                   txHash,
                   logIdx,
                   ts,
-                  `${distinct.size} launch-block buyers sold ${fmtPct(totalPct)}% of supply within 2 min`,
-                  { wallets: distinct.size, pct: Math.round(totalPct * 100) / 100 },
+                  `${contributors.length} wallets sold ${fmtPct(totalPct)}% of supply in one transaction`,
+                  {
+                    wallets: contributors.length,
+                    pct: Math.round(totalPct * 100) / 100,
+                    sells: 1,
+                  },
                 ),
               );
-              draft.lastSniperDumpAt = ts;
-              draft.sniperSells = [];
+            }
+
+            // 3) sniper_dump evaluated once after recording all launch-block contributors in this tx (L49.4)
+            if (anySniper) {
+              const distinct = new Set(draft.sniperSells.map((s) => s[0]));
+              const cooled = draft.lastSniperDumpAt === null || ts - draft.lastSniperDumpAt >= 300;
+              if (distinct.size >= 3 && cooled) {
+                const sniperTotalPct = draft.sniperSells.reduce((acc, s) => acc + s[2], 0);
+                pending.push(
+                  makeEvent(
+                    w.token,
+                    'sniper_dump',
+                    blk,
+                    txHash,
+                    logIdx,
+                    ts,
+                    `${distinct.size} launch-block buyers sold ${fmtPct(sniperTotalPct)}% of supply within 2 min`,
+                    { wallets: distinct.size, pct: Math.round(sniperTotalPct * 100) / 100 },
+                  ),
+                );
+                draft.lastSniperDumpAt = ts;
+                draft.sniperSells = [];
+              }
             }
           }
         }
@@ -1513,11 +1763,15 @@ export function createWatch24(opts: Watch24Opts) {
           draft.washWinStartTs = ts;
           draft.washWinStartPrice = curPrice;
           draft.washWinSwaps = 1;
-          draft.washWinBuyers = !isSell ? [actorLow] : [];
+          draft.washWinBuyers = !isSell ? contributors.map((c) => c.wallet).slice(0, 4) : [];
         } else {
           draft.washWinSwaps++;
-          if (!isSell && !draft.washWinBuyers.includes(actorLow) && draft.washWinBuyers.length < 4) {
-            draft.washWinBuyers.push(actorLow);
+          if (!isSell) {
+            for (const c of contributors) {
+              if (!draft.washWinBuyers.includes(c.wallet) && draft.washWinBuyers.length < 4) {
+                draft.washWinBuyers.push(c.wallet);
+              }
+            }
           }
         }
         const washCooled = draft.lastWashAt === null || ts - draft.lastWashAt >= WASH_COOLDOWN_SEC;
@@ -1839,3 +2093,228 @@ export function createWatch24(opts: Watch24Opts) {
   };
 }
 export type Watch24 = ReturnType<typeof createWatch24>;
+
+export interface RepairReceiptLike {
+  logs?: Array<{
+    address?: string;
+    topics?: string[];
+    data?: string;
+    logIndex?: string;
+  }>;
+}
+
+export interface RepairMultiWalletOpts {
+  store: AppStore;
+  getReceipt?: (txHash: string) => Promise<RepairReceiptLike | null>;
+  getSupply?: (token: string) => Promise<bigint>;
+  limit?: number;
+  log?: (event: string, extra?: Record<string, unknown>) => void;
+}
+
+export interface RepairMultiWalletResult {
+  checked: number;
+  repaired: number;
+  failed: number;
+  completed: boolean;
+}
+
+/**
+ * Stage 2 C1.1 (L49.7): Idempotent one-time startup repair for already-saved `top10_sell`
+ * and `creator_sell` rows caused by multi-wallet batch sell transactions.
+ * Runs at low RPC priority (`watch24`). If any receipt or supply lookup fails, leaves that
+ * row untouched and withholds the completion marker so the next startup tries again.
+ */
+export async function repairMultiWalletSellEvents(opts: RepairMultiWalletOpts): Promise<RepairMultiWalletResult> {
+  const { store } = opts;
+  if (!store.listSellEventsForRepair || !store.updateTokenEvent) {
+    return { checked: 0, repaired: 0, failed: 0, completed: true };
+  }
+  const done = await store.getState(MULTI_WALLET_REPAIR_KEY);
+  if (done === 1) {
+    return { checked: 0, repaired: 0, failed: 0, completed: true };
+  }
+
+  const getReceiptFn =
+    opts.getReceipt ??
+    ((txHash: string) => rpc<RepairReceiptLike | null>('eth_getTransactionReceipt', [txHash]));
+  const getSupplyFn =
+    opts.getSupply ??
+    (async (tok: string) => BigInt(await ethCall(tok, '0x18160ddd')));
+
+  return runWithRpcPriority('watch24', async () => {
+    const rows = await store.listSellEventsForRepair!(opts.limit ?? 5000);
+    const candidates = rows.filter(
+      (r) =>
+        (r.type === 'top10_sell' || r.type === 'creator_sell') &&
+        !(typeof r.data?.wallets === 'number' && r.data.wallets > 1),
+    );
+
+    const byTx = new Map<string, TokenEvent[]>();
+    for (const r of candidates) {
+      const th = r.txHash.toLowerCase();
+      let list = byTx.get(th);
+      if (!list) { list = []; byTx.set(th, list); }
+      list.push(r);
+    }
+
+    const watchedCache = new Map<string, WatchedTokenRow | null>();
+    const supplyCache = new Map<string, bigint>();
+    const getWatched = async (tok: string): Promise<WatchedTokenRow | null> => {
+      if (watchedCache.has(tok)) return watchedCache.get(tok) ?? null;
+      const w = store.getWatchedToken ? await store.getWatchedToken(tok).catch(() => null) : null;
+      watchedCache.set(tok, w);
+      return w;
+    };
+    const resolveSupply = async (tok: string, w: WatchedTokenRow | null): Promise<bigint | null> => {
+      if (supplyCache.has(tok)) return supplyCache.get(tok)!;
+      if (w?.stateJson) {
+        try {
+          const st = JSON.parse(w.stateJson) as { supply?: string };
+          if (st.supply) {
+            const s = BigInt(st.supply);
+            if (s > 0n) { supplyCache.set(tok, s); return s; }
+          }
+        } catch { /* fallback below */ }
+      }
+      try {
+        const s = await getSupplyFn(tok);
+        if (s > 0n) { supplyCache.set(tok, s); return s; }
+      } catch { /* failed */ }
+      return null;
+    };
+
+    let checked = 0;
+    let repaired = 0;
+    let failed = 0;
+
+    for (const [txHash, txRows] of byTx) {
+      let receipt: RepairReceiptLike | null = null;
+      try {
+        receipt = await getReceiptFn(txHash);
+      } catch {
+        receipt = null;
+      }
+      if (!receipt || !Array.isArray(receipt.logs)) {
+        failed += txRows.length;
+        continue;
+      }
+
+      for (const row of txRows) {
+        checked++;
+        const tok = row.token.toLowerCase();
+        const txTransfers: TxTransfer[] = [];
+        for (const l of receipt.logs) {
+          if (l.address?.toLowerCase() !== tok) continue;
+          if (!Array.isArray(l.topics) || l.topics.length < 3) continue;
+          if (l.topics[0]?.toLowerCase() !== TRANSFER_TOPIC) continue;
+          txTransfers.push({
+            from: fromWord(l.topics[1]),
+            to: fromWord(l.topics[2]),
+            value: BigInt(!l.data || l.data === '0x' ? '0' : l.data),
+            logIndex: parseInt(l.logIndex ?? '0x0', 16),
+          });
+        }
+        if (!txTransfers.length) continue;
+
+        let swapLog = receipt.logs.find(
+          (l) =>
+            Array.isArray(l.topics) &&
+            l.topics[0]?.toLowerCase() === SWAP_TOPIC &&
+            parseInt(l.logIndex ?? '0x0', 16) === row.logIndex,
+        );
+        if (!swapLog) {
+          swapLog = receipt.logs.find(
+            (l) =>
+              Array.isArray(l.topics) &&
+              l.topics[0]?.toLowerCase() === SWAP_TOPIC &&
+              l.address &&
+              txTransfers.some((t) => t.to === l.address!.toLowerCase()),
+          );
+        }
+        if (!swapLog || !swapLog.address) continue;
+
+        const pm = swapLog.address.toLowerCase();
+        const raw = (swapLog.data ?? '').replace(/^0x/, '');
+        if (raw.length < 128) continue;
+        const a0 = signed256(raw.slice(0, 64));
+        const a1 = signed256(raw.slice(64, 128));
+        const w = await getWatched(tok);
+        let tokenAbs = 0n;
+        if (w?.stateJson && swapLog.topics?.[1]) {
+          try {
+            const st = JSON.parse(w.stateJson) as { pools?: WatchedPoolState[] };
+            const pid = swapLog.topics[1].toLowerCase();
+            const matchedPool = st.pools?.find((p) => p.poolId === pid && p.poolManager === pm);
+            if (matchedPool) {
+              const td = matchedPool.tokenIs1 ? a1 : a0;
+              tokenAbs = td < 0n ? -td : td;
+            }
+          } catch { /* fallback below */ }
+        }
+        if (tokenAbs === 0n) {
+          tokenAbs = a1 < 0n ? -a1 : a0 < 0n ? -a0 : 0n;
+        }
+        if (tokenAbs <= 0n) continue;
+
+        const { contributors } = traceSwapContributors(txTransfers, pm, true, tokenAbs, row.logIndex);
+        if (contributors.length <= 1) continue;
+
+        const supply = await resolveSupply(tok, w);
+        if (!supply || supply <= 0n) {
+          failed++;
+          continue;
+        }
+
+        const totalAmt = contributors.reduce((acc, c) => acc + c.amount, 0n);
+        const totalPct = Number((totalAmt * 100_000n) / supply) / 1_000;
+        const multiSentence = `${contributors.length} wallets sold ${fmtPct(totalPct)}% of supply in one transaction`;
+        const multiData: Record<string, unknown> = {
+          wallets: contributors.length,
+          pct: Math.round(totalPct * 100) / 100,
+          sells: 1,
+        };
+
+        if (row.type === 'top10_sell') {
+          await store.updateTokenEvent!(row.eventKey, multiSentence, multiData);
+          repaired++;
+        } else if (row.type === 'creator_sell') {
+          const creator = (w?.creator ?? (typeof row.data?.seller === 'string' ? row.data.seller : null))?.toLowerCase() ?? null;
+          const creatorEntry = creator ? contributors.find((c) => c.wallet === creator) : null;
+          if (creatorEntry) {
+            const creatorPct = Number((creatorEntry.amount * 100_000n) / supply) / 1_000;
+            await store.updateTokenEvent!(row.eventKey, `Creator sold ${fmtPct(creatorPct)}% of supply`, {
+              pct: Math.round(creatorPct * 100) / 100,
+              sells: 1,
+              windowSec: SPLIT_SELL_WINDOW_SEC,
+              seller: creatorEntry.wallet,
+            });
+            repaired++;
+            if (totalPct >= SELL_THRESHOLD_PCT && store.putTokenEvent) {
+              await store.putTokenEvent({
+                eventKey: `${tok}:top10_sell:${txHash}:${row.logIndex}`,
+                token: tok,
+                type: 'top10_sell',
+                block: row.block,
+                txHash,
+                logIndex: row.logIndex,
+                eventAt: row.eventAt,
+                sentence: multiSentence,
+                data: multiData,
+              });
+            }
+          } else {
+            await store.updateTokenEvent!(row.eventKey, multiSentence, multiData);
+            repaired++;
+          }
+        }
+      }
+    }
+
+    const completed = failed === 0;
+    if (completed) {
+      await store.setState(MULTI_WALLET_REPAIR_KEY, 1);
+    }
+    opts.log?.('watch24_repair_multi', { checked, repaired, failed, completed });
+    return { checked, repaired, failed, completed };
+  });
+}

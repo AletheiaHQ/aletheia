@@ -383,6 +383,47 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       const page = await this.getTokenEventsPage!(token, top10Limit);
       return page.events;
     },
+    async listSellEventsForRepair(limit = 5000) {
+      const r = await pool.query<{
+        event_key: string;
+        token: string;
+        type: TokenEventType;
+        block: string | number;
+        tx_hash: string;
+        log_index: number;
+        event_at: string | number;
+        sentence: string;
+        data_json: string;
+      }>(
+        `SELECT event_key, token, type, block, tx_hash, log_index, event_at, sentence, data_json
+         FROM token_events
+         WHERE type IN ('top10_sell', 'creator_sell')
+         ORDER BY event_at DESC, block DESC, log_index DESC
+         LIMIT $1`,
+        [limit],
+      );
+      return r.rows.map((x) => {
+        let data: Record<string, unknown> = {};
+        try { data = JSON.parse(x.data_json) as Record<string, unknown>; } catch { /* empty */ }
+        return {
+          eventKey: x.event_key,
+          token: x.token,
+          type: x.type,
+          block: Number(x.block),
+          txHash: x.tx_hash,
+          logIndex: Number(x.log_index),
+          eventAt: Number(x.event_at),
+          sentence: x.sentence,
+          data,
+        } satisfies TokenEvent;
+      });
+    },
+    async updateTokenEvent(eventKey, sentence, data) {
+      await pool.query(
+        'UPDATE token_events SET sentence = $2, data_json = $3 WHERE event_key = $1',
+        [eventKey, sentence, JSON.stringify(data ?? {})],
+      );
+    },
     async putWatchedToken(row) {
       await pool.query(
         'INSERT INTO watched_tokens (token, symbol, launchpad, creator, created_block, created_at, watch_until, watched_from_launch, state_json, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (token) DO UPDATE SET symbol = EXCLUDED.symbol, launchpad = EXCLUDED.launchpad, creator = EXCLUDED.creator, watch_until = EXCLUDED.watch_until, state_json = EXCLUDED.state_json, updated_at = EXCLUDED.updated_at',

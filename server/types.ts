@@ -140,6 +140,8 @@ export interface AppStore {
   putTokenEvent?(ev: TokenEvent): Promise<boolean>;
   getTokenEvents?(token: string, top10Limit?: number): Promise<TokenEvent[]>;
   getTokenEventsPage?(token: string, top10Limit?: number): Promise<{ events: TokenEvent[]; total: number }>;
+  listSellEventsForRepair?(limit?: number): Promise<TokenEvent[]>;
+  updateTokenEvent?(eventKey: string, sentence: string, data: Record<string, unknown>): Promise<void>;
   putWatchedToken?(row: WatchedTokenRow): Promise<void>;
   getWatchedToken?(token: string): Promise<WatchedTokenRow | null>;
   listActiveWatchedTokens?(nowSec: number): Promise<WatchedTokenRow[]>;

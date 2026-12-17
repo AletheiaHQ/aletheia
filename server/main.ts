@@ -18,7 +18,7 @@ import { createAiClient } from './ai';
 import { createReportCache, createScanQueue, isReportComplete } from './engine/cache';
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
-import { createWatch24, firstScoreFromReport, type Watch24 } from './engine/watch24';
+import { createWatch24, firstScoreFromReport, repairMultiWalletSellEvents, type Watch24 } from './engine/watch24';
 import { bucketLaunches, bucketCreatorHours, groupCreatorsByDay, createCreatorFarmTracker, createPulseWriter, FARM_THRESHOLD_24H } from './pulse';
 import { createUnifiedServer } from './http';
 import { isOwnToken } from './routes/context';
@@ -283,6 +283,12 @@ async function main() {
     log('watch24_init_error', { error: String((e as Error)?.message ?? e).slice(0, 180) });
   }
   watch24.start();
+
+  // Stage 2 C1.1: One-time idempotent startup repair of pre-fix multi-wallet sell rows at low RPC priority.
+  void repairMultiWalletSellEvents({
+    store,
+    log: (ev, extra) => log(ev, extra),
+  }).catch((e) => log('watch24_repair_error', { error: String((e as Error)?.message ?? e).slice(0, 180) }));
 
   // Warm RAM launch cache on restart so Home ticker & /live radar aren't empty when last_block is near head
   if (lastBlockState !== null) {

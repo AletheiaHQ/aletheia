@@ -288,6 +288,18 @@ export function createMemoryStore(): AppStore {
       const page = await this.getTokenEventsPage!(token, top10Limit);
       return page.events;
     },
+    async listSellEventsForRepair(limit = 5000) {
+      return [...tokenEvents.values()]
+        .filter((e) => e.type === 'top10_sell' || e.type === 'creator_sell')
+        .sort((a, b) => b.eventAt - a.eventAt || b.block - a.block || b.logIndex - a.logIndex)
+        .slice(0, limit)
+        .map((e) => ({ ...e, data: { ...(e.data ?? {}) } }));
+    },
+    async updateTokenEvent(eventKey, sentence, data) {
+      const prev = tokenEvents.get(eventKey);
+      if (!prev) return;
+      tokenEvents.set(eventKey, { ...prev, sentence, data: { ...data } });
+    },
     async putWatchedToken(row) {
       watchedTokens.set(row.token.toLowerCase(), { ...row, token: row.token.toLowerCase(), creator: row.creator ? row.creator.toLowerCase() : null });
     },

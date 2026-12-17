@@ -117,13 +117,25 @@ export function groupTimelineEvents(events: TokenEvent[]): TimelineGroup[] {
         const first = run[0];
         const last = run[run.length - 1];
         const totalPct = run.reduce((acc, e) => acc + (typeof e.data?.pct === 'number' ? e.data.pct : 0), 0);
-        // L45.6: Sum real sells (data.sells for split-sell rows), never just row counts!
+        // L45.6 + L49.6: Sum real sells (data.sells for split-sell rows; multi-wallet sale counts as 1 sale by N wallets).
         const totalSells = run.reduce((acc, e) => acc + (typeof e.data?.sells === 'number' && e.data.sells > 0 ? e.data.sells : 1), 0);
+        const multiRows = run.filter((e) => typeof e.data?.wallets === 'number' && e.data.wallets > 1);
         const span = Math.max(0, last.eventAt - first.eventAt);
+        let prefix: string;
+        if (multiRows.length === 0) {
+          prefix = `${totalSells} sells by top-10 holders`;
+        } else if (multiRows.length === run.length) {
+          const maxWallets = Math.max(...multiRows.map((e) => Number(e.data.wallets)));
+          prefix = `${totalSells} multi-wallet sells (up to ${maxWallets} wallets)`;
+        } else if (multiRows.length === 1) {
+          prefix = `${totalSells} sells (incl. ${Number(multiRows[0].data.wallets)}-wallet sale)`;
+        } else {
+          prefix = `${totalSells} sells (incl. ${multiRows.length} multi-wallet sales)`;
+        }
         const sentence =
           totalPct > 0
-            ? `${totalSells} sells by top-10 holders, ${fmtPct(totalPct)}% of supply, over ${formatSpan(span)}`
-            : `${totalSells} sells by top-10 holders over ${formatSpan(span)}`;
+            ? `${prefix}, ${fmtPct(totalPct)}% of supply, over ${formatSpan(span)}`
+            : `${prefix} over ${formatSpan(span)}`;
         groups.push({
           key: `grp:${first.eventKey}`,
           type: 'top10_sell',
@@ -490,7 +502,13 @@ export function TokenTimeline({
                     <i className="tl-idot" aria-hidden="true" />
                     <div className="tl-ibody">
                       <div className="tl-imeta">
-                        <span className="tl-itag">{EVENT_TAG[g.type]}</span>
+                        <span className="tl-itag">
+                          {g.type === 'top10_sell' && g.items.some((e) => typeof e.data?.wallets === 'number' && e.data.wallets > 1)
+                            ? g.items.every((e) => typeof e.data?.wallets === 'number' && e.data.wallets > 1)
+                              ? 'MULTI-WALLET'
+                              : 'SELLS'
+                            : EVENT_TAG[g.type]}
+                        </span>
                         <span className="tl-itime">{formatRelTime(g.eventAt, nowMs)}</span>
                       </div>
                       {isGrouped ? (
