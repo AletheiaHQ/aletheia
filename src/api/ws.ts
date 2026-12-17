@@ -9,6 +9,9 @@ export interface WsLaunch extends Launch {
   scanned: boolean;
   liquidityUsd?: number | null;
   quoteLiquidityUsd?: number | null;
+  creatorHoldingPct?: number | null;
+  top10Pct?: number | null;
+  firstBlockBuyPct?: number | null;
 }
 
 export interface WsFreshness {

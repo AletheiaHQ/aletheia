@@ -1,9 +1,12 @@
-import type { FirstScoreRecord, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
+import type { FirstBuyersResponse, FirstScoreRecord, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
+import { evaluateRadarFilter, extractReportRadarMetrics, type RadarCursor, type RadarLaunchItem } from '../../src/live/radarFilter';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../../src/scan/score';
 import {
+  FIRST_BUYERS_MAX_ROWS,
+  FIRST_BUYERS_TTL_SEC,
   REPORT_SNAPSHOT_MAX_ROWS,
   REPORT_SNAPSHOT_TTL_MS,
   type AppStore,
@@ -37,6 +40,8 @@ export function createMemoryStore(): AppStore {
   const watchedTokens = new Map<string, WatchedTokenRow>();
   const firstScores = new Map<string, FirstScoreRecord>();
   const watchGaps: WatchGap[] = [];
+  const firstBuyers = new Map<string, { data: FirstBuyersResponse; updatedAt: number }>();
+  const radarLaunches = new Map<string, RadarLaunchItem>();
 
   const trimSnapshots = (nowMs: number, keepVersion?: number) => {
     const cutoff = nowMs - REPORT_SNAPSHOT_TTL_MS;
@@ -404,6 +409,109 @@ export function createMemoryStore(): AppStore {
       const filtered = sinceBlock !== undefined ? watchGaps.filter((g) => g.toBlock >= sinceBlock) : watchGaps;
       return filtered.slice(-limit);
     },
+    async getFirstBuyers(token) {
+      const hit = firstBuyers.get(token.toLowerCase());
+      return hit ? structuredClone(hit.data) : null;
+    },
+    async putFirstBuyers(data, nowSec = Math.floor(Date.now() / 1000)) {
+      const tok = data.token.toLowerCase();
+      firstBuyers.delete(tok);
+      firstBuyers.set(tok, { data: structuredClone(data), updatedAt: Math.floor(nowSec) });
+    },
+    async upsertRadarLaunches(items) {
+      for (const it of items) {
+        const k = it.token.toLowerCase();
+        const prev = radarLaunches.get(k);
+        if (!prev) {
+          radarLaunches.set(k, {
+            ...it,
+            token: k,
+            creator: it.creator.toLowerCase(),
+            block: Math.trunc(it.block),
+            timestamp: Math.floor(it.timestamp),
+            forcedHighs: [...(it.forcedHighs ?? [])],
+          });
+        } else {
+          radarLaunches.set(k, {
+            ...prev,
+            symbol: !prev.symbol || prev.symbol.includes('…') ? (it.symbol || prev.symbol) : prev.symbol,
+            creatorLaunches24h: Math.max(prev.creatorLaunches24h, it.creatorLaunches24h),
+            launchFarm: prev.launchFarm || it.launchFarm,
+            scanned: prev.scanned || it.scanned,
+            score: it.score ?? prev.score,
+            band: it.band ?? prev.band,
+            forcedHigh: it.forcedHigh ?? prev.forcedHigh,
+            forcedHighs: it.forcedHighs?.length ? [...it.forcedHighs] : prev.forcedHighs,
+            liquidityUsd: it.liquidityUsd ?? prev.liquidityUsd,
+            quoteLiquidityUsd: it.quoteLiquidityUsd ?? prev.quoteLiquidityUsd,
+            creatorHoldingPct: it.creatorHoldingPct ?? prev.creatorHoldingPct,
+            top10Pct: it.top10Pct ?? prev.top10Pct,
+            firstBlockBuyPct: it.firstBlockBuyPct ?? prev.firstBlockBuyPct,
+          });
+        }
+      }
+    },
+    async updateRadarLaunchFromReport(token, report) {
+      if (!report.token || !isReportComplete(report)) return;
+      if ((report.scoreVersion ?? CURRENT_SCORE_VERSION) !== CURRENT_SCORE_VERSION) return;
+      const k = token.toLowerCase();
+      const prev = radarLaunches.get(k);
+      if (!prev) return;
+      const m = extractReportRadarMetrics(report);
+      radarLaunches.set(k, {
+        ...prev,
+        symbol: report.token.symbol || prev.symbol,
+        ...m,
+      });
+    },
+    async markCreatorFarmInRadar(creator, count24h, isFarm, nowSec = Math.floor(Date.now() / 1000)) {
+      const cr = creator.toLowerCase();
+      const since24h = Math.floor(nowSec) - 86_400;
+      for (const [k, row] of radarLaunches) {
+        if (row.creator === cr && row.timestamp >= since24h) {
+          radarLaunches.set(k, {
+            ...row,
+            creatorLaunches24h: Math.max(row.creatorLaunches24h, count24h),
+            launchFarm: row.launchFarm || isFarm,
+          });
+        }
+      }
+    },
+    async queryRadarLaunches({ filters, limit, before, nowSec = Math.floor(Date.now() / 1000) }) {
+      const since24h = Math.floor(nowSec) - 86_400;
+      const all24h = [...radarLaunches.values()].filter((r) => r.timestamp >= since24h);
+      let hiddenFarmsCount = 0;
+      let missingDataCount = 0;
+      const matching: RadarLaunchItem[] = [];
+
+      for (const row of all24h) {
+        const lpOk = filters.launchpad === null || row.launchpad === filters.launchpad;
+        const ageOk = filters.minAgeMin === null || nowSec - row.timestamp >= filters.minAgeMin * 60;
+        if (lpOk && ageOk && row.launchFarm) hiddenFarmsCount++;
+
+        const ev = evaluateRadarFilter(row, filters, nowSec);
+        if (ev.match) matching.push(row);
+        else if (ev.missingData) missingDataCount++;
+      }
+
+      matching.sort((a, b) => b.block - a.block || (b.token > a.token ? 1 : b.token < a.token ? -1 : 0));
+      const afterCursor = before
+        ? matching.filter((r) => r.block < before.block || (r.block === before.block && r.token < before.token.toLowerCase()))
+        : matching;
+      const hasMore = afterCursor.length > limit;
+      const items = afterCursor.slice(0, limit).map((x) => ({ ...x, forcedHighs: [...x.forcedHighs] }));
+      const last = items.length > 0 ? items[items.length - 1] : null;
+      const nextCursor: RadarCursor | null = hasMore && last ? { block: last.block, token: last.token } : null;
+      return {
+        items,
+        hasMore,
+        nextCursor,
+        totalMatching: matching.length,
+        hiddenFarmsCount,
+        missingDataCount,
+        total24h: all24h.length,
+      };
+    },
 
     async prune(nowMs) {
       const nowSec = Math.floor(nowMs / 1000);
@@ -443,6 +551,16 @@ export function createMemoryStore(): AppStore {
       }
       const minGapSec = nowSec - 7 * 86_400;
       for (let i = watchGaps.length - 1; i >= 0; i--) if (watchGaps[i].recordedAt < minGapSec) watchGaps.splice(i, 1);
+      const minFbSec = nowSec - FIRST_BUYERS_TTL_SEC;
+      for (const [k, v] of firstBuyers) if (v.updatedAt < minFbSec) firstBuyers.delete(k);
+      if (firstBuyers.size > FIRST_BUYERS_MAX_ROWS) {
+        const oldest = [...firstBuyers.entries()]
+          .sort((a, b) => a[1].updatedAt - b[1].updatedAt)
+          .slice(0, firstBuyers.size - FIRST_BUYERS_MAX_ROWS);
+        for (const [k] of oldest) firstBuyers.delete(k);
+      }
+      const minRadarSec = nowSec - 48 * 3600;
+      for (const [k, v] of radarLaunches) if (v.timestamp < minRadarSec) radarLaunches.delete(k);
       trimSnapshots(nowMs, CURRENT_SCORE_VERSION);
     },
     async close() {},

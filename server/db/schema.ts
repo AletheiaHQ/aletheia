@@ -151,4 +151,39 @@ CREATE TABLE IF NOT EXISTS watch24_gaps (
   recorded_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS watch24_gaps_blocks ON watch24_gaps(from_block, to_block);
+
+CREATE TABLE IF NOT EXISTS token_first_buyers (
+  token TEXT PRIMARY KEY,
+  complete BOOLEAN NOT NULL DEFAULT FALSE,
+  read_status TEXT NOT NULL,
+  window_end_block BIGINT,
+  buyer_count INTEGER NOT NULL DEFAULT 0,
+  data_json TEXT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS token_first_buyers_updated ON token_first_buyers(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS radar_launches (
+  token TEXT PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  launchpad TEXT NOT NULL,
+  creator TEXT NOT NULL,
+  created_block BIGINT NOT NULL,
+  created_at BIGINT NOT NULL,
+  creator_launches_24h INTEGER NOT NULL DEFAULT 1,
+  launch_farm BOOLEAN NOT NULL DEFAULT FALSE,
+  scanned BOOLEAN NOT NULL DEFAULT FALSE,
+  score INTEGER,
+  band TEXT,
+  forced_json TEXT,
+  liquidity_usd DOUBLE PRECISION,
+  quote_liquidity_usd DOUBLE PRECISION,
+  creator_holding_pct DOUBLE PRECISION,
+  top10_pct DOUBLE PRECISION,
+  first_block_buy_pct DOUBLE PRECISION,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS radar_launches_order ON radar_launches(created_block DESC, token DESC);
+CREATE INDEX IF NOT EXISTS radar_launches_created_at ON radar_launches(created_at DESC);
 `;

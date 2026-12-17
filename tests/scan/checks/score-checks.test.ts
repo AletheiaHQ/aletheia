@@ -35,7 +35,7 @@ describe('scoreHolders', () => {
   it('25 buyers in the first block → high with evidence', () => {
     const t = [{ from: A(0), to: POOL, value: 1000n, block: 10 }, ...Array.from({ length: 25 }, (_, i) => ({ from: POOL, to: A(300 + i), value: 2n, block: 10 })), ...Array.from({ length: 60 }, (_, i) => ({ from: POOL, to: A(400 + i), value: 2n, block: 50 }))];
     const r = scoreHolders({ transfers: t, truncated: false, createdBlock: 10, exclude: [POOL], supply });
-    expect(r.level).toBe('high'); expect(r.evidence).toContain('25 buyers in the first block');
+    expect(r.level).toBe('high'); expect(r.evidence).toContain('25 wallets received tokens in the launch block');
   });
   it('spread holders → low', () => {
     const t = [{ from: A(0), to: POOL, value: 1000n, block: 10 }, ...Array.from({ length: 100 }, (_, i) => ({ from: POOL, to: A(500 + i), value: 2n, block: 40 }))];

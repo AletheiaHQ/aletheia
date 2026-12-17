@@ -77,7 +77,12 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
     const page = ref.current; if (!page || typeof IntersectionObserver === 'undefined') return; // not in tests
     let alive = true;
     const $ = <T extends HTMLElement>(s: string) => page.querySelector<T>(s);
-    const list = $('#radarList'), sum = $('#radSum'), agoEl = $('#radAgo'), farmBtn = $('#radFarmToggle');
+    const rawList = $('#radarList');
+    const reactManagedRadar = rawList?.dataset.reactRadar === '1';
+    const list = reactManagedRadar ? null : rawList;
+    const sum = reactManagedRadar ? null : $('#radSum');
+    const agoEl = reactManagedRadar ? null : $('#radAgo');
+    const farmBtn = reactManagedRadar ? null : $('#radFarmToggle');
     const R = radar();
     const money = (v: number | null) => (v === null ? '—' : v < 1 ? '<$1' : usd(v));
     let allRows: { l: Launch; sym: string; liq: string; wsScore?: number | null; wsBand?: ScanReport['band']; wsForcedHigh?: ForcedHigh | null; wsForcedHighs?: ForcedHigh[]; wsScanned?: boolean; wsPartial?: boolean }[] = [];
@@ -169,27 +174,29 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
       paintRadar();
     };
 
-    const unsubWs = engineWs.subscribe((ev) => {
-      if (!alive) return;
-      if (ev.type === 'hello' && ev.launches.length) {
-        ingestServerLaunches(ev.launches, false);
-      } else if (ev.type === 'launch') {
-        ingestServerLaunches([ev.launch], true);
-      } else if (ev.type === 'scan' && ev.report) {
-        const repPartial = !isReportComplete(ev.report);
-        if (!repPartial) R.put(ev.address, ev.report);
-        const liqVal = ev.report.token?.twoSidedLiquidityUsd ?? ev.report.token?.quoteLiquidityUsd ?? null;
-        allRows = allRows.map((r) => (r.l.token.toLowerCase() === ev.address.toLowerCase()
-          ? { ...r, wsScore: ev.score, wsBand: ev.band, wsForcedHigh: ev.forcedHigh ?? ev.report?.forcedHigh ?? null, wsForcedHighs: ev.forcedHighs ?? ev.report?.forcedHighs ?? [], wsScanned: true, wsPartial: repPartial, ...(liqVal != null ? { liq: money(liqVal) } : {}) }
-          : r));
-        updated = Date.now();
-        paintRadar();
-      }
-    });
+    const unsubWs = list
+      ? engineWs.subscribe((ev) => {
+          if (!alive) return;
+          if (ev.type === 'hello' && ev.launches.length) {
+            ingestServerLaunches(ev.launches, false);
+          } else if (ev.type === 'launch') {
+            ingestServerLaunches([ev.launch], true);
+          } else if (ev.type === 'scan' && ev.report) {
+            const repPartial = !isReportComplete(ev.report);
+            if (!repPartial) R.put(ev.address, ev.report);
+            const liqVal = ev.report.token?.twoSidedLiquidityUsd ?? ev.report.token?.quoteLiquidityUsd ?? null;
+            allRows = allRows.map((r) => (r.l.token.toLowerCase() === ev.address.toLowerCase()
+              ? { ...r, wsScore: ev.score, wsBand: ev.band, wsForcedHigh: ev.forcedHigh ?? ev.report?.forcedHigh ?? null, wsForcedHighs: ev.forcedHighs ?? ev.report?.forcedHighs ?? [], wsScanned: true, wsPartial: repPartial, ...(liqVal != null ? { liq: money(liqVal) } : {}) }
+              : r));
+            updated = Date.now();
+            paintRadar();
+          }
+        })
+      : () => {};
 
     // Server-only HTTP fallback if WS hasn't pushed yet (never scans in browser — B7)
     async function pollEngineLaunches() {
-      if (document.hidden) return;
+      if (!list || document.hidden) return;
       const [res, h] = await Promise.all([api.launches(30), api.health()]);
       if (!alive) return;
       if (h && h.db !== false && (!h.ok || (h.lastTickAgeSec ?? 0) > 120)) {
@@ -205,13 +212,15 @@ export function useLivePage(ref: React.RefObject<HTMLElement>, open: (token: str
       }
     }
 
-    const tickAgo = window.setInterval(() => {
-      if (agoEl && updated) { const s = Math.round((Date.now() - updated) / 1000); agoEl.textContent = s < 5 ? 'just now' : s < 60 ? s + 's ago' : Math.round(s / 60) + 'm ago'; }
-      const shown = visibleRows();
-      list?.querySelectorAll<HTMLElement>('.rrow').forEach((el, i) => { const a = el.querySelector('.age'); if (a && shown[i]) a.textContent = ago(shown[i].l.timestamp); });
-    }, 1000);
-    const initPoll = window.setTimeout(pollEngineLaunches, 400);
-    const refresh = window.setInterval(pollEngineLaunches, 15_000);
+    const tickAgo = list
+      ? window.setInterval(() => {
+          if (agoEl && updated) { const s = Math.round((Date.now() - updated) / 1000); agoEl.textContent = s < 5 ? 'just now' : s < 60 ? s + 's ago' : Math.round(s / 60) + 'm ago'; }
+          const shown = visibleRows();
+          list?.querySelectorAll<HTMLElement>('.rrow').forEach((el, i) => { const a = el.querySelector('.age'); if (a && shown[i]) a.textContent = ago(shown[i].l.timestamp); });
+        }, 1000)
+      : 0;
+    const initPoll = list ? window.setTimeout(pollEngineLaunches, 400) : 0;
+    const refresh = list ? window.setInterval(pollEngineLaunches, 15_000) : 0;
 
     /* wallet check (D2: local result map per run, server-first queue with concurrency 2, never stuck on SCANNING) */
     const wv = $<HTMLInputElement>('#wv'), wbtn = $('#wbtn'), wsum = $('#wsum'), holds = $('#holds');

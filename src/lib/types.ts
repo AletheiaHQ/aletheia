@@ -181,6 +181,8 @@ export interface TokenEventsResponse {
   gaps: WatchGap[];
   /** Present when watching stopped early for this token because a block range during its 24 h window could not be read. */
   stoppedGap?: { fromBlock: number; toBlock: number; reason: string } | null;
+  /** C3.0: Present when watching stopped early for this single token because Postgres refused a data row (class 22/23). */
+  stoppedData?: { reason: string; field: string | null; code: string; stoppedAt: number } | null;
   events: TokenEvent[];
   /** Real total number of stored events for this token (events may cap top10_sell to newest 100 while always returning all other types). */
   total?: number;
@@ -214,4 +216,69 @@ export interface RugFeedResponse {
 
 export interface WatchedEventsResponse {
   items: RugFeedItem[];
+}
+
+export type FirstBuyerTag = 'creator' | 'sniper' | 'bundle' | 'from_creator';
+export type FirstBuyerStatus = 'holding' | 'sold_part' | 'sold_all' | 'moved_out' | 'not_read';
+
+export interface FirstBuyerEntry {
+  rank: number;
+  wallet: string;
+  blocksAfterLaunch: number;
+  firstBuyBlock: number;
+  firstBuyTx: string;
+  /** Raw wei string summed across buys by this wallet inside the read window. */
+  amountBoughtWei: string;
+  /** % of launch supply bought inside the read window (e.g. 2.45 = 2.45%). */
+  pctSupply: number;
+  buyCount: number;
+  tags: FirstBuyerTag[];
+  status: FirstBuyerStatus;
+  /** % of bought amount still held at balancesBlock (0..100+), or null if not read. */
+  pctLeft: number | null;
+  /** Proven % of bought amount sold into a pool manager in a swap tx (null when not checked/read). */
+  soldPct: number | null;
+  /** % of bought amount moved out without a proven swap sale (null when not checked/read). */
+  movedPct: number | null;
+  /** Sample tx hash(es) proving the sell or move-out (up to 3). */
+  statusTxHashes?: string[];
+}
+
+export type FirstBuyersReadStatus = 'complete_70' | 'complete_24h' | 'young' | 'partial' | 'not_read' | 'no_pool';
+
+export interface FirstBuyersSummary {
+  buyerCount: number;
+  totalPctSupply: number;
+  sniperCount: number;
+  sniperPctSupply: number;
+  bundleCount: number;
+  bundlePctSupply: number;
+  launchBlockBuyerCount: number;
+  launchBlockBuyPct: number;
+  holding: number;
+  soldPart: number;
+  soldAll: number;
+  movedOut: number;
+  notRead: number;
+}
+
+export interface FirstBuyersResponse {
+  token: string;
+  symbol: string | null;
+  launchpad: Launchpad | null;
+  createdBlock: number | null;
+  createdAtTs: number | null;
+  launchSupply: string | null;
+  readStatus: FirstBuyersReadStatus;
+  complete: boolean;
+  windowEndBlock: number | null;
+  windowEndTs: number | null;
+  unreadableFromBlock?: number | null;
+  unreadableReason?: string | null;
+  balancesBlock: number | null;
+  balancesBlockTs: number | null;
+  summary: FirstBuyersSummary;
+  buyers: FirstBuyerEntry[];
+  cached?: boolean;
+  balancesAgeSec?: number;
 }

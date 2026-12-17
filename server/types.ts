@@ -1,7 +1,10 @@
-import type { Band, FirstScoreRecord, Launch, Launchpad, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstScoreRecord, Launch, Launchpad, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
+import type { RadarCursor, RadarFilters, RadarLaunchItem } from '../src/live/radarFilter';
 
 export const REPORT_SNAPSHOT_MAX_ROWS = 5_000;
 export const REPORT_SNAPSHOT_TTL_MS = 30 * 86_400 * 1000;
+export const FIRST_BUYERS_MAX_ROWS = 5_000;
+export const FIRST_BUYERS_TTL_SEC = 30 * 86_400;
 
 export type ScanSource = 'user' | 'auto';
 
@@ -167,6 +170,29 @@ export interface AppStore {
   getFirstScore?(token: string): Promise<FirstScoreRecord | null>;
   recordWatchGap?(gap: WatchGap): Promise<void>;
   getWatchGaps?(sinceBlock?: number, limit?: number): Promise<WatchGap[]>;
+
+  // Stage 2 C3.3: Stored first-70 buyers lists (written once when complete, pruned by max rows + 30 d TTL)
+  getFirstBuyers?(token: string): Promise<FirstBuyersResponse | null>;
+  putFirstBuyers?(data: FirstBuyersResponse, nowSec?: number): Promise<void>;
+
+  // Stage 2 C3.6: Server-side 24 h Radar launches with full tie-break cursor paging & filtering
+  upsertRadarLaunches?(items: RadarLaunchItem[]): Promise<void>;
+  updateRadarLaunchFromReport?(token: string, report: ScanReport): Promise<void>;
+  markCreatorFarmInRadar?(creator: string, count24h: number, isFarm: boolean, nowSec?: number): Promise<void>;
+  queryRadarLaunches?(opts: {
+    filters: RadarFilters;
+    limit: number;
+    before?: RadarCursor | null;
+    nowSec?: number;
+  }): Promise<{
+    items: RadarLaunchItem[];
+    hasMore: boolean;
+    nextCursor: RadarCursor | null;
+    totalMatching: number;
+    hiddenFarmsCount: number;
+    missingDataCount: number;
+    total24h: number;
+  }>;
 
   // Maintenance
   prune(nowMs: number): Promise<void>;

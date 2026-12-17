@@ -32,7 +32,8 @@ describe('recentLaunches', () => {
     const ls = await recentLaunches(600);
     expect(ls.map((l) => l.token)).toEqual([T(2), T(3), T(1)]);
     expect(ls[0]).toMatchObject({ launchpad: 'montra', creator: T(12), block: HEAD - 5 });
-    expect(ls[0].timestamp).toBeCloseTo(1_800_000_000 - 0.5, 1);
+    expect(Number.isInteger(ls[0].timestamp)).toBe(true);
+    expect(ls[0].timestamp).toBe(Math.floor(1_800_000_000 - 0.5));
   });
   it('reads Ascend launches from the pool manager by hook, token from the mint in the same tx', async () => {
     chain({ logs: (p) => (Array.isArray(p.address) || p.address === LAUNCHPADS.ascend.poolManager ? [init(LAUNCHPADS.ascend.hook, HEAD - 9), init('0x' + '1'.repeat(40), HEAD - 8)] : []) });

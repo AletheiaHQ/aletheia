@@ -330,10 +330,12 @@ export function TokenTimeline({
   const startSec = data?.watchStartAt ?? createdAtTs ?? (chronoGroups[0]?.firstEventAt ?? nowSec);
   const untilSec = data?.watchUntilAt ?? startSec + WATCH_WINDOW_SEC;
   const stoppedGap = data?.stoppedGap ?? null;
-  const isStarting = data?.status === 'starting' && !stoppedGap;
-  const isWatching = !stoppedGap && (data?.status === 'watching' || isStarting) && nowSec < untilSec;
-  const isEnded = Boolean(stoppedGap) || data?.status === 'ended' || (data?.watchedFromLaunch === true && !isStarting && nowSec >= untilSec);
-  const notWatched = data?.status === 'not_watched_from_launch';
+  const stoppedData = data?.stoppedData ?? null;
+  const isStopped = Boolean(stoppedGap || stoppedData);
+  const isStarting = data?.status === 'starting' && !isStopped;
+  const isWatching = !isStopped && (data?.status === 'watching' || isStarting) && nowSec < untilSec;
+  const isEnded = isStopped || data?.status === 'ended' || (data?.watchedFromLaunch === true && !isStarting && nowSec >= untilSec);
+  const notWatched = data?.status === 'not_watched_from_launch' && !stoppedData;
 
   // Position along the 24 h axis (0..100%)
   const spanSec = Math.max(60, untilSec - startSec);
@@ -351,13 +353,15 @@ export function TokenTimeline({
       ? 'UNAVAILABLE'
       : notWatched
         ? 'NOT WATCHED FROM LAUNCH'
-        : stoppedGap
-          ? 'STOPPED · GAP'
-          : isStarting
-            ? 'STARTING · 24 H'
-            : isEnded
-              ? 'WATCHED FOR THE FIRST 24 H'
-              : 'WATCHING LIVE · 24 H';
+        : stoppedData
+          ? 'WATCH STOPPED'
+          : stoppedGap
+            ? 'STOPPED · GAP'
+            : isStarting
+              ? 'STARTING · 24 H'
+              : isEnded
+                ? 'WATCHED FOR THE FIRST 24 H'
+                : 'WATCHING LIVE · 24 H';
 
   const toggleGroup = (key: string) =>
     setOpenGroups((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -396,7 +400,13 @@ export function TokenTimeline({
             </p>
           )}
 
-          {!notWatched && stoppedGap && (
+          {!notWatched && stoppedData && (
+            <p className="tl-warn" role="status">
+              Watch stopped for this token because a database write was refused{stoppedData.field ? ` (${stoppedData.field})` : ''}.
+            </p>
+          )}
+
+          {!notWatched && !stoppedData && stoppedGap && (
             <p className="tl-warn" role="status">
               Stopped watching: blocks {stoppedGap.fromBlock} to {stoppedGap.toBlock} could not be read.
             </p>
@@ -475,7 +485,7 @@ export function TokenTimeline({
 
           {!notWatched && events.length === 0 && (
             <p className="tl-state">
-              {stoppedGap
+              {isStopped
                 ? 'No events were recorded before watching stopped.'
                 : isStarting
                   ? 'Starting 24 h watch — waiting for the first block read.'
@@ -487,7 +497,7 @@ export function TokenTimeline({
             </p>
           )}
 
-          {isEnded && !stoppedGap && events.length > 0 && (
+          {isEnded && !isStopped && events.length > 0 && (
             <p className="tl-cap">Watched for the first 24 h</p>
           )}
 

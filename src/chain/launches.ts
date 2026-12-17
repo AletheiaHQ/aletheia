@@ -67,8 +67,8 @@ export async function launchesInRange(from: number, to: number, head: number, he
     .map((l) => ({
       ...l,
       timestamp: fromTs !== null && toTs > fromTs
-        ? interpolateBlockTs(l.block, from, fromTs, endBlock, toTs)
-        : headTs - (head - l.block) * BLOCK_TIME_S,
+        ? Math.floor(interpolateBlockTs(l.block, from, fromTs, endBlock, toTs))
+        : Math.floor(headTs - (head - l.block) * BLOCK_TIME_S),
     }))
     .sort((a, b) => b.block - a.block);
 }

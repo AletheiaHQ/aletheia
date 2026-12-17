@@ -108,6 +108,12 @@ export function Methodology() {
             <p><b>Limits:</b> tokens created before the watcher&apos;s first recorded block (or outside Montra, Ascend and Eleos) say &quot;Not watched from launch&quot;. If the watcher falls behind or misses a block range, the timeline says so explicitly instead of showing an empty history. Creator-funded wallets and bridge/exchange labels are not traced yet.</p>
           </div>
           <div className="card in">
+            <h3>First 70 buyers</h3>
+            <p>Reads the first 70 distinct wallets that bought from the launch pool in chain order (stopping at 70 buyers or 24 hours after launch). Buyers are resolved from token transfers out of the pool manager in the swap transaction, or transaction sender when routed through a contract. Launchers, hooks, pool managers, burn addresses, and liquidity removals are excluded; the creator counts if the creator bought.</p>
+            <p><b>Tags:</b> <b>creator</b> (token creator wallet); <b>sniper</b> (bought within the first 10 blocks after launch); <b>bundle</b> (3 or more distinct buyers in the same transaction); <b>from creator</b> (received the token straight from the creator via ERC-20 transfer — native HYPE funding links are not traced yet).</p>
+            <p><b>Status now:</b> all buyer balances are read at one pinned block via Multicall3. <b>Hold (H)</b>: ≥ 90% of bought amount left. <b>Sold all (S)</b>: &lt; 1% left with proven sells (transfer into a pool manager in a swap transaction). <b>Sold part (P)</b>: 1%–90% left with proven sells. <b>Moved out (M)</b>: tokens left without a proven swap sale (never called &quot;sold&quot;; when both selling and moving happened, the larger one is named and both shares are shown). <b>Not read (?)</b>: balance or outflow history could not be read. Sniper and bundle shares appear in Holders evidence as facts without changing C3 weights or points.</p>
+          </div>
+          <div className="card in">
             <h3>What it does not check yet</h3>
             <p>The age of X accounts (the X API is not free). Funding links between wallets. Token-level ERC-20 transfer taxes on non-standard token contracts (noted as "token transfer tax not measured"). Tokens launched outside Montra, Ascend and Eleos get no creator history. Exit numbers are simulated at one block and never guaranteed.</p>
           </div>

@@ -5,9 +5,7 @@
 // updates per-log state transactionally after DB writes succeed, and emits deduplicated events.
 import type { FirstScoreRecord, Launchpad, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
 import {
-  BURN_ADDRESSES,
   INITIALIZE_TOPIC,
-  LAUNCHPADS,
   launchpadOfInit,
   POOL_MANAGERS,
   TRANSFER_TOPIC,
@@ -15,25 +13,32 @@ import {
 } from '../../src/chain/launchpads';
 import {
   amountsInRange,
-  ELEOS_POOL_MANAGER,
   hypeUsdPrice,
   launchpadPoolKey,
   MODIFY_LIQUIDITY_TOPIC,
   NATIVE_HYPE,
-  SHARED_POOL_MANAGER,
   SWAP_TOPIC,
   USDC_ADDRESS,
   WHYPE_ADDRESS,
 } from '../../src/chain/poolState';
+import {
+  BURN_SET,
+  KNOWN_CONTRACTS,
+  ZERO_ADDR,
+  signed256,
+  traceSwapContributors,
+  type SwapContributor,
+  type TxTransfer,
+} from '../../src/chain/swapTrace';
 import { blockTimestamp, ethCall, getCode, rpc, RpcError } from '../../src/chain/rpc';
 import { headInfo as chainHead } from '../../src/chain/launches';
 import { fromWord, isWalletCode, short } from '../../src/lib/address';
 import { CURRENT_SCORE_VERSION, LIVE } from '../../src/scan/config';
-import { V4_POSITION_MANAGER } from '../../src/scan/otherPools';
 import { forcedHighList, isReportComplete } from '../../src/scan/score';
 import type { HoldersResult } from '../../src/scan/checks/holders';
 import type { AppStore, WatchedTokenRow } from '../types';
 import { runWithRpcPriority } from './rpcPriority';
+export { traceSwapContributors, type SwapContributor, type TxTransfer };
 
 export const WATCH_WINDOW_SEC = 86_400;
 /** Rolling aggregation window for split creator_sell / top10_sell events (60 minutes). */
@@ -53,15 +58,7 @@ export const LIVE_BALANCES_CAP = 200;
 export const DUST_BALANCE_PPM = 500; // 0.05% of supply
 export const RECENT_BUYS_CAP = 100;
 
-const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 const DYNAMIC_FEE_FLAG = 0x800000;
-const BURN_SET = new Set(BURN_ADDRESSES.map((a) => a.toLowerCase()));
-const KNOWN_CONTRACTS = new Set<string>([
-  SHARED_POOL_MANAGER.toLowerCase(),
-  ELEOS_POOL_MANAGER.toLowerCase(),
-  V4_POSITION_MANAGER.toLowerCase(),
-  ...Object.values(LAUNCHPADS).flatMap((l) => [l.poolManager, l.hook, l.launcher].map((a) => a.toLowerCase())),
-]);
 const USD_STABLES = new Set<string>([USDC_ADDRESS.toLowerCase()]);
 
 const hex = (n: number) => '0x' + n.toString(16);
@@ -69,10 +66,26 @@ const isLogLimitErr = (e: unknown): boolean =>
   e instanceof RpcError &&
   (e.code === -32005 || /block range|more than \d+ results|logs count limit|too many|limit exceeded/i.test(e.message));
 
-function signed256(hex64: string): bigint {
-  let v = BigInt('0x' + hex64);
-  if (v >= 1n << 255n) v -= 1n << 256n;
-  return v;
+/** C3.0 #2: PostgreSQL class 22 (data exception) or class 23 (integrity constraint violation) = refused row data, NOT a connection/timeout outage. */
+export function isPgDataError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' && /^(22|23)[0-9A-Z]{3}$/i.test(code);
+}
+
+/** Extracts the offending field/column/constraint name from a PostgreSQL error when present. */
+export function pgErrorField(err: unknown): string | null {
+  if (!err || typeof err !== 'object') return null;
+  const e = err as { column?: unknown; constraint?: unknown; message?: unknown };
+  if (typeof e.column === 'string' && e.column) return e.column;
+  if (typeof e.constraint === 'string' && e.constraint) return e.constraint;
+  if (typeof e.message === 'string') {
+    const mCol = /column "([^"]+)"/i.exec(e.message);
+    if (mCol) return mCol[1];
+    const mType = /type ([a-z0-9_ ]+):/i.exec(e.message);
+    if (mType) return mType[1].trim();
+  }
+  return null;
 }
 
 function fmtPct(pct: number): string {
@@ -87,150 +100,6 @@ function fmtFeePct(ppm: number): string {
 }
 
 export const MULTI_WALLET_REPAIR_KEY = 'watch24_repair_multi_v1';
-
-export interface TxTransfer {
-  from: string;
-  to: string;
-  value: bigint;
-  logIndex: number;
-}
-
-export interface SwapContributor {
-  wallet: string;
-  amount: bigint;
-}
-
-/**
- * C1.1 (L49): Pure transfer-graph tracer for a swap touching `pm`.
- * Traces back (for sells) or forward (for buys) across up to 3 intermediate router/collector hops,
- * collecting EVERY distinct contributing wallet with its own transfer amount (never attributing a
- * multi-wallet batch collector swap to only the first wallet).
- */
-export function traceSwapContributors(
-  txTransfers: TxTransfer[],
-  pm: string,
-  isSell: boolean,
-  tokenAbs: bigint,
-  swapLogIndex?: number,
-): { contributors: SwapContributor[]; hops: string[] } {
-  const pmLow = pm.toLowerCase();
-  const pmTransfers = txTransfers.filter((t) => t.value > 0n && (isSell ? t.to === pmLow : t.from === pmLow));
-  if (!pmTransfers.length) return { contributors: [], hops: [] };
-
-  let seeds: TxTransfer[] = [];
-  const exactMatches = pmTransfers.filter((t) => t.value === tokenAbs);
-  if (exactMatches.length === 1) {
-    seeds = [exactMatches[0]];
-  } else if (exactMatches.length > 1) {
-    const sorted = [...exactMatches].sort((a, b) => {
-      if (swapLogIndex === undefined) return a.logIndex - b.logIndex;
-      const aAfter = a.logIndex >= swapLogIndex ? 0 : 1;
-      const bAfter = b.logIndex >= swapLogIndex ? 0 : 1;
-      if (aAfter !== bAfter) return aAfter - bAfter;
-      return Math.abs(a.logIndex - swapLogIndex) - Math.abs(b.logIndex - swapLogIndex);
-    });
-    seeds = [sorted[0]];
-  } else if (pmTransfers.length > 1 && tokenAbs > 0n) {
-    const allLess = pmTransfers.every((t) => t.value < tokenAbs);
-    const totalPm = pmTransfers.reduce((acc, t) => acc + t.value, 0n);
-    const diff = totalPm > tokenAbs ? totalPm - tokenAbs : tokenAbs - totalPm;
-    if (allLess && diff * 100n <= tokenAbs * 5n) {
-      seeds = pmTransfers;
-    } else {
-      let best = pmTransfers[0];
-      let bestDiff = best.value > tokenAbs ? best.value - tokenAbs : tokenAbs - best.value;
-      for (const cand of pmTransfers.slice(1)) {
-        const d = cand.value > tokenAbs ? cand.value - tokenAbs : tokenAbs - cand.value;
-        if (
-          d < bestDiff ||
-          (d === bestDiff &&
-            swapLogIndex !== undefined &&
-            Math.abs(cand.logIndex - swapLogIndex) < Math.abs(best.logIndex - swapLogIndex))
-        ) {
-          best = cand;
-          bestDiff = d;
-        }
-      }
-      seeds = [best];
-    }
-  } else {
-    seeds = [pmTransfers[0]];
-  }
-
-  // Avoid walking back through a buy-leg router in same-tx arbitrage (pm -> router -> bot -> router2 -> pm)
-  const isPoolFunded = (addr: string, beforeIdx: number): boolean =>
-    txTransfers.some((t) => t.from === pmLow && t.to === addr && t.value > 0n && t.logIndex < beforeIdx);
-  const isPoolDrained = (addr: string, afterIdx: number): boolean =>
-    txTransfers.some((t) => t.from === addr && t.to === pmLow && t.value > 0n && t.logIndex > afterIdx);
-
-  const byWallet = new Map<string, bigint>();
-  const hops = new Set<string>();
-  const seedSet = new Set<TxTransfer>(seeds);
-
-  const addWallet = (w: string, amt: bigint) => {
-    if (!w || w === ZERO_ADDR || w === pmLow || amt <= 0n) return;
-    byWallet.set(w, (byWallet.get(w) ?? 0n) + amt);
-  };
-
-  const expand = (node: string, amount: bigint, edgeIdx: number, depth: number, path: Set<string>) => {
-    if (!node || node === ZERO_ADDR || node === pmLow || amount <= 0n) return;
-    if (depth < 3) {
-      const nextEdges = txTransfers.filter((t) => {
-        if (seedSet.has(t) || t.value <= 0n) return false;
-        if (isSell) {
-          return (
-            t.to === node &&
-            t.from !== pmLow &&
-            t.from !== ZERO_ADDR &&
-            !BURN_SET.has(t.from) &&
-            !path.has(t.from) &&
-            t.logIndex <= edgeIdx &&
-            !isPoolFunded(t.from, t.logIndex)
-          );
-        }
-        return (
-          t.from === node &&
-          t.to !== pmLow &&
-          t.to !== ZERO_ADDR &&
-          !BURN_SET.has(t.to) &&
-          !path.has(t.to) &&
-          t.logIndex >= edgeIdx &&
-          !isPoolDrained(t.to, t.logIndex)
-        );
-      });
-
-      if (nextEdges.length > 0) {
-        hops.add(node);
-        const nextPath = new Set(path);
-        nextPath.add(node);
-        const totalIn = nextEdges.reduce((acc, t) => acc + t.value, 0n);
-        if (totalIn > 0n) {
-          for (const t of nextEdges) {
-            const share = totalIn > amount ? (t.value * amount) / totalIn : t.value;
-            const nextNode = isSell ? t.from : t.to;
-            expand(nextNode, share, t.logIndex, depth + 1, nextPath);
-          }
-          // Credit node with non-trivial pre-existing balance (>5%) if feeders alone didn't supply the swap
-          if (totalIn < amount && (amount - totalIn) * 100n > amount * 5n) {
-            addWallet(node, amount - totalIn);
-          }
-          return;
-        }
-      }
-    }
-    addWallet(node, amount);
-  };
-
-  for (const seed of seeds) {
-    const startNode = isSell ? seed.from : seed.to;
-    expand(startNode, seed.value, seed.logIndex, 0, new Set([pmLow]));
-  }
-
-  const contributors: SwapContributor[] = [...byWallet.entries()]
-    .filter(([, amount]) => amount > 0n)
-    .map(([wallet, amount]) => ({ wallet, amount }));
-  return { contributors, hops: [...hops] };
-}
 
 export interface WatchedPoolState {
   poolId: string;
@@ -293,6 +162,8 @@ export interface WatchedTokenState {
   lastLogIndex: number;
   /** Set when watching stops early because a block gap overlapped this token's watch window (L45.3). */
   gapStopped?: { fromBlock: number; toBlock: number; reason: string } | null;
+  /** C3.0 #2: Set when watching stops early for this single token because Postgres refused a data write (class 22/23). */
+  dataStopped?: { reason: string; field: string | null; code: string; stoppedAt: number } | null;
   /** C2.3: Exact cumulative creator sells (wei + % + tx hashes) within the first 60 min after launch block. */
   creator1hSoldWei: string;
   creator1hSoldPct: number;
@@ -345,6 +216,9 @@ export interface Watch24Status {
   lagBlocks: number;
   lagSec: number;
   behind: boolean;
+  consecutiveFailures?: number;
+  degraded?: boolean;
+  degradedReason?: string | null;
   ticks: number;
   eventsEmitted: number;
   eventsByType: Record<TokenEventType, number>;
@@ -375,6 +249,8 @@ export interface Watch24Opts {
   onCreatorFirstHourDump?: (info: { token: string; pct: number; txHashes: string[] }) => void;
   onTick?: (info: { from: number; to: number; head: number; watching: number; events: number; ms: number }) => void;
   onError?: (err: unknown) => void;
+  onTokenDataError?: (info: { token: string; code: string; field: string | null; reason: string }) => void;
+  onDegradedChange?: (info: { degraded: boolean; reason: string | null; lagSec: number; consecutiveFailures: number }) => void;
 }
 
 /** Builds a FirstScoreRecord from a complete ScanReport (E7 first bullet, write-once). Uses report.scannedAt for scoredAt (P20). */
@@ -559,6 +435,10 @@ function hydrateState(raw: Record<string, unknown>, tokenAddr?: string): Watched
     gapStopped:
       raw.gapStopped && typeof raw.gapStopped === 'object'
         ? (raw.gapStopped as { fromBlock: number; toBlock: number; reason: string })
+        : null,
+    dataStopped:
+      raw.dataStopped && typeof raw.dataStopped === 'object'
+        ? (raw.dataStopped as { reason: string; field: string | null; code: string; stoppedAt: number })
         : null,
     creator1hSoldWei: normC1hWei,
     creator1hSoldPct: typeof raw.creator1hSoldPct === 'number' && Number.isFinite(raw.creator1hSoldPct) ? raw.creator1hSoldPct : 0,
@@ -767,6 +647,7 @@ function serializeState(st: WatchedTokenState): string {
   }
   if (st.lastWashAt !== null) out.lastWashAt = st.lastWashAt;
   if (st.gapStopped) out.gapStopped = st.gapStopped;
+  if (st.dataStopped) out.dataStopped = st.dataStopped;
   if (st.creator1hSoldWei && st.creator1hSoldWei !== '0') {
     out.creator1hSoldWei = st.creator1hSoldWei;
     out.creator1hSoldPct = Math.round(st.creator1hSoldPct * 1000) / 1000;
@@ -871,6 +752,7 @@ export function createWatch24(opts: Watch24Opts) {
 
   const watched = new Map<string, WatchedTokenMem>();
   const poolIndex = new Map<string, string>(); // `${poolManager}:${poolId}` -> token address
+  const stoppedDataTokens = new Map<string, { reason: string; field: string | null; code: string; stoppedAt: number }>();
 
   let initialized = false;
   let startedAt: number | null = null;
@@ -886,6 +768,7 @@ export function createWatch24(opts: Watch24Opts) {
   let lastSuccessWallSec = 0;
   let yieldStartMs: number | null = null;
   let consecutiveFailures = 0;
+  let wasDegraded = false;
   let lastError: string | null = null;
   let ticks = 0;
   let eventsEmitted = 0;
@@ -951,6 +834,46 @@ export function createWatch24(opts: Watch24Opts) {
     stateWriteBytes += Buffer.byteLength(row.stateJson, 'utf8');
   };
 
+  /**
+   * C3.0 #2: When Postgres refuses a single token's row (SQLSTATE class 22 or 23), set ONLY that token aside,
+   * log it with token + code + field, persist a clean "watch stopped" marker when possible, and let every other
+   * token in the range continue uninterrupted.
+   */
+  const quarantineBadToken = async (w: WatchedTokenMem, err: unknown): Promise<void> => {
+    const code = String((err as { code?: unknown })?.code ?? '22000');
+    const field = pgErrorField(err);
+    const reason = String((err as Error)?.message ?? err).slice(0, 160);
+    const stoppedAt = Math.floor(now() / 1000);
+    const info = { reason, field, code, stoppedAt };
+    if (stoppedDataTokens.size > 2_000) {
+      const oldest = stoppedDataTokens.keys().next().value;
+      if (oldest !== undefined) stoppedDataTokens.delete(oldest);
+    }
+    stoppedDataTokens.set(w.token, info);
+    removeTokenFromIndex(w);
+    watched.delete(w.token);
+    opts.onTokenDataError?.({ token: w.token, code, field, reason });
+    if (opts.store.putWatchedToken) {
+      const safeBlock = Number.isFinite(w.createdBlock) && w.createdBlock >= 0 ? Math.trunc(w.createdBlock) : 0;
+      const safeCreated = Number.isFinite(w.createdAt) && w.createdAt > 0 ? Math.floor(w.createdAt) : stoppedAt;
+      const safeState = JSON.stringify({ dataStopped: info });
+      await opts.store
+        .putWatchedToken({
+          token: w.token,
+          symbol: short(w.token),
+          launchpad: w.launchpad,
+          creator: w.creator,
+          createdBlock: safeBlock,
+          createdAt: safeCreated,
+          watchUntil: Math.min(safeCreated + WATCH_WINDOW_SEC, stoppedAt),
+          watchedFromLaunch: w.watchedFromLaunch,
+          stateJson: safeState,
+          updatedAt: stoppedAt,
+        })
+        .catch(() => {});
+    }
+  };
+
   /** Splits eth_getLogs ranges on -32005 (10,000-log limit) down to single blocks. Never skips a failed range. */
   async function fetchLogsSplit(
     address: string | string[],
@@ -1000,7 +923,7 @@ export function createWatch24(opts: Watch24Opts) {
         if (watched.has(tok)) continue;
         try {
           const parsed = hydrateState(JSON.parse(r.stateJson) as Record<string, unknown>, r.token);
-          if (parsed.gapStopped) continue; // L45.3: never resume tokens ended by a block gap
+          if (parsed.gapStopped || parsed.dataStopped) continue; // L45.3 + C3.0: never resume stopped tokens
           const mem: WatchedTokenMem = {
             token: tok,
             symbol: r.symbol,
@@ -1025,6 +948,7 @@ export function createWatch24(opts: Watch24Opts) {
 
   async function registerLaunchInner(input: RegisterLaunchInput): Promise<void> {
     const tok = input.token.toLowerCase();
+    if (stoppedDataTokens.has(tok)) return;
     const nowSec = Math.floor(now() / 1000);
     const createdAt = Math.floor(input.timestamp);
     const watchUntil = createdAt + WATCH_WINDOW_SEC;
@@ -1043,8 +967,16 @@ export function createWatch24(opts: Watch24Opts) {
         existing.dirty = true;
       }
       if (existing.dirty) {
-        await persistWatchedToken(existing, createdAt);
-        existing.dirty = false;
+        try {
+          await persistWatchedToken(existing, createdAt);
+          existing.dirty = false;
+        } catch (err) {
+          if (isPgDataError(err)) {
+            await quarantineBadToken(existing, err);
+            return;
+          }
+          throw err;
+        }
       }
       return;
     }
@@ -1075,8 +1007,16 @@ export function createWatch24(opts: Watch24Opts) {
     };
     watched.set(tok, mem);
     indexTokenPools(mem);
-    await persistWatchedToken(mem, createdAt);
-    mem.dirty = false;
+    try {
+      await persistWatchedToken(mem, createdAt);
+      mem.dirty = false;
+    } catch (err) {
+      if (isPgDataError(err)) {
+        await quarantineBadToken(mem, err);
+        return;
+      }
+      throw err;
+    }
   }
 
   function registerLaunch(input: RegisterLaunchInput): Promise<void> {
@@ -1481,10 +1421,18 @@ export function createWatch24(opts: Watch24Opts) {
       // Persist any tokens dirtied by Initialize updates using processed block time (never wall clock during catch-up)
       const rangeEndTs = caughtUp ? Math.max(rangeMaxTs, headTs) : (rangeMaxTs > 0 ? rangeMaxTs : lastProcessedBlockTs);
       const saveRefTs = rangeEndTs > 0 ? rangeEndTs : null;
-      for (const w of watched.values()) {
+      for (const w of [...watched.values()]) {
         if (w.dirty) {
-          await persistWatchedToken(w, saveRefTs);
-          w.dirty = false;
+          try {
+            await persistWatchedToken(w, saveRefTs);
+            w.dirty = false;
+          } catch (err) {
+            if (isPgDataError(err)) {
+              await quarantineBadToken(w, err);
+              continue;
+            }
+            throw err;
+          }
         }
       }
       if (rangeEndTs > lastProcessedBlockTs) lastProcessedBlockTs = rangeEndTs;
@@ -2032,12 +1980,24 @@ export function createWatch24(opts: Watch24Opts) {
       }
 
       // P1: Store ALL events for this log BEFORE committing `draft` to `w.state`!
-      // If any DB insert fails, `w.state` stays completely untouched so retrying the range never doubles state.
+      // If a connection/timeout DB error happens, `w.state` stays untouched so retrying the range never doubles state.
+      // C3.0 #2: If Postgres refuses this token's row (class 22/23), set ONLY this token aside and continue with others.
       const insertedEvents: TokenEvent[] = [];
+      let quarantinedHere = false;
       for (const ev of pending) {
-        const inserted = opts.store.putTokenEvent ? await opts.store.putTokenEvent(ev) : true;
-        if (inserted) insertedEvents.push(ev);
+        try {
+          const inserted = opts.store.putTokenEvent ? await opts.store.putTokenEvent(ev) : true;
+          if (inserted) insertedEvents.push(ev);
+        } catch (err) {
+          if (isPgDataError(err)) {
+            await quarantineBadToken(w, err);
+            quarantinedHere = true;
+            break;
+          }
+          throw err;
+        }
       }
+      if (quarantinedHere) continue;
       draft.lastLogBlock = blk;
       draft.lastLogIndex = logIdx;
       w.state = draft;
@@ -2050,13 +2010,22 @@ export function createWatch24(opts: Watch24Opts) {
       }
     }
 
-    // P10 + Fix 4: Persist ALL dirty token states using processed block time (NEVER wall clock during catch-up!)
+    // P10 + Fix 4 + C3.0 #2: Persist ALL dirty token states using processed block time (NEVER wall clock during catch-up!)
+    // Isolate any single token refused by Postgres (class 22/23); let connection/timeout errors abort and retry the range.
     const rangeEndTs = caughtUp ? Math.max(rangeMaxTs, headTs) : (rangeMaxTs > 0 ? rangeMaxTs : lastProcessedBlockTs);
     const saveRefTs = rangeEndTs > 0 ? rangeEndTs : null;
-    for (const w of watched.values()) {
+    for (const w of [...watched.values()]) {
       if (w.dirty) {
-        await persistWatchedToken(w, saveRefTs);
-        w.dirty = false;
+        try {
+          await persistWatchedToken(w, saveRefTs);
+          w.dirty = false;
+        } catch (err) {
+          if (isPgDataError(err)) {
+            await quarantineBadToken(w, err);
+            continue;
+          }
+          throw err;
+        }
       }
     }
     if (rangeEndTs > lastProcessedBlockTs) lastProcessedBlockTs = rangeEndTs;
@@ -2120,6 +2089,7 @@ export function createWatch24(opts: Watch24Opts) {
             lastSuccessWallSec = nowWallSec;
             consecutiveFailures = 0;
             lastError = null;
+            evaluateDegraded();
             return false;
           }
 
@@ -2145,6 +2115,7 @@ export function createWatch24(opts: Watch24Opts) {
               lastSuccessWallSec = nowWallSec;
               consecutiveFailures = 0;
               lastError = null;
+              evaluateDegraded();
               return false;
             }
             to = Math.min(h.head, from + maxSpan - 1);
@@ -2164,6 +2135,7 @@ export function createWatch24(opts: Watch24Opts) {
           consecutiveFailures = 0;
           lastError = null;
           ticks++;
+          evaluateDegraded();
           opts.onTick?.({ from, to, head: h.head, watching: watched.size, events: emittedHere, ms: now() - t0 });
           return lastBlock < h.head;
         });
@@ -2171,6 +2143,7 @@ export function createWatch24(opts: Watch24Opts) {
         consecutiveFailures++;
         lastError = String((e as Error)?.message ?? e).slice(0, 180);
         opts.onError?.(e);
+        evaluateDegraded();
         // L45.2 & L45.3: Abandon a range ONLY when BOTH are true:
         // (1) the same range has failed for >= 60 min (maxRangeFailMs), AND
         // (2) the head read actually worked in that time (never throw away blocks during a node outage!).
@@ -2248,6 +2221,7 @@ export function createWatch24(opts: Watch24Opts) {
         consecutiveFailures++;
         lastError = String((e as Error)?.message ?? e).slice(0, 180);
         opts.onError?.(e);
+        evaluateDegraded();
         if (running) {
           timer = setTimeout(() => void loop(), Math.min(intervalMs, 5_000));
           if (typeof timer.unref === 'function') timer.unref();
@@ -2262,13 +2236,31 @@ export function createWatch24(opts: Watch24Opts) {
     timer = undefined;
   }
 
-  function status(): Watch24Status {
+  function evaluateDegraded(): { lagSec: number; degraded: boolean; degradedReason: string | null } {
     const nowSec = Math.floor(now() / 1000);
-    const lagBlocks = lastHead > 0 && lastBlock !== null ? Math.max(0, lastHead - lastBlock) : 0;
-    // P9: Measure lag against the real wall clock so a stopped watcher never reports lagSec: 0, behind: false
     const wallLagSec = lastSuccessWallSec > 0 ? Math.max(0, nowSec - lastSuccessWallSec) : 0;
     const chainLagSec = lastHeadTs > 0 && lastSuccessTs > 0 ? Math.max(0, lastHeadTs - lastSuccessTs) : 0;
     const lagSec = Math.max(wallLagSec, chainLagSec);
+    const reasons: string[] = [];
+    if (lagSec > 300) {
+      reasons.push(`watch24 is ${Math.max(5, Math.round(lagSec / 60))} min behind`);
+    }
+    if (consecutiveFailures >= 5) {
+      reasons.push(`watch24 failed ${consecutiveFailures} times in a row`);
+    }
+    const degraded = reasons.length > 0;
+    const degradedReason = degraded ? reasons.join('; ') : null;
+    if (degraded !== wasDegraded) {
+      wasDegraded = degraded;
+      opts.onDegradedChange?.({ degraded, reason: degradedReason, lagSec, consecutiveFailures });
+    }
+    return { lagSec, degraded, degradedReason };
+  }
+
+  function status(): Watch24Status {
+    const lagBlocks = lastHead > 0 && lastBlock !== null ? Math.max(0, lastHead - lastBlock) : 0;
+    // P9 + C3.0 #3: Measure lag against the real wall clock and detect degraded (>5 min behind or >=5 failures)
+    const { lagSec, degraded, degradedReason } = evaluateDegraded();
     const behind = !initialized || (!inFlightTick && pendingRange !== null) || consecutiveFailures > 0 || lagSec > 60 || lagBlocks > 1_000;
     return {
       startedAt,
@@ -2278,6 +2270,9 @@ export function createWatch24(opts: Watch24Opts) {
       lagBlocks,
       lagSec,
       behind,
+      consecutiveFailures,
+      degraded,
+      degradedReason,
       ticks,
       eventsEmitted,
       eventsByType: { ...eventsByType },
@@ -2325,6 +2320,7 @@ export function createWatch24(opts: Watch24Opts) {
     enrichFromReport,
     markRescoreDone,
     recordGap,
+    stoppedToken: (token: string) => stoppedDataTokens.get(token.toLowerCase()) ?? null,
     status,
   };
 }

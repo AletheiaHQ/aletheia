@@ -1,4 +1,4 @@
-import type { ScanReport, Tier, TokenInfo } from '../../src/lib/types';
+import type { FirstBuyersResponse, ScanReport, Tier, TokenInfo } from '../../src/lib/types';
 import type { SingleSellQuoteResult } from '../../src/chain/quote';
 import { isAddress, normalise } from '../../src/lib/address';
 import type { AiClient } from '../ai';
@@ -21,11 +21,15 @@ export interface RouteCtx {
   scan: (address: string, opts?: { fresh?: boolean }) => Promise<ScanReport | null>;
   refreshExit?: (address: string, current: ScanReport) => Promise<ScanReport>;
   quoteSell?: (token: TokenInfo, usdIn: number) => Promise<SingleSellQuoteResult>;
+  readFirstBuyers?: (token: TokenInfo) => Promise<FirstBuyersResponse>;
+  refreshFirstBuyers?: (stored: FirstBuyersResponse, token: TokenInfo) => Promise<FirstBuyersResponse>;
+  resolveTokenForBuyers?: (address: string) => Promise<TokenInfo>;
   onReportUpdated?: (address: string, report: ScanReport) => void;
   freshness: () => Freshness | null;
   lastTickAgeSec?: () => number | null;
   rpcLatencyMs?: () => number | null;
   watch24Status?: () => Watch24Status | null;
+  watch24StoppedToken?: (address: string) => { reason: string; field: string | null; code: string; stoppedAt: number } | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   htmlTemplate: () => string;

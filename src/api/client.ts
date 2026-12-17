@@ -1,5 +1,6 @@
 // Browser client for the unified Aletheia server routes. Every call resolves safely; none throws.
-import type { ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, WatchedEventsResponse } from '../lib/types';
+import type { FirstBuyersResponse, ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, WatchedEventsResponse } from '../lib/types';
+import type { RadarQueryResponse } from '../live/radarFilter';
 export type AskReply = Reply & { left: number };
 export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy' | 'limit';
 export type ScanApiResult = {
@@ -170,6 +171,11 @@ export const api = {
     if (!res || !Array.isArray(res.events) || !Array.isArray(res.gaps)) return null;
     return res;
   },
+  firstBuyers: async (address: string, signal?: AbortSignal): Promise<FirstBuyersResponse | null> => {
+    const res = await call<FirstBuyersResponse>(`/v1/buyers/${encodeURIComponent(address)}`, { signal }, 25_000);
+    if (!res || !Array.isArray(res.buyers)) return null;
+    return res;
+  },
   rugFeed: async (limit = 30, before?: string | null, signal?: AbortSignal): Promise<RugFeedResponse | null> => {
     const qs = new URLSearchParams({ limit: String(limit) });
     if (before) qs.set('before', before);
@@ -192,6 +198,11 @@ export const api = {
     return res;
   },
   launches: (limit = 20) => call<{ launches: { token: string; symbol: string; launchpad: string; creator: string; block: number; timestamp: number; score: number | null; band: ScanReport['band']; scanned: boolean; liquidityUsd?: number | null; quoteLiquidityUsd?: number | null; launchFarm?: boolean; creatorLaunches24h?: number }[]; freshness: { head: number; indexed: number; ts: number } | null }>(`/v1/launches?limit=${limit}`),
+  radarLaunches: async (params: URLSearchParams, signal?: AbortSignal): Promise<RadarQueryResponse | null> => {
+    const res = await call<RadarQueryResponse>(`/v1/launches?${params.toString()}`, { signal }, 10_000);
+    if (!res || !Array.isArray(res.launches)) return null;
+    return res;
+  },
   async health(): Promise<{ ok: boolean; db: boolean; ai: boolean; lastTickAgeSec?: number | null; rpcLatencyMs?: number | null; lagBlocks?: number | null } | null> {
     // S1: /health intentionally returns 503 when stale or DB is down; parse the JSON body on both 200 and 503
     const ctrl = new AbortController();

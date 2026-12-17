@@ -11,14 +11,14 @@ const ABI = [{
   outputs: [{ name: 'returnData', type: 'tuple[]', components: [{ name: 'success', type: 'bool' }, { name: 'returnData', type: 'bytes' }] }],
 }] as const;
 
-/** Balances of `wallets` in `token`; a wallet whose call fails is left out. Batches of 250, at most 3 at a time. */
-export async function balancesOf(token: string, wallets: string[], batch = 250): Promise<Map<string, bigint>> {
+/** Balances of `wallets` in `token` (optionally pinned to a single block); a wallet whose call fails is left out. Batches of 250, at most 3 at a time. */
+export async function balancesOf(token: string, wallets: string[], batch = 250, block: string | number = 'latest'): Promise<Map<string, bigint>> {
   const out = new Map<string, bigint>();
   const groups: string[][] = [];
   for (let i = 0; i < wallets.length; i += batch) groups.push(wallets.slice(i, i + batch));
   const run = async (g: string[]) => {
     const data = encodeFunctionData({ abi: ABI, functionName: 'aggregate3', args: [g.map((w) => ({ target: token as `0x${string}`, allowFailure: true, callData: ('0x70a08231' + pad32(w).slice(2)) as `0x${string}` }))] });
-    const res = decodeFunctionResult({ abi: ABI, functionName: 'aggregate3', data: (await ethCall(MULTICALL3, data)) as `0x${string}` });
+    const res = decodeFunctionResult({ abi: ABI, functionName: 'aggregate3', data: (await ethCall(MULTICALL3, data, block)) as `0x${string}` });
     res.forEach((r, i) => { if (r.success && r.returnData.length >= 66) out.set(g[i].toLowerCase(), BigInt(r.returnData.slice(0, 66))); });
   };
   for (let i = 0; i < groups.length; i += 3) await Promise.all(groups.slice(i, i + 3).map(run));

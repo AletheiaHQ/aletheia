@@ -20,6 +20,10 @@ export interface FirstBlockBuyResult {
   ageSec?: number | null;
   /** True when reading launch-block Swap logs or launch-block supply failed / truncated — NEVER treated as 0%. */
   incomplete?: boolean;
+  /** C3.5: Swap logs from blocks [createdBlock..createdBlock+10] read in the same single RPC call (0 extra RPC!). */
+  earlySwaps?: RpcLog[];
+  /** C3.5: Historical totalSupply at createdBlock when read. */
+  launchSupply?: bigint | null;
 }
 
 const ADDR_RE = /^0x[0-9a-f]{40}$/i;
@@ -91,10 +95,35 @@ export async function readFirstBlockBuy(
   }
 
   try {
-    const { logs, truncated } = await getLogs(
-      { address: pm, topics: [SWAP_TOPIC, poolId], fromBlock: blk, toBlock: blk },
-      { chunk: FULL_RANGE, maxLogs: 5_000 },
-    );
+    // C3.5: Read [blk..blk+10] (1.1s on Elysium) in ONE single RPC call so block 0 AND first-10-block snipers
+    // are captured with 0 extra RPC latency; fall back to [blk..blk] if the 11-block range ever truncates.
+    let allLogs: RpcLog[];
+    let truncated = false;
+    try {
+      const wide = await getLogs(
+        { address: pm, topics: [SWAP_TOPIC, poolId], fromBlock: blk, toBlock: blk + 10 },
+        { chunk: FULL_RANGE, maxLogs: 5_000 },
+      );
+      if (wide.truncated) {
+        const narrow = await getLogs(
+          { address: pm, topics: [SWAP_TOPIC, poolId], fromBlock: blk, toBlock: blk },
+          { chunk: FULL_RANGE, maxLogs: 5_000 },
+        );
+        allLogs = narrow.logs;
+        truncated = narrow.truncated;
+      } else {
+        allLogs = wide.logs;
+      }
+    } catch {
+      const narrow = await getLogs(
+        { address: pm, topics: [SWAP_TOPIC, poolId], fromBlock: blk, toBlock: blk },
+        { chunk: FULL_RANGE, maxLogs: 5_000 },
+      );
+      allLogs = narrow.logs;
+      truncated = narrow.truncated;
+    }
+
+    const logs = allLogs.filter((l) => parseInt(l.blockNumber, 16) === blk);
     if (truncated) {
       return { pct: null, netTokens: null, swapCount: logs.length, incomplete: true };
     }
@@ -106,7 +135,7 @@ export async function readFirstBlockBuy(
         : true;
     const netTokens = sumNetBuyTokens(logs, tokenIs1);
     if (netTokens <= 0n) {
-      return { pct: 0, netTokens: 0n, swapCount: logs.length };
+      return { pct: 0, netTokens: 0n, swapCount: logs.length, earlySwaps: allLogs, launchSupply: supply };
     }
 
     // V1: Historical totalSupply() at createdBlock is mandatory whenever net buys occurred.
@@ -148,7 +177,7 @@ export async function readFirstBlockBuy(
       }
     }
 
-    return { pct, netTokens, swapCount: logs.length, ageSec };
+    return { pct, netTokens, swapCount: logs.length, ageSec, earlySwaps: allLogs, launchSupply };
   } catch {
     return { pct: null, netTokens: null, swapCount: 0, incomplete: true };
   }

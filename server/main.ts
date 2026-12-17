@@ -7,8 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { rpcConfig, rpcStats, rpcLatencyMs, rpcCallCount, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
 import { scanToken, SERVER_SCAN_TIMEOUT_MS, retryIncompleteChecks, refreshExitOnReport, decodeString, type ResolveLiveFn } from '../src/scan/scanToken';
+import { readFirstBuyers, refreshFirstBuyerStatuses } from '../src/scan/firstBuyers';
 import { evaluateLiveFromState, evaluateLiveCheck } from '../src/scan/checks/live';
-import { invalidateFeedCache } from './routes/engine';
+import { invalidateFeedCache, launchView } from './routes/engine';
 import { CURRENT_SCORE_VERSION } from '../src/scan/config';
 import { short, pad32, isAddress } from '../src/lib/address';
 import { tierFromBalance } from '../src/wallet/tier';
@@ -17,7 +18,7 @@ import { loadConfig, type AppStore, type Freshness, type LaunchRow } from './typ
 import { createMemoryStore } from './db/memoryStore';
 import { createPgStore } from './db/pgStore';
 import { createAiClient } from './ai';
-import { createReportCache, createScanQueue, createPartialRetryScheduler, isReportComplete } from './engine/cache';
+import { createReportCache, createScanQueue, createPartialRetryScheduler, createFeedAutoScanRequester, isReportComplete } from './engine/cache';
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
 import {
@@ -162,6 +163,9 @@ async function main() {
         at: Date.now(),
       }).catch(() => {});
     }
+    if (!isOwnToken(r.token.address, config) && store.updateRadarLaunchFromReport) {
+      void store.updateRadarLaunchFromReport(k, r).catch(() => {});
+    }
     const savePromise: Promise<boolean> =
       !isOwnToken(r.token.address, config) && store.putReportSnapshot
         ? Promise.resolve(
@@ -235,11 +239,28 @@ async function main() {
     }
     log('scanned', { token: a, lane, prio: prioBox.priority, ms: Date.now() - t0, score: r.score, complete, error: r.error ?? null });
     return r;
-  }, { autoConcurrency: config.concurrency, userConcurrency: Math.max(config.concurrency, 2), jobTimeoutMs: 35_000 });
+  }, { autoConcurrency: config.concurrency, userConcurrency: Math.max(config.concurrency, 2), maxAuto: 60, jobTimeoutMs: 35_000 });
+
+  // C3.0b: Unscored tokens that receive a Rug feed event go straight to the front of the auto lane (1 request/token, bypasses farm throttle)
+  const feedAutoScan = createFeedAutoScanRequester({
+    autoScanEnabled: config.autoScan,
+    isOwnToken: (a) => isOwnToken(a, config),
+    hasCachedScore: (a) => {
+      const rep = cache.last(a);
+      return Boolean(rep && (rep.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION && rep.score !== null && rep.band);
+    },
+    hasStoredScore: async (a) => {
+      if (!store.getReportSnapshot) return false;
+      const snap = await store.getReportSnapshot(a, CURRENT_SCORE_VERSION);
+      return Boolean(snap && snap.score !== null && snap.band);
+    },
+    requestUrgentAuto: (a) => queue.request(a, 'auto', { urgent: true }),
+    log,
+  });
 
   // Fix 1 (C2.3): Reliable forced-HIGH re-score scheduler with backoff retries and restart/periodic pickup
   forcedRescore = createForcedRescoreScheduler({
-    requestAuto: (a) => queue.request(a, 'auto'),
+    requestAuto: (a) => queue.request(a, 'auto', { urgent: true }),
     onCleared: async (a) => {
       const saveP = pendingSnapshotSaves.get(a);
       if (saveP) {
@@ -272,10 +293,15 @@ async function main() {
     },
     refreshExit: async (_a, cur) =>
       runWithRpcPriority('user', async () => trimReport(await refreshExitOnReport(cur))),
+    readFirstBuyers: async (tokenMeta) =>
+      runWithRpcPriority('user', () => readFirstBuyers(tokenMeta)),
+    refreshFirstBuyers: async (stored, tokenMeta) =>
+      runWithRpcPriority('user', () => refreshFirstBuyerStatuses(stored, tokenMeta)),
     freshness: () => fresh,
     lastTickAgeSec: () => watcher?.lastTickAgeSec() ?? 0,
     rpcLatencyMs: () => rpcLatencyMs(),
     watch24Status: () => watch24?.status() ?? null,
+    watch24StoppedToken: (a) => watch24?.stoppedToken(a) ?? null,
     queueInfo: () => queue.waiting,
     tierOf,
   });
@@ -349,6 +375,7 @@ async function main() {
         scoreVersion: validRep ? CURRENT_SCORE_VERSION : null,
       });
       log('watch24_event', { token: ev.token, type: ev.type, block: ev.block, tx: ev.txHash });
+      void feedAutoScan.onEvent(ev);
     },
     onCreatorFirstHourDump: (info) => {
       if (isOwnToken(info.token, config)) return;
@@ -359,6 +386,13 @@ async function main() {
       if (info.events > 0) log('watch24_tick', info);
     },
     onError: (e) => log('watch24_error', { error: String((e as Error)?.message ?? e).slice(0, 180) }),
+    onTokenDataError: (info) => log('watch24_token_data_error', info),
+    onDegradedChange: (info) =>
+      log(info.degraded ? 'watch24_degraded_start' : 'watch24_degraded_end', {
+        reason: info.reason,
+        lagSec: info.lagSec,
+        consecutiveFailures: info.consecutiveFailures,
+      }),
   });
   try {
     await watch24.init();
@@ -415,6 +449,12 @@ async function main() {
               timestamp: l.timestamp,
             }).catch(() => {});
           }
+        }
+        if (store.upsertRadarLaunches) {
+          const radarRows = warmed
+            .filter((l) => !isOwnToken(l.token, config))
+            .map((l) => launchView(l, cache.last(l.token)));
+          if (radarRows.length) void store.upsertRadarLaunches(radarRows).catch(() => {});
         }
         log('cache_warmed', { launches: warmed.length });
       })
@@ -477,7 +517,31 @@ async function main() {
       for (const l of added) {
         srv.launch(l);
       }
-      // Register ALL launches in this batch (not just the newest 30) with watch24 so high-volume bursts never drop coverage
+      // Register ALL launches in this batch (not just the newest 30) with watch24 & radar_launches so 24 h server filtering sees every launch
+      if (store.upsertRadarLaunches) {
+        const allRadarRows = rows
+          .filter((l) => !isOwnToken(l.token, config))
+          .map((l) => {
+            const n24 = l.creator ? (countsByCreator.get(l.creator.toLowerCase()) ?? 1) : 1;
+            return launchView(
+              {
+                ...l,
+                symbol: symMap.get(l.token.toLowerCase()) ?? short(l.token),
+                creatorLaunches24h: n24,
+                launchFarm: n24 >= FARM_THRESHOLD_24H,
+              },
+              cache.last(l.token),
+            );
+          });
+        if (allRadarRows.length) void store.upsertRadarLaunches(allRadarRows).catch(() => {});
+        if (store.markCreatorFarmInRadar) {
+          for (const [cr, n24] of countsByCreator) {
+            if (n24 >= FARM_THRESHOLD_24H) {
+              void store.markCreatorFarmInRadar(cr, n24, true, nowSec).catch(() => {});
+            }
+          }
+        }
+      }
       for (const l of rows) {
         if (!isOwnToken(l.token, config)) {
           void watch24?.registerLaunch({

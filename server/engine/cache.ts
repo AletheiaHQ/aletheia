@@ -1,5 +1,7 @@
-import type { ScanReport } from '../../src/lib/types';
+import type { ScanReport, TokenEvent } from '../../src/lib/types';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../../src/scan/score';
+import { isRugFeedEvent } from '../../src/live/rugFeed';
 import type { LaunchRow } from '../types';
 export { isReportComplete };
 
@@ -83,8 +85,10 @@ export type ReportCache = ReturnType<typeof createReportCache>;
 interface QueuedJob {
   key: string;
   lane: 'user' | 'auto';
+  urgent: boolean;
   prioBox: { priority: 'user' | 'auto' };
   start: () => void;
+  evict: () => void;
 }
 
 export function createScanQueue(
@@ -142,9 +146,21 @@ export function createScanQueue(
     }
   };
 
+  const insertAutoJob = (job: QueuedJob) => {
+    if (!job.urgent) {
+      lanes.auto.push(job);
+      return;
+    }
+    // C3.0b: urgent (feed / forced-rescore) auto scans sit at the front of the auto lane, FIFO among urgent, ahead of routine launches
+    let idx = 0;
+    while (idx < lanes.auto.length && lanes.auto[idx].urgent) idx++;
+    lanes.auto.splice(idx, 0, job);
+  };
+
   return {
-    request(address: string, lane: 'user' | 'auto'): Promise<ScanReport> | null {
+    request(address: string, lane: 'user' | 'auto', opts?: { urgent?: boolean }): Promise<ScanReport> | null {
       const k = address.toLowerCase();
+      const urgent = lane === 'auto' && Boolean(opts?.urgent);
       const busy = inflight.get(k);
       if (busy) {
         // H1: Promote both queued and already-running auto jobs to user RPC priority when a visitor asks for the same token
@@ -159,11 +175,26 @@ export function createScanQueue(
               pump();
             }
           }
+        } else if (urgent && busy.job && busy.job.lane === 'auto' && !busy.job.urgent) {
+          // C3.0b: Promote an already-queued routine auto scan to urgent front of auto lane without duplicating
+          const idx = lanes.auto.indexOf(busy.job);
+          if (idx >= 0) {
+            lanes.auto.splice(idx, 1);
+            busy.job.urgent = true;
+            insertAutoJob(busy.job);
+          }
         }
         return busy.promise;
       }
       if (lane === 'user' && lanes.user.length >= maxUser) return null;
-      if (lane === 'auto' && lanes.auto.length >= maxAuto) return null;
+      if (lane === 'auto' && lanes.auto.length >= maxAuto) {
+        // C3.0b: Bounded auto waiting list — drop the oldest routine scan first (never dropping urgent feed scans ahead of routine)
+        const victimIdx = lanes.auto.findIndex((j) => !j.urgent);
+        if (victimIdx < 0) return null;
+        const [victim] = lanes.auto.splice(victimIdx, 1);
+        inflight.delete(victim.key);
+        victim.evict();
+      }
 
       const prioBox: { priority: 'user' | 'auto' } = { priority: lane };
       let job!: QueuedJob;
@@ -171,7 +202,9 @@ export function createScanQueue(
         job = {
           key: k,
           lane,
+          urgent,
           prioBox,
+          evict: () => reject(new Error('scan job evicted by queue cap')),
           start: () => {
             const startedLane = job.lane;
             let done = false;
@@ -193,7 +226,8 @@ export function createScanQueue(
             );
           },
         };
-        lanes[lane].push(job);
+        if (lane === 'user') lanes.user.push(job);
+        else insertAutoJob(job);
       });
       inflight.set(k, { promise, job, prioBox });
       pump();
@@ -368,6 +402,56 @@ export function createPartialRetryScheduler(opts: PartialRetrySchedulerOpts) {
     get size() {
       const auto = autoPendingCount();
       return { user: pending.size - auto, auto, total: pending.size };
+    },
+  };
+}
+
+export interface FeedAutoScanOpts {
+  autoScanEnabled: boolean;
+  isOwnToken: (token: string) => boolean;
+  hasCachedScore: (token: string) => boolean;
+  hasStoredScore: (token: string) => Promise<boolean>;
+  requestUrgentAuto: (token: string) => Promise<ScanReport> | null;
+  maxSeen?: number;
+  log?: (event: string, extra?: Record<string, unknown>) => void;
+}
+
+/**
+ * C3.0b: Requests at most ONE urgent auto-scan per token when an unscored token receives a Rug feed event.
+ * Bypasses launch-farm throttling (tokens in the Rug feed always deserve a score) while staying behind visitor scans.
+ */
+export function createFeedAutoScanRequester(opts: FeedAutoScanOpts) {
+  const maxSeen = opts.maxSeen ?? 10_000;
+  const requested = new Set<string>();
+
+  return {
+    async onEvent(ev: TokenEvent): Promise<boolean> {
+      if (!opts.autoScanEnabled) return false;
+      if (!isRugFeedEvent(ev)) return false;
+      const tok = ev.token.toLowerCase();
+      if (opts.isOwnToken(tok)) return false;
+      if (opts.hasCachedScore(tok)) return false;
+      if (requested.has(tok)) return false;
+      if (requested.size >= maxSeen) {
+        const oldest = requested.values().next().value;
+        if (oldest !== undefined) requested.delete(oldest);
+      }
+      requested.add(tok);
+      try {
+        if (await opts.hasStoredScore(tok)) return false;
+      } catch {
+        // Proceed on store lookup miss
+      }
+      const p = opts.requestUrgentAuto(tok);
+      if (p) {
+        p.catch(() => {});
+        opts.log?.('feed_priority_scan_queued', { token: tok, type: ev.type });
+        return true;
+      }
+      return false;
+    },
+    hasRequested(token: string): boolean {
+      return requested.has(token.toLowerCase());
     },
   };
 }

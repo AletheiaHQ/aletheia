@@ -11,7 +11,7 @@ const HOUR = 3600;
 const COPYCAT_RE = /^(MONTRA|ELEOS|ASCEND|KINETIQ|ELYSIUM|ALETHEIA|HYPE|WHYPE|USDC|USDT)\d+$/i;
 
 const tsOf = (l: ChainLaunch, head: number, headTs: number) =>
-  typeof l.timestamp === 'number' && Number.isFinite(l.timestamp) ? l.timestamp : headTs - (head - l.block) * BLOCK_TIME_S;
+  Math.floor(typeof l.timestamp === 'number' && Number.isFinite(l.timestamp) ? l.timestamp : headTs - (head - l.block) * BLOCK_TIME_S);
 
 export function bucketLaunches(launches: ChainLaunch[], head: number, headTs: number): { counts: CountRow[]; creators: CreatorRow[] } {
   const counts = new Map<string, CountRow>();

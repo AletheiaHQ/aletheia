@@ -235,10 +235,15 @@ export async function scanToken(
   let resolveCandidates!: (cands: string[]) => void;
   const candidateHoldersP = new Promise<string[]>((res) => { resolveCandidates = res; });
 
+  const earlySwapsForHolders = firstBlockP
+    .then((fb) => (fb.earlySwaps ? { swaps: fb.earlySwaps, launchSupply: fb.launchSupply ?? null } : null))
+    .catch(() => null);
+
   const creatorP = runCreator(token, { deadlineMs: innerDeadline });
   const holdersP: Promise<HoldersResult> = runHolders(token, {
     pairs,
     onChainMarket: onChainMarketP,
+    earlySwaps: earlySwapsForHolders,
     onCandidates: resolveCandidates,
     deadlineMs: innerDeadline,
   });
@@ -593,6 +598,9 @@ export async function retryIncompleteChecks(
     runners.holders = runHolders(token, {
       pairs: pairsP,
       onChainMarket: onChainMarketP,
+      earlySwaps: firstBlockP
+        ? firstBlockP.then((fb) => (fb.earlySwaps ? { swaps: fb.earlySwaps, launchSupply: fb.launchSupply ?? null } : null)).catch(() => null)
+        : undefined,
       onCandidates: resolveCandidates,
       deadlineMs: innerDeadline,
     });

@@ -1,11 +1,23 @@
 import { BLOCK_TIME_S } from '../../src/chain/launchpads';
-import { rpcCallCount, rpcCallCountsByPriority } from '../../src/chain/rpc';
-import { isAddress, normalise } from '../../src/lib/address';
-import type { RugFeedItem, RugFeedResponse, ScanReport, TokenEventsResponse, TokenTimelineStatus, WatchedEventsResponse } from '../../src/lib/types';
+import { rpcCallCount, rpcCallCountsByPriority, ethCall } from '../../src/chain/rpc';
+import { isAddress, normalise, short } from '../../src/lib/address';
+import type { FirstBuyersResponse, RugFeedItem, RugFeedResponse, ScanReport, TokenEventsResponse, TokenInfo, TokenTimelineStatus, WatchedEventsResponse } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION, EXIT } from '../../src/scan/config';
-import { refreshExitOnReport } from '../../src/scan/scanToken';
+import { findLaunch } from '../../src/scan/launchInfo';
+import { readFirstBuyers, refreshFirstBuyerStatuses, summarizeFirstBuyers } from '../../src/scan/firstBuyers';
+import { decodeString, refreshExitOnReport } from '../../src/scan/scanToken';
 import { isReportComplete } from '../engine/cache';
+import { runWithRpcPriority } from '../engine/rpcPriority';
 import { firstScoreFromReport, WATCH_WINDOW_SEC } from '../engine/watch24';
+import {
+  evaluateRadarFilter,
+  extractReportRadarMetrics,
+  formatRadarCursor,
+  parseRadarCursor,
+  parseRadarFilters,
+  type RadarLaunchItem,
+  type RadarQueryResponse,
+} from '../../src/live/radarFilter';
 import { readJson } from '../validate';
 import type { LaunchRow } from '../types';
 import { handleParseError, isOwnToken, json, type RouteCtx } from './context';
@@ -15,6 +27,9 @@ export const SCAN_FRESH_PER_MINUTE = 10;
 export const EXIT_REFRESH_PER_MINUTE = 15;
 export const FEED_PER_MINUTE = 60;
 export const WATCHED_EVENTS_PER_MINUTE = 30;
+export const BUYERS_PER_MINUTE = 20;
+const BUYERS_CACHE_TTL_MS = 60_000;
+const BUYERS_CACHE_MAX = 500;
 const FEED_CACHE_TTL_MS = 3_000;
 const MAX_FEED_LIMIT = 50;
 const MAX_WATCHED_ADDRESSES = 100;
@@ -24,16 +39,26 @@ const SNAPSHOT_WRITE_COOLDOWN_MS = 10 * 60_000;
 const STALE_MAX_AGE_MS = 24 * 3600_000;
 const STALE_MIN_LAUNCH_AGE_SEC = 3600;
 
-export const launchView = (l: LaunchRow, r: ScanReport | undefined) => ({
-  ...l,
-  score: r?.score ?? null,
-  band: r?.band ?? null,
-  forcedHigh: r?.forcedHigh ?? null,
-  forcedHighs: r?.forcedHighs ?? (r?.forcedHigh ? [r.forcedHigh] : []),
-  scanned: !!r,
-  liquidityUsd: r?.token?.twoSidedLiquidityUsd ?? r?.token?.quoteLiquidityUsd ?? null,
-  quoteLiquidityUsd: r?.token?.quoteLiquidityUsd ?? null,
-});
+export const launchView = (l: LaunchRow, r: ScanReport | undefined): RadarLaunchItem => {
+  const m = extractReportRadarMetrics(r);
+  return {
+    ...l,
+    token: l.token.toLowerCase(),
+    creator: l.creator.toLowerCase(),
+    launchFarm: Boolean(l.launchFarm),
+    creatorLaunches24h: l.creatorLaunches24h ?? 1,
+    score: m.score,
+    band: m.band,
+    forcedHigh: m.forcedHigh,
+    forcedHighs: m.forcedHighs,
+    scanned: m.scanned,
+    liquidityUsd: m.liquidityUsd,
+    quoteLiquidityUsd: m.quoteLiquidityUsd,
+    creatorHoldingPct: m.creatorHoldingPct,
+    top10Pct: m.top10Pct,
+    firstBlockBuyPct: m.firstBlockBuyPct,
+  };
+};
 
 const userLogDedup = new Map<string, number>();
 const snapshotWriteDedup = new Map<string, { hash: string; at: number }>();
@@ -41,6 +66,8 @@ const exitRefreshCache = new Map<string, { report: ScanReport; at: number }>();
 const exitRefreshInFlight = new Map<string, { promise: Promise<ScanReport>; baseScannedAt: string; baseHash: string }>();
 const staleRefreshInFlight = new Map<string, Promise<ScanReport | null>>();
 const feedCache = new Map<string, { at: number; body: RugFeedResponse }>();
+const buyersMemCache = new Map<string, { data: FirstBuyersResponse; at: number }>();
+const buyersInFlight = new Map<string, Promise<FirstBuyersResponse>>();
 
 export function invalidateFeedCache() {
   feedCache.clear();
@@ -53,6 +80,8 @@ export function resetScanDedup() {
   exitRefreshInFlight.clear();
   staleRefreshInFlight.clear();
   feedCache.clear();
+  buyersMemCache.clear();
+  buyersInFlight.clear();
 }
 
 function parseFeedCursor(raw: string): { eventAt: number; block: number; logIndex: number; eventKey?: string } | null {
@@ -137,6 +166,9 @@ function recordUserVisit(ctx: RouteCtx, ip: string, report: ScanReport, nowMs: n
   if (isOwnToken(report.token.address, ctx.config)) return;
   // A5: always persist last complete visitor-scanned report snapshot (never blocks or fails the scan response)
   persistVisitorSnapshot(ctx, report, nowMs);
+  if (ctx.store.updateRadarLaunchFromReport) {
+    void ctx.store.updateRadarLaunchFromReport(report.token.address.toLowerCase(), report).catch(() => {});
+  }
   // C1.3 (E7): write-once first complete score (ON CONFLICT DO NOTHING)
   if (ctx.store.putFirstScore) {
     const fsRec = firstScoreFromReport(report, Math.floor(nowMs / 1000));
@@ -170,8 +202,11 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     const ok = (!ctx.dbConfigured || db) && !stale;
     const f = ctx.freshness();
     const w24 = ctx.watch24Status ? ctx.watch24Status() : null;
+    const degraded = Boolean(w24?.degraded);
     return json({
       ok,
+      degraded,
+      ...(degraded && w24?.degradedReason ? { degradedReason: w24.degradedReason } : {}),
       db,
       ai: ctx.ai.configured,
       head: f?.head ?? null,
@@ -352,11 +387,19 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     const watcherFirstBlock = w24?.firstBlock ?? watcherFirstBlockState ?? null;
 
     let stoppedGap: { fromBlock: number; toBlock: number; reason: string } | null = null;
+    let stoppedData: { reason: string; field: string | null; code: string; stoppedAt: number } | null =
+      ctx.watch24StoppedToken ? ctx.watch24StoppedToken(addr) : null;
     if (watchedRow?.stateJson) {
       try {
-        const parsed = JSON.parse(watchedRow.stateJson) as { gapStopped?: { fromBlock: number; toBlock: number; reason: string } | null };
+        const parsed = JSON.parse(watchedRow.stateJson) as {
+          gapStopped?: { fromBlock: number; toBlock: number; reason: string } | null;
+          dataStopped?: { reason: string; field: string | null; code: string; stoppedAt: number } | null;
+        };
         if (parsed?.gapStopped && typeof parsed.gapStopped.fromBlock === 'number' && typeof parsed.gapStopped.toBlock === 'number') {
           stoppedGap = parsed.gapStopped;
+        }
+        if (!stoppedData && parsed?.dataStopped && typeof parsed.dataStopped.reason === 'string') {
+          stoppedData = parsed.dataStopped;
         }
       } catch { /* ignore malformed stateJson */ }
     }
@@ -392,7 +435,10 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     // A brand-new launchpad token (<= 2 min old and block >= watch24_first_block) gets 'starting'; everything else gets 'not_watched_from_launch'.
     let watchedFromLaunch = false;
     let status: TokenTimelineStatus = 'not_watched_from_launch';
-    if (watchedRow) {
+    if (stoppedData) {
+      watchedFromLaunch = watchedRow ? watchedRow.watchedFromLaunch : true;
+      status = 'ended';
+    } else if (watchedRow) {
       watchedFromLaunch = watchedRow.watchedFromLaunch;
       if (!watchedFromLaunch) {
         status = 'not_watched_from_launch';
@@ -435,15 +481,243 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       watcherLagSec: w24 ? w24.lagSec : null,
       gaps,
       ...(stoppedGap ? { stoppedGap } : {}),
+      ...(stoppedData ? { stoppedData } : {}),
       events,
       total,
     } satisfies TokenEventsResponse, 200, { 'cache-control': 'no-store' });
   }
 
   if (method === 'GET' && path === '/v1/launches') {
-    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') ?? 20) || 20));
-    const launches = ctx.cache.launches(limit).map((l) => launchView(l, ctx.cache.last(l.token)));
-    return json({ launches, freshness: ctx.freshness() }, 200, { 'cache-control': 'public, max-age=2' });
+    const rawLimit = url.searchParams.get('limit');
+    const limit = Math.max(1, Math.min(100, Number(rawLimit ?? 20) || 20));
+    const { filters, ignored } = parseRadarFilters(url.searchParams, true);
+    const rawBefore = url.searchParams.get('before');
+    let before = null;
+    if (rawBefore !== null && rawBefore.trim() !== '') {
+      before = parseRadarCursor(rawBefore);
+      if (!before) ignored.push(`before=${rawBefore}`);
+    }
+    const nowSec = Math.floor(now() / 1000);
+
+    if (ctx.store.queryRadarLaunches) {
+      try {
+        const dbRes = await ctx.store.queryRadarLaunches({ filters, limit, before, nowSec });
+        if (dbRes.total24h > 0 || before !== null) {
+          const launches = dbRes.items.map((it) => {
+            if (!it.scanned) {
+              const rep = ctx.cache.last(it.token);
+              if (rep && isReportComplete(rep) && (rep.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION) {
+                return { ...it, ...extractReportRadarMetrics(rep) };
+              }
+            }
+            return it;
+          });
+          const body: RadarQueryResponse = {
+            launches,
+            freshness: ctx.freshness(),
+            nextCursor: dbRes.nextCursor ? formatRadarCursor(dbRes.nextCursor) : null,
+            totalMatching: dbRes.totalMatching,
+            hiddenFarmsCount: dbRes.hiddenFarmsCount,
+            missingDataCount: dbRes.missingDataCount,
+            ignoredFilters: ignored,
+          };
+          return json(body, 200, { 'cache-control': 'public, max-age=2' });
+        }
+      } catch {
+        return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+      }
+    }
+
+    // Fallback when store has no radar_launches rows yet (e.g. cold startup or cache-only unit tests)
+    const all = ctx.cache.launches(300).map((l) => launchView(l, ctx.cache.last(l.token)));
+    let hiddenFarmsCount = 0;
+    let missingDataCount = 0;
+    const matching: RadarLaunchItem[] = [];
+    for (const row of all) {
+      const lpOk = filters.launchpad === null || row.launchpad === filters.launchpad;
+      const ageOk = filters.minAgeMin === null || nowSec - row.timestamp >= filters.minAgeMin * 60;
+      if (lpOk && ageOk && row.launchFarm) hiddenFarmsCount++;
+      const ev = evaluateRadarFilter(row, filters, nowSec);
+      if (ev.match) matching.push(row);
+      else if (ev.missingData) missingDataCount++;
+    }
+    matching.sort((a, b) => b.block - a.block || (b.token > a.token ? 1 : b.token < a.token ? -1 : 0));
+    const afterCursor = before
+      ? matching.filter((r) => r.block < before!.block || (r.block === before!.block && r.token < before!.token))
+      : matching;
+    const hasMore = afterCursor.length > limit;
+    const page = afterCursor.slice(0, limit);
+    const last = page.length > 0 ? page[page.length - 1] : null;
+    const body: RadarQueryResponse = {
+      launches: page,
+      freshness: ctx.freshness(),
+      nextCursor: hasMore && last ? formatRadarCursor({ block: last.block, token: last.token }) : null,
+      totalMatching: matching.length,
+      hiddenFarmsCount,
+      missingDataCount,
+      ignoredFilters: ignored,
+    };
+    return json(body, 200, { 'cache-control': 'public, max-age=2' });
+  }
+
+  // Stage 2 C3.3: First 70 buyers from the launch pool (on-demand, visitor RPC priority, 60 s balance cache, single in-flight per token)
+  const mBuyers = method === 'GET' ? /^\/v1\/buyers\/([^/]+)$/.exec(path) : null;
+  if (mBuyers) {
+    let raw: string;
+    try { raw = decodeURIComponent(mBuyers[1]); } catch { return json({ error: 'invalid_address' }, 400); }
+    if (!isAddress(raw)) return json({ error: 'invalid_address' }, 400);
+    const addr = normalise(raw);
+
+    if (isOwnToken(addr, ctx.config)) {
+      return json({
+        ownToken: true,
+        token: addr,
+        symbol: null,
+        launchpad: null,
+        createdBlock: null,
+        createdAtTs: null,
+        launchSupply: null,
+        readStatus: 'no_pool',
+        complete: false,
+        windowEndBlock: null,
+        windowEndTs: null,
+        balancesBlock: null,
+        balancesBlockTs: null,
+        summary: summarizeFirstBuyers([]),
+        buyers: [],
+      } satisfies FirstBuyersResponse & { ownToken: true });
+    }
+
+    const nowMs = now();
+    const cached = buyersMemCache.get(addr);
+    if (cached && nowMs - cached.at < BUYERS_CACHE_TTL_MS) {
+      const balancesAgeSec = Math.max(0, Math.floor((nowMs - cached.at) / 1000));
+      return json({ ...cached.data, cached: true, balancesAgeSec }, 200, { 'cache-control': 'private, max-age=15' });
+    }
+
+    const minute = Math.floor(nowMs / 60_000);
+    try {
+      if ((await ctx.store.hit('buyers:' + ctx.clientIp(req), minute)) > BUYERS_PER_MINUTE) {
+        return json({ error: 'rate_limited' }, 429, retryAfterHeader(nowMs));
+      }
+    } catch {
+      return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
+
+    let p = buyersInFlight.get(addr);
+    if (!p) {
+      const readFn = ctx.readFirstBuyers ?? ((t: TokenInfo) => readFirstBuyers(t));
+      const refreshFn = ctx.refreshFirstBuyers ?? ((stored: FirstBuyersResponse, t: TokenInfo) => refreshFirstBuyerStatuses(stored, t));
+      const resolveTokenMeta = async (): Promise<TokenInfo> => {
+        const cachedRep = ctx.cache.last(addr);
+        if (cachedRep?.token?.poolId && cachedRep.token.poolManager && cachedRep.token.createdBlock !== null) {
+          return cachedRep.token;
+        }
+        const snap = ctx.store.getReportSnapshot
+          ? await ctx.store.getReportSnapshot(addr, CURRENT_SCORE_VERSION).catch(() => null)
+          : null;
+        if (snap?.token?.poolId && snap.token.poolManager && snap.token.createdBlock !== null) {
+          return snap.token;
+        }
+        const watchedRow = ctx.store.getWatchedToken
+          ? await ctx.store.getWatchedToken(addr).catch(() => null)
+          : null;
+        if (watchedRow && watchedRow.createdBlock > 0 && watchedRow.stateJson) {
+          try {
+            const st = JSON.parse(watchedRow.stateJson) as {
+              supply?: string;
+              decimals?: number;
+              pools?: Array<{ poolId?: string; poolManager?: string; currency0?: string; currency1?: string; isPrimary?: boolean }>;
+            };
+            const primary = st.pools?.find((x) => x.isPrimary) ?? st.pools?.[0];
+            if (primary?.poolId && primary?.poolManager) {
+              return {
+                address: addr,
+                name: watchedRow.symbol || short(addr),
+                symbol: watchedRow.symbol || short(addr),
+                launchpad: watchedRow.launchpad ?? null,
+                createdBlock: watchedRow.createdBlock,
+                createdAtTs: watchedRow.createdAt || null,
+                creator: watchedRow.creator ?? null,
+                poolId: primary.poolId,
+                poolManager: primary.poolManager,
+                currency0: primary.currency0 ?? null,
+                currency1: primary.currency1 ?? null,
+                decimals: typeof st.decimals === 'number' ? st.decimals : 18,
+                supply: st.supply ?? null,
+              };
+            }
+          } catch { /* fall through to resolver */ }
+        }
+        if (ctx.resolveTokenForBuyers) {
+          return ctx.resolveTokenForBuyers(addr);
+        }
+        const [launch, symHex, supHex] = await runWithRpcPriority('user', () =>
+          Promise.all([
+            findLaunch(addr).catch(() => null),
+            ethCall(addr, '0x95d89b41').catch(() => ''),
+            ethCall(addr, '0x18160ddd').catch(() => ''),
+          ]),
+        );
+        const sym = symHex ? decodeString(symHex) || short(addr) : short(addr);
+        let sup: string | null = null;
+        try { if (supHex && supHex !== '0x') sup = BigInt(supHex).toString(); } catch { sup = null; }
+        return {
+          address: addr,
+          name: sym,
+          symbol: sym,
+          launchpad: launch?.launchpad ?? null,
+          createdBlock: launch?.createdBlock ?? null,
+          createdAtTs: launch?.createdAtTs ?? null,
+          creator: launch?.creator ?? null,
+          hook: launch?.hook ?? null,
+          poolId: launch?.pool ?? null,
+          poolManager: launch?.poolManager ?? null,
+          currency0: launch?.currency0 ?? null,
+          currency1: launch?.currency1 ?? null,
+          otherPools: launch?.otherPools ?? [],
+          supply: sup,
+        };
+      };
+
+      p = (async (): Promise<FirstBuyersResponse> => {
+        const stored = ctx.store.getFirstBuyers ? await ctx.store.getFirstBuyers(addr).catch(() => null) : null;
+        const tokenMeta = await resolveTokenMeta();
+        if (stored && stored.complete) {
+          const refreshed = await refreshFn(stored, tokenMeta);
+          if (ctx.store.putFirstBuyers) {
+            void ctx.store.putFirstBuyers(refreshed, Math.floor(now() / 1000)).catch(() => {});
+          }
+          return refreshed;
+        }
+        const freshData = await readFn(tokenMeta);
+        if (ctx.store.putFirstBuyers && (freshData.complete || (freshData.readStatus === 'young' && freshData.buyers.length > 0))) {
+          void ctx.store.putFirstBuyers(freshData, Math.floor(now() / 1000)).catch(() => {});
+        }
+        return freshData;
+      })().finally(() => {
+        if (buyersInFlight.get(addr) === p) buyersInFlight.delete(addr);
+      });
+      buyersInFlight.set(addr, p);
+    }
+
+    try {
+      const result = await p;
+      if (result.readStatus === 'not_read') {
+        return json({ error: 'unavailable', ...result }, 503, { 'cache-control': 'no-store' });
+      }
+      const doneMs = now();
+      if (result.readStatus !== 'partial' && result.readStatus !== 'no_pool') {
+        if (buyersMemCache.size >= BUYERS_CACHE_MAX) {
+          const oldest = buyersMemCache.keys().next().value;
+          if (oldest !== undefined) buyersMemCache.delete(oldest);
+        }
+        buyersMemCache.set(addr, { data: result, at: doneMs });
+      }
+      return json({ ...result, cached: false, balancesAgeSec: 0 }, 200, { 'cache-control': 'private, max-age=15' });
+    } catch {
+      return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
   }
 
   const m = method === 'GET' ? /^\/v1\/scan\/([^/]+)$/.exec(path) : null;

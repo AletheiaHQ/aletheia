@@ -16,6 +16,7 @@ import { saveCard } from '../card/renderCard';
 import { copyText } from '../components/copy';
 import { TokenFacts } from '../components/TokenFacts';
 import { TokenTimeline } from '../components/TokenTimeline';
+import { FirstBuyers } from '../components/FirstBuyers';
 import { useWatchlist, useCreatorWatchlist } from '../watch/watchlist';
 import { useSession } from '../wallet/session';
 import { tierLimits } from '../wallet/tier';
@@ -457,6 +458,7 @@ export default function ScanPage() {
           </div>
         </div>
         <TokenTimeline address={t.address} createdAtTs={t.createdAtTs ?? null} />
+        <FirstBuyers address={t.address} />
         <div className="evidence">
           {report.checks.map((c) => (
             <div key={c.id} className="card ev" style={{ ['--c' as string]: COLOR[c.level] }}>

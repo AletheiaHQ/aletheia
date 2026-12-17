@@ -8,6 +8,7 @@ import type { DexPair } from '../../chain/dex';
 import type { OnChainMarket } from '../../chain/poolState';
 import { floatToWei } from '../../chain/quote';
 import { readSecondaryPools, V4_POSITION_MANAGER, type SecondaryPoolHolding } from '../otherPools';
+import { computeSniperAndBundleFromLogs, type SniperBundleStats } from '../firstBuyers';
 
 const BURN_SET = new Set(BURN_ADDRESSES.map((a) => a.toLowerCase()));
 const MIN_TRUNCATED_SAMPLE = 100;
@@ -34,7 +35,7 @@ export function launchPoolExclusions(token: TokenInfo): string[] {
   return [...out];
 }
 
-export interface Transfer { from: string; to: string; value: bigint; block: number }
+export interface Transfer { from: string; to: string; value: bigint; block: number; txHash?: string; logIndex?: number }
 export interface MarketContext {
   volume24hUsd?: number | null;
   liquidityUsd?: number | null;
@@ -57,6 +58,8 @@ export interface HoldersResult extends CheckResult {
   roundTripWallets?: number;
   /** total transfer count observed */
   transferCount?: number;
+  /** C3.5: First-10-block sniper & same-tx bundle facts (informational only in C3; does not alter level/score). */
+  sniperStats?: SniperBundleStats;
 }
 
 /** Counts wallets that received tokens and sent them back out within maxBlocks (~5 min). */
@@ -107,6 +110,8 @@ export function scoreHolders(input: {
   /** G1: true when truncated early/recent sampling was cut short (empty early after retry or <100 wallets due to deadline). */
   samplingIncomplete?: boolean;
   samplingNotes?: string[];
+  /** C3.5: First-10-block sniper & same-tx bundle facts to append as factual Holders evidence (no level/score change). */
+  sniperStats?: SniperBundleStats | null;
 }): HoldersResult {
   const ex = new Set(input.exclude.map((a) => a.toLowerCase()));
   const secondaryPms = new Set([
@@ -125,19 +130,36 @@ export function scoreHolders(input: {
   const provenFirstBlockHigh = firstBlock.size > HOLDERS.maxFirstBlockBuyers;
   const anyIncomplete = Boolean(input.secondaryIncomplete || input.launchBlockFailed || input.samplingIncomplete);
 
+  const firstBlockLabel = (n: number) =>
+    `${n} ${n === 1 ? 'wallet' : 'wallets'} received tokens in the launch block`;
+
+  const sniperEvidenceLines = (): string[] => {
+    const s = input.sniperStats;
+    if (!s) return [];
+    const out: string[] = [];
+    if (s.sniperBuyers > 0 && s.sniperPct > 0) {
+      out.push(`Snipers (first 10 blocks): ${s.sniperBuyers} ${s.sniperBuyers === 1 ? 'buyer' : 'buyers'} took ${s.sniperPct}% of supply.`);
+    }
+    if (s.bundleTxs > 0 && s.bundlePct > 0) {
+      out.push(`Bundled buys (3+ buyers in one tx): ${s.bundleBuyers} buyers took ${s.bundlePct}% of supply across ${s.bundleTxs} ${s.bundleTxs === 1 ? 'transaction' : 'transactions'}.`);
+    }
+    return out;
+  };
+
   const unreadableResult = (fallbackValue: string, extraEv: string[] = []): HoldersResult => {
     // G1.4: An incomplete Holders result keeps a HIGH it has already proven (e.g. >20 first-block buyers)
     if (provenFirstBlockHigh) {
       return {
         id: 'holders',
         level: 'high',
-        value: `${firstBlock.size} buyers in the first block`,
-        evidence: [`${firstBlock.size} buyers in the first block`, ...extraEv],
+        value: firstBlockLabel(firstBlock.size),
+        evidence: [firstBlockLabel(firstBlock.size), ...sniperEvidenceLines(), ...extraEv],
         firstBlockBuyers: [...firstBlock],
+        ...(input.sniperStats ? { sniperStats: input.sniperStats } : {}),
         incomplete: true,
       };
     }
-    return { id: 'holders', level: 'unknown', value: fallbackValue, evidence: extraEv, incomplete: true };
+    return { id: 'holders', level: 'unknown', value: fallbackValue, evidence: [...sniperEvidenceLines(), ...extraEv], incomplete: true };
   };
 
   if (input.truncated && !input.balances) return unreadableResult('too many transfers to read in time');
@@ -253,7 +275,7 @@ export function scoreHolders(input: {
     const headline = vol !== null && liq !== null && liq > 0
       ? `Volume ${usd(vol)} on ${usd(liq)} liquidity · holders outside the pool own ${nonPoolPct}% · volume looks circular.`
       : `Holders outside the pool own ${nonPoolPct}% across ${txCount.toLocaleString('en-US')} transfers · volume looks circular.`;
-    const evidence = [headline, ...secondaryEvidence];
+    const evidence = [headline, ...sniperEvidenceLines(), ...secondaryEvidence];
     if (roundTrips > 0) evidence.push(`${roundTrips} wallets bought and sold back within minutes.`);
     evidence.push(`${holders.length} ${holders.length === 1 ? 'wallet holds' : 'wallets hold'} the token outside the pool.`);
     return {
@@ -269,6 +291,7 @@ export function scoreHolders(input: {
       organicVolume: false,
       roundTripWallets: roundTrips,
       transferCount: txCount,
+      ...(input.sniperStats ? { sniperStats: input.sniperStats } : {}),
       ...(anyIncomplete ? { incomplete: true } : {}),
     };
   }
@@ -282,8 +305,8 @@ export function scoreHolders(input: {
       return {
         id: 'holders',
         level: 'high',
-        value: `${firstBlock.size} buyers in the first block`,
-        evidence: [`${firstBlock.size} buyers in the first block`, ...secondaryEvidence],
+        value: firstBlockLabel(firstBlock.size),
+        evidence: [firstBlockLabel(firstBlock.size), ...sniperEvidenceLines(), ...secondaryEvidence],
         holders,
         firstBlockBuyers: [...firstBlock],
         fromCreator: [...fromCreator],
@@ -292,6 +315,7 @@ export function scoreHolders(input: {
         organicVolume: true,
         roundTripWallets: roundTrips,
         transferCount: txCount,
+        ...(input.sniperStats ? { sniperStats: input.sniperStats } : {}),
         ...(anyIncomplete ? { incomplete: true } : {}),
       };
     }
@@ -299,7 +323,7 @@ export function scoreHolders(input: {
       id: 'holders',
       level: 'unknown',
       value: 'too early: 0 holders',
-      evidence: ['Every token sits in the pool or burn addresses; no wallet holds any yet.', ...secondaryEvidence],
+      evidence: ['Every token sits in the pool or burn addresses; no wallet holds any yet.', ...sniperEvidenceLines(), ...secondaryEvidence],
       holders,
       firstBlockBuyers: [...firstBlock],
       fromCreator: [...fromCreator],
@@ -308,6 +332,7 @@ export function scoreHolders(input: {
       organicVolume: true,
       roundTripWallets: roundTrips,
       transferCount: txCount,
+      ...(input.sniperStats ? { sniperStats: input.sniperStats } : {}),
       ...(anyIncomplete ? { incomplete: true } : {}),
     };
   }
@@ -318,7 +343,8 @@ export function scoreHolders(input: {
       : `${holders.length} ${holders.length === 1 ? 'wallet holds' : 'wallets hold'} the token.`,
     ...secondaryEvidence];
   if (burn >= 0.01) evidence.push(`${Math.round(burn * 100)}% of the supply sits in burn addresses.`);
-  if (firstBlock.size) evidence.push(`${firstBlock.size} buyers in the first block`);
+  if (firstBlock.size) evidence.push(firstBlockLabel(firstBlock.size));
+  evidence.push(...sniperEvidenceLines());
   if (fromCreator.size) evidence.push(`${fromCreator.size} wallets received tokens straight from the creator`);
   if (roundTrips >= HOLDERS.roundTripMinWallets) evidence.push(`${roundTrips} wallets bought and sold back within minutes.`);
   // the creator still sitting on a big share can sell it into the pool at any time
@@ -358,17 +384,23 @@ export function scoreHolders(input: {
     organicVolume: true,
     roundTripWallets: roundTrips,
     transferCount: txCount,
+    ...(input.sniperStats ? { sniperStats: input.sniperStats } : {}),
     ...(anyIncomplete ? { incomplete: true } : {}),
   };
 }
 
-const toTransfers = (logs: { topics: string[]; data: string; blockNumber: string }[]): Transfer[] => logs.filter((l) => l.topics.length === 3).map((l) => ({
-  from: fromWord(l.topics[1]), to: fromWord(l.topics[2]), value: BigInt(l.data === '0x' ? 0 : l.data), block: parseInt(l.blockNumber, 16),
+const toTransfers = (logs: { topics: string[]; data: string; blockNumber: string; transactionHash?: string; logIndex?: string }[]): Transfer[] => logs.filter((l) => l.topics.length === 3).map((l) => ({
+  from: fromWord(l.topics[1]),
+  to: fromWord(l.topics[2]),
+  value: BigInt(l.data === '0x' ? 0 : l.data),
+  block: parseInt(l.blockNumber, 16),
+  ...(l.transactionHash ? { txHash: l.transactionHash.toLowerCase() } : {}),
+  ...(l.logIndex ? { logIndex: parseInt(l.logIndex, 16) } : {}),
 }));
 
-export async function readTransfers(token: string, fromBlock: number, maxLogs = HOLDERS.exactLogs, deadline?: Deadline): Promise<{ transfers: Transfer[]; truncated: boolean; timedOut: boolean }> {
+export async function readTransfers(token: string, fromBlock: number, maxLogs = HOLDERS.exactLogs, deadline?: Deadline): Promise<{ transfers: Transfer[]; rawLogs: RpcLog[]; truncated: boolean; timedOut: boolean }> {
   const { logs, truncated, timedOut } = await getLogs({ address: token, topics: [TRANSFER_TOPIC], fromBlock, toBlock: 'latest' }, { maxLogs, chunk: 500_000, deadline });
-  return { transfers: toTransfers(logs), truncated, timedOut };
+  return { transfers: toTransfers(logs), rawLogs: logs, truncated, timedOut };
 }
 
 export async function runHolders(
@@ -376,6 +408,8 @@ export async function runHolders(
   opts: {
     pairs?: Promise<DexPair[]>;
     onChainMarket?: Promise<OnChainMarket | null>;
+    /** C3.5: First-10-block Swap logs + launch supply already read by readFirstBlockBuy (0 extra RPC). */
+    earlySwaps?: Promise<{ swaps: RpcLog[]; launchSupply: bigint | null } | null>;
     /** G2: fired as soon as early or recent transfers yield candidate recipients (newest first, without waiting for pool reads). */
     onCandidates?: (candidates: string[]) => void;
     deadlineMs?: number;
@@ -418,7 +452,7 @@ export async function runHolders(
     const sleep = (ms: number) => new Promise<null>((r) => setTimeout(() => r(null), Math.max(0, ms)));
 
     // G1.1: Dedicated launch-block Transfer read (fromBlock === toBlock === createdBlock), independent of early deadline
-    const launchBlockP: Promise<{ transfers: Transfer[]; failed: boolean }> =
+    const launchBlockP: Promise<{ transfers: Transfer[]; rawLogs: RpcLog[]; failed: boolean }> =
       token.createdBlock !== null && token.createdBlock !== undefined
         ? rpc<RpcLog[]>('eth_getLogs', [{
             address: token.address,
@@ -426,9 +460,9 @@ export async function runHolders(
             fromBlock: '0x' + token.createdBlock.toString(16),
             toBlock: '0x' + token.createdBlock.toString(16),
           }])
-            .then((logs) => ({ transfers: toTransfers(logs), failed: false }))
-            .catch(() => ({ transfers: [] as Transfer[], failed: true }))
-        : Promise.resolve({ transfers: [] as Transfer[], failed: false });
+            .then((logs) => ({ transfers: toTransfers(logs), rawLogs: logs, failed: false }))
+            .catch(() => ({ transfers: [] as Transfer[], rawLogs: [] as RpcLog[], failed: true }))
+        : Promise.resolve({ transfers: [] as Transfer[], rawLogs: [] as RpcLog[], failed: false });
 
     // the full history if it is short; a busy token stops at exactLogs or at the deadline, whichever comes first
     let earlyDone = false, earlyDeadline = t0 + Math.round(3_000 * budgetScale);
@@ -439,7 +473,7 @@ export async function runHolders(
         if (!res.truncated) emitCandidatesFrom(res.transfers);
         return { ...res, failed: false };
       })
-      .catch(() => ({ transfers: [] as Transfer[], truncated: true, timedOut: true, failed: true }))
+      .catch(() => ({ transfers: [] as Transfer[], rawLogs: [] as RpcLog[], truncated: true, timedOut: true, failed: true }))
       .finally(() => { earlyDone = true; });
     const supplyP = ethCall(token.address, '0x18160ddd');
     supplyP.catch(() => {});
@@ -506,6 +540,7 @@ export async function runHolders(
     // Await early & launchBlock before waiting on secondary so G2 candidates & G1.2 retry never stall on secondary pools
     const [earlyInit, launchBlockRes] = await Promise.all([early, launchBlockP]);
     let transfers = earlyInit.transfers;
+    let earlyRawLogs = earlyInit.rawLogs;
     const truncated = earlyInit.truncated;
     let earlyTimedOut = earlyInit.timedOut;
     let earlyFailed = earlyInit.failed;
@@ -522,6 +557,7 @@ export async function runHolders(
           const retryTs = toTransfers(retryRes.logs);
           if (retryTs.length > 0) {
             transfers = retryTs;
+            earlyRawLogs = retryRes.logs;
             earlyTimedOut = retryRes.timedOut;
             earlyFailed = false;
           } else {
@@ -545,9 +581,38 @@ export async function runHolders(
     emitCandidatesFrom(launchBlockRes.transfers);
     finishCandidates();
 
+    const earlySwapsP = opts.earlySwaps ? opts.earlySwaps.catch(() => null) : Promise.resolve(null);
+    const resolveSniperStats = (earlySwapsRes: { swaps: RpcLog[]; launchSupply: bigint | null } | null, fallbackSupply: bigint): SniperBundleStats | null => {
+      if (!earlySwapsRes || !earlySwapsRes.swaps.length || !token.poolManager || token.createdBlock === null || token.createdBlock === undefined) {
+        return null;
+      }
+      const sup = earlySwapsRes.launchSupply && earlySwapsRes.launchSupply > 0n ? earlySwapsRes.launchSupply : fallbackSupply;
+      if (sup <= 0n) return null;
+      const tokenIs1 = token.currency0?.toLowerCase() === token.address.toLowerCase() ? false : true;
+      const seenKey = new Set<string>();
+      const early10Logs: RpcLog[] = [];
+      for (const l of [...launchBlockRes.rawLogs, ...earlyRawLogs]) {
+        const b = parseInt(l.blockNumber, 16);
+        if (b < token.createdBlock || b > token.createdBlock + 10) continue;
+        const k = `${l.transactionHash.toLowerCase()}:${l.logIndex}`;
+        if (seenKey.has(k)) continue;
+        seenKey.add(k);
+        early10Logs.push(l);
+      }
+      return computeSniperAndBundleFromLogs({
+        swaps: earlySwapsRes.swaps,
+        transfers: early10Logs,
+        createdBlock: token.createdBlock,
+        poolManager: token.poolManager,
+        tokenIs1,
+        launchSupply: sup,
+        extraExcluded: new Set(exclude.map((a) => a.toLowerCase())),
+      });
+    };
+
     if (!truncated && !earlyFailed) {
       recentP.catch(() => {});
-      const [supplyHex, market, secondary] = await Promise.all([supplyP, marketP, secondaryP]);
+      const [supplyHex, market, secondary, earlySwapsRes] = await Promise.all([supplyP, marketP, secondaryP, earlySwapsP]);
       const supply = BigInt(supplyHex);
       return scoreHolders({
         createdBlock: token.createdBlock ?? -1,
@@ -561,6 +626,7 @@ export async function runHolders(
         secondaryNotes: secondary.notes,
         launchBlockTransfers: token.createdBlock !== null && token.createdBlock !== undefined ? launchBlockRes.transfers : undefined,
         launchBlockFailed: launchBlockRes.failed,
+        sniperStats: resolveSniperStats(earlySwapsRes, supply),
         transfers,
         truncated: false,
         totalTransfers: transfers.length,
@@ -605,7 +671,7 @@ export async function runHolders(
       : Promise.resolve(new Map<string, bigint>());
     balancesP.catch(() => {});
 
-    const [supplyHex, market, secondary, balances] = await Promise.all([supplyP, marketP, secondaryP, balancesP]);
+    const [supplyHex, market, secondary, balances, earlySwapsRes] = await Promise.all([supplyP, marketP, secondaryP, balancesP, earlySwapsP]);
 
     // Fetch balanceOf for any secondary pool LP owner not already in `balances` (typically 0-2 wallets)
     const missingOwners = [...new Set(
@@ -631,6 +697,7 @@ export async function runHolders(
       secondaryNotes: secondary.notes,
       launchBlockTransfers: token.createdBlock !== null && token.createdBlock !== undefined ? launchBlockRes.transfers : undefined,
       launchBlockFailed: launchBlockRes.failed,
+      sniperStats: resolveSniperStats(earlySwapsRes, supply),
     };
 
     // F2 + G1.4: history was cut off and no wallet could be sampled from transfers

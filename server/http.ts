@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { ScanReport, Tier, TokenEvent, TokenInfo } from '../src/lib/types';
+import type { FirstBuyersResponse, ScanReport, Tier, TokenEvent, TokenInfo } from '../src/lib/types';
 import type { SingleSellQuoteResult } from '../src/chain/quote';
 import type { AiClient } from './ai';
 import type { ReportCache } from './engine/cache';
@@ -52,11 +52,14 @@ export interface UnifiedServerDeps {
   scan: (address: string, opts?: { fresh?: boolean }) => Promise<ScanReport | null>;
   refreshExit?: (address: string, current: ScanReport) => Promise<ScanReport>;
   quoteSell?: (token: TokenInfo, usdIn: number) => Promise<SingleSellQuoteResult>;
+  readFirstBuyers?: (token: TokenInfo) => Promise<FirstBuyersResponse>;
+  refreshFirstBuyers?: (stored: FirstBuyersResponse, token: TokenInfo) => Promise<FirstBuyersResponse>;
   onReportUpdated?: (address: string, report: ScanReport) => void;
   freshness: () => Freshness | null;
   lastTickAgeSec?: () => number | null;
   rpcLatencyMs?: () => number | null;
   watch24Status?: () => Watch24Status | null;
+  watch24StoppedToken?: (address: string) => { reason: string; field: string | null; code: string; stoppedAt: number } | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   now?: () => number;
@@ -311,6 +314,8 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         scan: deps.scan,
         refreshExit: deps.refreshExit,
         quoteSell: deps.quoteSell,
+        readFirstBuyers: deps.readFirstBuyers,
+        refreshFirstBuyers: deps.refreshFirstBuyers,
         onReportUpdated: (a, r) => {
           deps.onReportUpdated?.(a, r);
           broadcast({ type: 'scan', address: a.toLowerCase(), report: r, score: r.score, band: r.band, forcedHigh: r.forcedHigh ?? null, forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []) });
@@ -319,6 +324,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         lastTickAgeSec: deps.lastTickAgeSec,
         rpcLatencyMs: deps.rpcLatencyMs,
         watch24Status: deps.watch24Status,
+        watch24StoppedToken: deps.watch24StoppedToken,
         queueInfo: deps.queueInfo,
         tierOf: deps.tierOf,
         htmlTemplate,
