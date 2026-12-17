@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rpcConfig, rpcStats, rpcLatencyMs, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
-import { scanToken, refreshExitOnReport, decodeString } from '../src/scan/scanToken';
+import { scanToken, SERVER_SCAN_TIMEOUT_MS, retryIncompleteChecks, refreshExitOnReport, decodeString } from '../src/scan/scanToken';
 import { CURRENT_SCORE_VERSION } from '../src/scan/config';
 import { short, pad32, isAddress } from '../src/lib/address';
 import { tierFromBalance } from '../src/wallet/tier';
@@ -16,6 +16,7 @@ import { createMemoryStore } from './db/memoryStore';
 import { createPgStore } from './db/pgStore';
 import { createAiClient } from './ai';
 import { createReportCache, createScanQueue, isReportComplete } from './engine/cache';
+import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
 import { bucketLaunches, bucketCreatorHours, groupCreatorsByDay, createCreatorFarmTracker, createPulseWriter, FARM_THRESHOLD_24H } from './pulse';
 import { createUnifiedServer } from './http';
@@ -45,6 +46,7 @@ async function main() {
   rpcConfig.url = config.rpcUrl;
   rpcConfig.callUrl = config.rpcCallUrl;
   rpcConfig.maxInFlight = config.rpcCallUrl ? 8 : 5;
+  rpcConfig.slotWaitMs = 20_000;
 
   const dbConfigured = config.databaseUrl.length > 0;
   let store: AppStore;
@@ -79,14 +81,16 @@ async function main() {
     const hit = tierCache.get(k);
     if (hit && Date.now() - hit.at < 5 * 60_000) return hit.tier;
     try {
-      if (tokenDecimals === null) {
-        tokenDecimals = Number(BigInt(await ethCall(config.tokenAddress, '0x313ce567')));
-      }
-      const bal = BigInt(await ethCall(config.tokenAddress, '0x70a08231' + pad32(k).slice(2)));
-      const tier = tierFromBalance(bal, tokenDecimals, config.tierThresholds);
-      if (tierCache.size > 10_000) tierCache.clear();
-      tierCache.set(k, { tier, at: Date.now() });
-      return tier;
+      return await runWithRpcPriority('user', async () => {
+        if (tokenDecimals === null) {
+          tokenDecimals = Number(BigInt(await ethCall(config.tokenAddress, '0x313ce567')));
+        }
+        const bal = BigInt(await ethCall(config.tokenAddress, '0x70a08231' + pad32(k).slice(2)));
+        const tier = tierFromBalance(bal, tokenDecimals, config.tierThresholds);
+        if (tierCache.size > 10_000) tierCache.clear();
+        tierCache.set(k, { tier, at: Date.now() });
+        return tier;
+      });
     } catch {
       return 'scout';
     }
@@ -95,9 +99,54 @@ async function main() {
   let srv!: ReturnType<typeof createUnifiedServer>;
   let watcher: ReturnType<typeof startWatcher> | null = null;
 
-  const queue = createScanQueue(async (a, lane) => {
+  // H1: Deduplicated single-concurrency background retry for incomplete checks only (never counts against visitor scan limit)
+  const partialRetryPending = new Set<string>();
+  let partialRetryChain: Promise<void> = Promise.resolve();
+  function schedulePartialRetry(address: string, partialReport: ScanReport) {
+    const k = address.toLowerCase();
+    if (partialRetryPending.has(k)) return;
+    partialRetryPending.add(k);
+    setTimeout(() => {
+      partialRetryChain = partialRetryChain
+        .then(async () => {
+          // Wait briefly if visitor scans are currently active so background retries never starve visitor traffic
+          for (let waited = 0; waited < 6 && (queue.waiting.user > 0 || queue.waiting.running > 0); waited++) {
+            await new Promise<void>((res) => setTimeout(res, 5_000).unref());
+          }
+          if (cache.get(k)) return; // complete report already cached meanwhile
+          const rt0 = Date.now();
+          try {
+            const fixed = trimReport(
+              await runWithRpcPriority('auto', () =>
+                retryIncompleteChecks(partialReport, { timeoutMs: SERVER_SCAN_TIMEOUT_MS }),
+              ),
+            );
+            const complete = isReportComplete(fixed);
+            if (complete && fixed.token) {
+              cache.put(k, fixed);
+              if (!isOwnToken(fixed.token.address, config) && store.putReportSnapshot) {
+                void Promise.resolve(
+                  store.putReportSnapshot(k, fixed.scoreVersion ?? CURRENT_SCORE_VERSION, fixed, Date.now()),
+                ).catch(() => {});
+              }
+              srv.scanned(k, fixed);
+            }
+            log('partial_retry', { token: k, ms: Date.now() - rt0, score: fixed.score, complete });
+          } catch (e) {
+            log('partial_retry_error', { token: k, error: String((e as Error)?.message ?? e).slice(0, 160) });
+          }
+        })
+        .finally(() => {
+          partialRetryPending.delete(k);
+        });
+    }, 10_000).unref();
+  }
+
+  const queue = createScanQueue(async (a, lane, prioBox) => {
     const t0 = Date.now();
-    const r = trimReport(await scanToken(a));
+    const r = trimReport(
+      await runWithRpcPriority(prioBox, () => scanToken(a, { timeoutMs: SERVER_SCAN_TIMEOUT_MS })),
+    );
     cache.put(a, r);
     const complete = isReportComplete(r);
     if (complete && r.token) {
@@ -115,10 +164,10 @@ async function main() {
         }).catch(() => {});
       }
     } else if (!complete && r.token && lane === 'user') {
-      // Incomplete server scan: never cache; retry quietly in background (B1)
-      setTimeout(() => { queue.request(a, 'auto')?.catch(() => {}); }, 10_000).unref();
+      // H1: Incomplete server scan — never cache; retry only incomplete checks quietly in background after 10 s
+      schedulePartialRetry(a, r);
     }
-    log('scanned', { token: a, lane, ms: Date.now() - t0, score: r.score, complete, error: r.error ?? null });
+    log('scanned', { token: a, lane, prio: prioBox.priority, ms: Date.now() - t0, score: r.score, complete, error: r.error ?? null });
     return r;
   }, { autoConcurrency: config.concurrency, userConcurrency: Math.max(config.concurrency, 2), jobTimeoutMs: 35_000 });
 
@@ -141,7 +190,8 @@ async function main() {
       const p = queue.request(a, 'user');
       return p ? p.catch(() => null) : Promise.resolve(null);
     },
-    refreshExit: async (_a, cur) => trimReport(await refreshExitOnReport(cur)),
+    refreshExit: async (_a, cur) =>
+      runWithRpcPriority('user', async () => trimReport(await refreshExitOnReport(cur))),
     freshness: () => fresh,
     lastTickAgeSec: () => watcher?.lastTickAgeSec() ?? 0,
     rpcLatencyMs: () => rpcLatencyMs(),

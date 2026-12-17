@@ -5,6 +5,10 @@ export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy
 export type ScanApiResult = {
   report: ScanReport | null;
   cached?: boolean;
+  stale?: boolean;
+  refreshing?: boolean;
+  savedAgeSec?: number;
+  refreshed?: boolean;
   ownToken?: boolean;
   rateLimited?: boolean;
   retryAfterSec?: number;
@@ -12,7 +16,7 @@ export type ScanApiResult = {
 };
 
 const TIMEOUT = 6000;
-const SCAN_TIMEOUT = 20_000;
+const SCAN_TIMEOUT = 40_000;
 
 async function call<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT): Promise<T | null> {
   const ctrl = new AbortController();
@@ -65,6 +69,15 @@ export const api = {
     }
   },
 
+  /** H2: Awaits the server's shared background refresh started when /v1/scan returned a stale saved report. */
+  async waitRefresh(address: string, opts?: { signal?: AbortSignal }): Promise<ScanApiResult | null> {
+    return call<ScanApiResult>(
+      `/v1/scan/${encodeURIComponent(address)}?waitRefresh=1`,
+      { method: 'GET', signal: opts?.signal },
+      SCAN_TIMEOUT,
+    );
+  },
+
   /** Re-runs Exit simulation on the server (30s shared cache with honest exitCacheAgeSec) and returns the updated report. */
   async refreshExit(address: string, opts?: { signal?: AbortSignal }): Promise<{ report: ScanReport | null; cached: boolean; exitCacheAgeSec: number; failed?: boolean; message?: string } | null> {
     return call(`/v1/scan/${encodeURIComponent(address)}/refresh-exit`, { method: 'POST', signal: opts?.signal }, SCAN_TIMEOUT);
@@ -73,10 +86,14 @@ export const api = {
   /** AI summary from server-authoritative scan facts, keyed by reportHash so AI never contradicts the screen (B2). */
   async summary(report: ScanReport): Promise<{ text: string } | { fallback: true }> {
     if (!report.token) return { fallback: true };
-    const j = await call<{ text?: string; fallback?: boolean }>('/api/summary', {
-      method: 'POST',
-      body: JSON.stringify({ address: report.token.address, ...(report.reportHash ? { reportHash: report.reportHash } : {}) }),
-    });
+    const j = await call<{ text?: string; fallback?: boolean }>(
+      '/api/summary',
+      {
+        method: 'POST',
+        body: JSON.stringify({ address: report.token.address, ...(report.reportHash ? { reportHash: report.reportHash } : {}) }),
+      },
+      35_000,
+    );
     return j?.text ? { text: j.text } : { fallback: true };
   },
 
@@ -96,7 +113,7 @@ export const api = {
   ): Promise<AskResult> {
     if (!report.token) return 'busy';
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 30_000);
+    const t = setTimeout(() => ctrl.abort(), 45_000);
     const onAbort = () => ctrl.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
     try {

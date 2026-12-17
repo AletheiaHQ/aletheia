@@ -55,10 +55,17 @@ export function AskPane({ report, onReportUpdated }: { report: ScanReport; onRep
     setMsgs((m) => [...m, { q, a: null, sources: [] }]);
     const history = msgs.filter((m) => m.a && !m.note).slice(-2).map((m) => ({ q: m.q, a: m.a! }));
     // the answer appears word by word as the AI writes it
-    const r = await api.ask(report, q, history, (soFar) => {
+    const onChunk = (soFar: string) => {
       if (!ctrl.signal.aborted) setMsgs((m) => [...m.slice(0, -1), { q, a: soFar || null, sources: [] }]);
-    }, ctrl.signal);
+    };
+    let r = await api.ask(report, q, history, onChunk, ctrl.signal);
     if (ctrl.signal.aborted) return;
+    // H3: on 409 (server has newer scan, 0 daily quota spent), update report on page and resend once automatically
+    if (r !== 'busy' && r !== 'limit' && 'updated' in r) {
+      onReportUpdated?.(r.report);
+      r = await api.ask(r.report, q, history, onChunk, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+    }
     setMsgs((m) => {
       const copy = m.slice(0, -1);
       if (r === 'busy') return [...copy, { q, a: 'Aletheia is busy right now. Try again in a moment, or after 00:00 UTC if the daily AI budget is used up.', sources: [], note: true }];

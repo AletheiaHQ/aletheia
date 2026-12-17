@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ScanBox } from '../components/ScanBox';
 import { AskPane } from '../components/AskPane';
 import { TokenFacts } from '../components/TokenFacts';
+import { api } from '../api/client';
 import { scanServerFirst, RATE_LIMIT_WAIT_MESSAGE } from '../scan/serverFirst';
 import { isReportComplete, forcedHighList } from '../scan/score';
 import { radar } from '../scan/radar';
@@ -29,10 +30,12 @@ const GROUP_COLOR = { pool: '#6ef3a5', cluster: '#ffc96b', fedByCreator: '#ff6b6
 const BAND = { low: 'LOW RISK', caution: 'CAUTION', high: 'HIGH RISK' } as const;
 const ago = (ts: number) => { const s = Date.now() / 1000 - ts; return s < 3600 ? Math.max(1, Math.round(s / 60)) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' days ago'; };
 
-async function getReport(address: string, signal?: AbortSignal, onWait?: (waiting: boolean) => void): Promise<ScanReport | 'own' | null> {
-  const res = await scanServerFirst(address, { signal, onWait });
-  if (res.ownToken) return 'own';
-  return res.report;
+/** H4: Accurate dossier count line reflecting the real number of launches found/shown. */
+export function dossierCountLine(shown: number, totalFound?: number): string {
+  const total = typeof totalFound === 'number' && totalFound > 0 ? totalFound : shown;
+  if (total > shown) return `Showing ${shown} of ${total} launches by this wallet, newest first.`;
+  if (shown <= 1) return 'This is the only launch by this wallet.';
+  return `Shows all ${shown} launches by this wallet.`;
 }
 
 function useReport(address: string | null): [ScanReport | 'own' | null, (r: ScanReport) => void, boolean] {
@@ -43,7 +46,21 @@ function useReport(address: string | null): [ScanReport | 'own' | null, (r: Scan
     const ctrl = new AbortController();
     setR(null);
     setWaiting(false);
-    if (address) getReport(address, ctrl.signal, (w) => alive && setWaiting(w)).then((x) => { if (alive && x !== null) setR(x); });
+    if (address) {
+      scanServerFirst(address, { signal: ctrl.signal, onWait: (w) => alive && setWaiting(w) }).then((res) => {
+        if (!alive) return;
+        if (res.ownToken) { setR('own'); return; }
+        if (res.report) setR(res.report);
+        if (res.stale && res.refreshing) {
+          api.waitRefresh(address, { signal: ctrl.signal }).then((upd) => {
+            if (alive && upd?.report?.token && isReportComplete(upd.report)) {
+              radar().put(address, upd.report);
+              setR(upd.report);
+            }
+          }).catch(() => {});
+        }
+      });
+    }
     return () => { alive = false; ctrl.abort(); };
   }, [address]);
   return [r, (next: ScanReport) => { if (next.token && isReportComplete(next)) radar().put(next.token.address, next); setR(next); }, waiting];
@@ -79,7 +96,7 @@ function DossierPane({ report }: { report: ScanReport }) {
           <div><b style={{ color: 'var(--faint)' }}>{d.counts.unknown}</b><span>NO DATA</span></div>
         </div>
         <p className="pattern"><b>Pattern.</b> {d.pattern}</p>
-        <p className="lim">{d.totalFound && d.totalFound > d.counts.total ? `Showing ${d.counts.total} of ${d.totalFound} launches by this wallet, newest first.` : `Shows the ${LIMITS.dossier} newest launches by this wallet, this token included.`}</p>
+        <p className="lim">{dossierCountLine(d.counts.total, d.totalFound)}</p>
         {t.creator && (
           <div style={{ marginTop: 10 }}>
             <button
@@ -206,6 +223,33 @@ export default function IntelPage() {
   const validTab = (t: string | null): Tab => (t && ['ask', 'dossier', 'map', 'compare'].includes(t) ? (t as Tab) : 'ask');
   const [tab, setTab] = useState<Tab>(validTab(want));
   useEffect(() => { if (want) setTab(validTab(want)); }, [want]);
+  const tablistRef = useRef<HTMLDivElement>(null);
+  // H6: Scroll only the horizontal tab bar so the active tab is fully visible at 375 px without moving the page
+  useEffect(() => {
+    const bar = tablistRef.current;
+    if (!bar) return;
+    let alive = true;
+    const scrollToActive = () => {
+      if (!alive) return;
+      const active = bar.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      if (!active) return;
+      const pad = 8;
+      const left = active.offsetLeft;
+      const right = left + active.offsetWidth;
+      if (left - pad < bar.scrollLeft) {
+        bar.scrollLeft = Math.max(0, left - pad);
+      } else if (right + pad > bar.scrollLeft + bar.clientWidth) {
+        bar.scrollLeft = right + pad - bar.clientWidth;
+      }
+    };
+    scrollToActive();
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(scrollToActive) : 0;
+    document.fonts?.ready.then(scrollToActive).catch(() => {});
+    return () => {
+      alive = false;
+      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+    };
+  }, [tab, address, isOwn]);
   const tabs = [['ask', 'Ask Aletheia'], ['dossier', 'Creator dossier'], ['map', 'Holder map'], ['compare', 'Compare']] as const;
   return (
     <section className="intelpage"><div className="wrap">
@@ -214,7 +258,7 @@ export default function IntelPage() {
       {isOwn && address && <TokenFacts address={address} />}
       {!isOwn && address && (
         <>
-          <div className="tabs" role="tablist">
+          <div className="tabs" role="tablist" ref={tablistRef}>
             {tabs.map(([k, label]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => { setTab(k); const p = new URLSearchParams(params); p.set('tab', k); setParams(p, { replace: true }); }}>{label}</button>)}
           </div>
           <div className="card ipanel in">

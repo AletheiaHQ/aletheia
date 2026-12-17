@@ -1,3 +1,4 @@
+import { BLOCK_TIME_S } from '../../src/chain/launchpads';
 import { isAddress, normalise } from '../../src/lib/address';
 import type { ScanReport } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION, EXIT } from '../../src/scan/config';
@@ -11,6 +12,8 @@ export const SCAN_FRESH_PER_MINUTE = 10;
 export const EXIT_REFRESH_PER_MINUTE = 15;
 const USER_LOG_DEDUP_MS = 5 * 60_000;
 const SNAPSHOT_WRITE_COOLDOWN_MS = 10 * 60_000;
+const STALE_MAX_AGE_MS = 24 * 3600_000;
+const STALE_MIN_LAUNCH_AGE_SEC = 3600;
 
 export const launchView = (l: LaunchRow, r: ScanReport | undefined) => ({
   ...l,
@@ -27,12 +30,36 @@ const userLogDedup = new Map<string, number>();
 const snapshotWriteDedup = new Map<string, { hash: string; at: number }>();
 const exitRefreshCache = new Map<string, { report: ScanReport; at: number }>();
 const exitRefreshInFlight = new Map<string, { promise: Promise<ScanReport>; baseScannedAt: string; baseHash: string }>();
+const staleRefreshInFlight = new Map<string, Promise<ScanReport | null>>();
 
 export function resetScanDedup() {
   userLogDedup.clear();
   snapshotWriteDedup.clear();
   exitRefreshCache.clear();
   exitRefreshInFlight.clear();
+  staleRefreshInFlight.clear();
+}
+
+function estimateLaunchAgeSec(ctx: RouteCtx, addr: string, saved: ScanReport, nowMs: number): number | null {
+  const nowSec = Math.floor(nowMs / 1000);
+  const createdAtTs = saved.token?.createdAtTs;
+  if (typeof createdAtTs === 'number' && Number.isFinite(createdAtTs) && createdAtTs > 0) {
+    return Math.max(0, nowSec - createdAtTs);
+  }
+  const launch = ctx.cache.launches(300).find((l) => l.token.toLowerCase() === addr);
+  if (launch && Number.isFinite(launch.timestamp) && launch.timestamp > 0) {
+    return Math.max(0, nowSec - launch.timestamp);
+  }
+  const f = ctx.freshness();
+  const createdBlock = saved.token?.createdBlock;
+  if (f && typeof createdBlock === 'number' && createdBlock > 0 && f.head >= createdBlock) {
+    return Math.round((f.head - createdBlock) * BLOCK_TIME_S);
+  }
+  const savedMs = Date.parse(saved.scannedAt);
+  if (Number.isFinite(savedMs) && nowMs - savedMs >= STALE_MIN_LAUNCH_AGE_SEC * 1000) {
+    return Math.floor((nowMs - savedMs) / 1000);
+  }
+  return null;
 }
 
 function retryAfterHeader(nowMs: number): Record<string, string> {
@@ -125,9 +152,24 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     }
 
     const fresh = url.searchParams.get('fresh') === '1';
+    const waitRefresh = url.searchParams.get('waitRefresh') === '1';
     const ip = ctx.clientIp(req);
     const nowMs = now();
     const minute = Math.floor(nowMs / 60_000);
+
+    // H2: Allow clients that received a stale saved report to await the single shared background refresh
+    if (waitRefresh && !fresh) {
+      const inflight = staleRefreshInFlight.get(addr);
+      if (inflight) {
+        const refreshed = await inflight;
+        if (!refreshed) return json({ error: 'busy' }, 503);
+        return json({ report: refreshed, cached: false, refreshed: true }, refreshed.error ? 503 : 200, { 'cache-control': 'no-store' });
+      }
+      const hit = ctx.cache.get(addr);
+      if (hit) {
+        return json({ report: hit, cached: true, refreshed: true }, 200, { 'cache-control': 'no-store' });
+      }
+    }
 
     if (!fresh) {
       const hit = ctx.cache.get(addr);
@@ -141,6 +183,42 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
         }
       } catch {
         return json({ error: 'unavailable' }, 503);
+      }
+
+      // H2: Serve complete saved report (<24h, current score version, launch >=1h) at once while one shared refresh runs
+      let saved: ScanReport | null = ctx.cache.last(addr) ?? null;
+      if (!saved || !saved.token || !isReportComplete(saved) || (saved.scoreVersion ?? CURRENT_SCORE_VERSION) !== CURRENT_SCORE_VERSION) {
+        saved = (await ctx.store.getReportSnapshot?.(addr, CURRENT_SCORE_VERSION).catch(() => null)) ?? null;
+      }
+      if (saved && saved.token && isReportComplete(saved) && (saved.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION) {
+        const savedAtMs = Date.parse(saved.scannedAt);
+        const ageMs = Number.isFinite(savedAtMs) ? nowMs - savedAtMs : Number.POSITIVE_INFINITY;
+        const launchAgeSec = estimateLaunchAgeSec(ctx, addr, saved, nowMs);
+        if (ageMs >= 0 && ageMs < STALE_MAX_AGE_MS && launchAgeSec !== null && launchAgeSec >= STALE_MIN_LAUNCH_AGE_SEC) {
+          const savedAgeSec = Math.max(0, Math.floor(ageMs / 1000));
+          if (!staleRefreshInFlight.has(addr)) {
+            const p = Promise.resolve(ctx.scan(addr, { fresh: true }))
+              .then((refreshed) => {
+                if (refreshed && refreshed.token && isReportComplete(refreshed)) {
+                  ctx.cache.put(addr, refreshed);
+                  exitRefreshCache.delete(addr);
+                  recordUserVisit(ctx, ip, refreshed, now());
+                  ctx.onReportUpdated?.(addr, refreshed);
+                }
+                return refreshed;
+              })
+              .catch(() => null)
+              .finally(() => {
+                if (staleRefreshInFlight.get(addr) === p) staleRefreshInFlight.delete(addr);
+              });
+            staleRefreshInFlight.set(addr, p);
+          }
+          return json(
+            { report: saved, cached: true, stale: true, refreshing: true, savedAgeSec },
+            200,
+            { 'cache-control': 'no-store' },
+          );
+        }
       }
     } else {
       try {

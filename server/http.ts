@@ -8,6 +8,7 @@ import type { SingleSellQuoteResult } from '../src/chain/quote';
 import type { AiClient } from './ai';
 import type { ReportCache } from './engine/cache';
 import { dispatchRoute, type RouteCtx } from './routes/context';
+import { renderNotFoundPage } from './routes/api';
 import { launchView } from './routes/engine';
 import type { AppStore, Freshness, LaunchRow, ServerConfig } from './types';
 
@@ -220,8 +221,6 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     let fileToServe: string | null = null;
     if (fs.existsSync(target) && fs.statSync(target).isFile()) {
       fileToServe = target;
-    } else if (!path.extname(rel) && !pathname.startsWith('/api/') && !pathname.startsWith('/v1/') && fs.existsSync(indexPath)) {
-      fileToServe = indexPath;
     }
 
     if (!fileToServe) return false;
@@ -332,6 +331,18 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
 
       if (method === 'GET' || method === 'HEAD') {
         if (serveStatic(req, res, url.pathname)) return;
+        // H7: Unknown page routes render the SPA NotFound view with HTTP 404 + noindex
+        const p = url.pathname;
+        const isApiOrAsset =
+          !!path.extname(p) ||
+          p === '/api' || p.startsWith('/api/') ||
+          p === '/v1' || p.startsWith('/v1/') ||
+          p === '/og' || p.startsWith('/og/');
+        if (!isApiOrAsset) {
+          const origin = deps.config.siteDomain ? `https://${deps.config.siteDomain}` : url.origin;
+          await writeWebResponse(renderNotFoundPage(htmlTemplate(), origin, p), req, res);
+          return;
+        }
       }
 
       res.writeHead(404, responseHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));

@@ -37,7 +37,14 @@ export function holderGraph(
   const edges: [string, string][] = [];
   for (let i = 1; i < cluster.length; i++) edges.push([cluster[0].id, cluster[i].id]);
   const findings: string[] = [];
-  if (cluster.length) findings.push(`${cluster.length} wallet${cluster.length > 1 ? 's' : ''} bought in the launch block · ${pct(cluster.reduce((s, n) => s + n.share, 0))}`);
+  if (cluster.length) {
+    const shareTxt = pct(cluster.reduce((s, n) => s + n.share, 0));
+    findings.push(
+      top.length === 1
+        ? `The top wallet bought in the launch block · holds ${shareTxt}`
+        : `${cluster.length} of the top ${top.length} wallets bought in the launch block · ${cluster.length === 1 ? 'holds' : 'hold'} ${shareTxt}`,
+    );
+  }
   if (fedN.length) findings.push(`${fedN.length} wallet${fedN.length > 1 ? 's' : ''} received tokens straight from the creator · ${pct(fedN.reduce((s, n) => s + n.share, 0))}`);
   if (links.poolShare > 0) findings.push(`Pool · ${pct(links.poolShare)}`);
   const topShare = top.reduce((s, h) => s + h.share, 0);

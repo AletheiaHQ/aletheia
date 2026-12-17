@@ -2,6 +2,7 @@ import { launchesInRange, headInfo as chainHead } from '../../src/chain/launches
 import type { Launch } from '../../src/lib/types';
 import type { LaunchRow } from '../types';
 import type { ReportCache } from './cache';
+import { runWithRpcPriority } from './rpcPriority';
 
 export interface WarmOpts {
   cache: ReportCache;
@@ -13,12 +14,14 @@ export interface WarmOpts {
 
 /** Populates RAM launch cache on restart without writing Pulse counters (prevents blank ticker/radar and double-counting). */
 export async function warmLaunchCache(o: WarmOpts): Promise<LaunchRow[]> {
-  const h = await (o.head ?? chainHead)();
-  const from = Math.max(0, h.head - (o.lookback ?? 6000));
-  const rows = await (o.range ?? ((a, b, hd, ts) => launchesInRange(a, b, hd, ts, { strict: false })))(from, h.head, h.head, h.ts);
-  const recent = rows.slice(0, 30);
-  const withSym: LaunchRow[] = await Promise.all(recent.map(async (l) => ({ ...l, symbol: await o.symbolOf(l.token) })));
-  return o.cache.addLaunches(withSym);
+  return runWithRpcPriority('watcher', async () => {
+    const h = await (o.head ?? chainHead)();
+    const from = Math.max(0, h.head - (o.lookback ?? 6000));
+    const rows = await (o.range ?? ((a, b, hd, ts) => launchesInRange(a, b, hd, ts, { strict: false })))(from, h.head, h.head, h.ts);
+    const recent = rows.slice(0, 30);
+    const withSym: LaunchRow[] = await Promise.all(recent.map(async (l) => ({ ...l, symbol: await o.symbolOf(l.token) })));
+    return o.cache.addLaunches(withSym);
+  });
 }
 
 export interface WatcherMeta {
@@ -120,7 +123,7 @@ export function startWatcher(o: WatcherOpts): { stop: () => void; tick: () => Pr
           timedOut = true;
           reject(new Error(`watcher tick timed out after ${tickTimeoutMs}ms`));
         }, tickTimeoutMs);
-        tickInner(myGen, () => timedOut).then(
+        runWithRpcPriority('watcher', () => tickInner(myGen, () => timedOut)).then(
           (v) => { clearTimeout(t); resolve(v); },
           (e) => { clearTimeout(t); reject(e); },
         );

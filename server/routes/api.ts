@@ -6,7 +6,7 @@ import { isReportComplete } from '../engine/cache';
 import { renderTokenOgPng } from '../og';
 import { buildPrompt } from '../prompt';
 import { extractTokenAddress, readJson } from '../validate';
-import { handleParseError, isOwnToken, json, utcDay, type RouteCtx } from './context';
+import { handleParseError, isOwnToken, json, launched, utcDay, type RouteCtx } from './context';
 
 export const SUMMARY_TTL_MS = 10 * 60 * 1000;
 export const SUMMARY_PER_MINUTE = 20;
@@ -69,6 +69,25 @@ function renderPageMeta(baseHtml: string, opts: { title: string; desc: string; p
   html = upsertMeta(html, 'name', 'twitter:description', opts.desc);
   html = upsertMeta(html, 'name', 'twitter:image', opts.image);
   return html;
+}
+
+/** H7: Renders SPA HTML for unknown/invalid routes with 404 status and noindex meta + header. */
+export function renderNotFoundPage(baseHtml: string, origin: string, reqPath: string): Response {
+  let html = renderPageMeta(baseHtml, {
+    title: 'Page not found · Aletheia',
+    desc: 'The requested page could not be found on Aletheia.',
+    pageUrl: `${origin}${reqPath}`,
+    image: `${origin}/og.png`,
+  });
+  html = upsertMeta(html, 'name', 'robots', 'noindex');
+  return new Response(html, {
+    status: 404,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-cache',
+      'x-robots-tag': 'noindex',
+    },
+  });
 }
 
 export async function handleApi(req: Request, url: URL, method: string, path: string, ctx: RouteCtx): Promise<Response | null> {
@@ -190,8 +209,10 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
     return json({ ok, db, ai: ctx.ai.configured }, ok ? 200 : 503);
   }
 
-  // A2: Dynamic per-page share preview metadata with absolute og:image and Twitter cards on /, /live, /intel, /docs
-  if (method === 'GET' && Object.prototype.hasOwnProperty.call(PAGE_META, path)) {
+  const isPageMethod = method === 'GET' || method === 'HEAD';
+
+  // A2 + H7: Dynamic per-page share preview metadata with absolute og:image and Twitter cards on /, /live, /intel, /docs (and /holders after launch)
+  if (isPageMethod && Object.prototype.hasOwnProperty.call(PAGE_META, path)) {
     const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
     const meta = PAGE_META[path];
     const html = renderPageMeta(ctx.htmlTemplate(), {
@@ -203,20 +224,25 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
     return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
   }
 
-  const scanMatch = method === 'GET' ? /^\/scan\/([^/]+)$/.exec(path) : null;
+  if (isPageMethod && path === '/holders' && launched(ctx.config)) {
+    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
+    const html = renderPageMeta(ctx.htmlTemplate(), {
+      title: 'Holders & Tiers · Aletheia',
+      desc: 'Holder tiers, thresholds, and tools on Aletheia.',
+      pageUrl: `${origin}/holders`,
+      image: `${origin}/og.png`,
+    });
+    return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
+  }
+
+  const scanMatch = isPageMethod ? /^\/scan\/([^/]+)$/.exec(path) : null;
   if (scanMatch) {
     let rawAddr: string;
     try { rawAddr = decodeURIComponent(scanMatch[1]); } catch { return json({ error: 'bad_request' }, 400); }
     const baseHtml = ctx.htmlTemplate();
     const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
     if (!isAddress(rawAddr)) {
-      const html = renderPageMeta(baseHtml, {
-        title: 'Scan a token · Aletheia',
-        desc: 'AI risk scan for new tokens on Elysium.',
-        pageUrl: `${origin}${path}`,
-        image: `${origin}/og.png`,
-      });
-      return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
+      return renderNotFoundPage(baseHtml, origin, path);
     }
     const addr = normalise(rawAddr);
     let title: string;

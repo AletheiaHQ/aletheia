@@ -4,6 +4,7 @@ import { refreshExitOnReport } from '../scan/scanToken';
 import { scanServerFirst, RATE_LIMIT_WAIT_MESSAGE } from '../scan/serverFirst';
 import { templateSummary } from '../scan/template';
 import { api } from '../api/client';
+import { engineWs } from '../api/ws';
 import { radar } from '../scan/radar';
 import { isAddress, isOwnToken, normalise, short } from '../lib/address';
 import { LAUNCHPADS } from '../chain/launchpads';
@@ -211,6 +212,7 @@ export default function ScanPage() {
   const [saved, setSaved] = useState(false);
   const [run, setRun] = useState(0);
   const [cachedAt, setCachedAt] = useState<string | null>(null);
+  const [refreshingSaved, setRefreshingSaved] = useState(false);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [waitingSlot, setWaitingSlot] = useState(false);
 
@@ -227,16 +229,17 @@ export default function ScanPage() {
   useEffect(() => {
     if (!valid || own) return;
     let alive = true;
+    let unsubWs: (() => void) | null = null;
     const ctrl = new AbortController();
     const clickStart = Date.now();
-    setReport(null); setPartial({}); setSummary(null); setCachedAt(null); setElapsedMs(null); setExitCacheAgeSec(null); setWaitingSlot(false);
+    setReport(null); setPartial({}); setSummary(null); setCachedAt(null); setRefreshingSaved(false); setElapsedMs(null); setExitCacheAgeSec(null); setWaitingSlot(false);
     const work = scanServerFirst(address, {
       fresh: run > 0,
       signal: ctrl.signal,
       onCheck: (c) => alive && setPartial((p) => ({ ...p, [c.id]: c })),
       onWait: (w) => alive && setWaitingSlot(w),
     });
-    work.then(({ report: r, cached: fromCache, ownToken }) => {
+    work.then(({ report: r, cached: fromCache, stale, refreshing, ownToken }) => {
       if (!alive) return;
       if (ownToken) { setServerOwn(true); return; }
       if (!r) return;
@@ -247,9 +250,46 @@ export default function ScanPage() {
       if (!r.token) { document.title = 'Report · Aletheia'; return; }
       document.title = `$${r.token.symbol} · ${r.score ?? '—'} · Aletheia`;
       setSummary({ text: templateSummary(r), ai: false });
-      if (r.score !== null && isReportComplete(r)) api.summary(r).then((s) => { if (alive && 'text' in s) setSummary({ text: s.text, ai: true }); });
+      if (r.score !== null && isReportComplete(r)) {
+        api.summary(r).then((s) => { if (alive && 'text' in s) setSummary({ text: s.text, ai: true }); });
+      }
+
+      // H2: Show the saved report immediately and swap in the refreshed report once the shared background scan completes
+      if (stale && refreshing) {
+        setRefreshingSaved(true);
+        let settled = false;
+        const finishRefresh = (next: ScanReport | null | undefined) => {
+          if (!alive || settled) return;
+          settled = true;
+          unsubWs?.();
+          unsubWs = null;
+          setRefreshingSaved(false);
+          if (!next || !next.token || !isReportComplete(next)) return;
+          radar().put(address, next);
+          setReport(next);
+          setCachedAt(null);
+          setElapsedMs(Date.now() - clickStart);
+          setNowMs(Date.now());
+          document.title = `$${next.token.symbol} · ${next.score ?? '—'} · Aletheia`;
+          if (next.reportHash !== r.reportHash) {
+            setSummary({ text: templateSummary(next), ai: false });
+            if (next.score !== null) {
+              api.summary(next).then((s) => { if (alive && 'text' in s) setSummary({ text: s.text, ai: true }); });
+            }
+          }
+        };
+        unsubWs = engineWs.subscribe((ev) => {
+          if (ev.type === 'scan' && ev.address.toLowerCase() === address.toLowerCase() && ev.report && isReportComplete(ev.report)) {
+            finishRefresh(ev.report);
+          }
+        });
+        api.waitRefresh(address, { signal: ctrl.signal }).then(
+          (res) => finishRefresh(res?.report),
+          () => finishRefresh(null),
+        );
+      }
     });
-    return () => { alive = false; ctrl.abort(); };
+    return () => { alive = false; ctrl.abort(); unsubWs?.(); };
   }, [address, valid, run, own]);
 
   const copy = async () => {
@@ -367,7 +407,13 @@ export default function ScanPage() {
             </div>
             <div className="ractions"><button className="btn ghost" type="button" onClick={copy}>{copied ? 'Link copied ✓' : 'Copy link'}</button><button className="btn ghost" type="button" onClick={save} disabled={saving}>{saving ? 'Saving…' : saved ? 'Card saved ✓' : 'Save card'}</button><button className={'btn ghost watchbtn' + (watching ? ' on' : '')} type="button" onClick={toggleWatch} aria-pressed={watching} title={watching ? 'Remove from your watchlist' : 'Add to your watchlist'}>{watching ? '★ Watching' : '☆ Watch'}</button>{creatorAddr && <button className={'btn ghost watchbtn' + (watchingCreator ? ' on' : '')} type="button" onClick={toggleWatchCreator} aria-pressed={watchingCreator} title="Alert on this device when this creator launches again">{watchingCreator ? '★ Creator' : '☆ Watch creator'}</button>}<button className="btn ghost" type="button" onClick={() => setRun((n) => n + 1)}>Rescan</button><Link className="btn" to={'/intel?t=' + address + '&tab=ask'}>Ask about it →</Link></div>
             {note && <p className="actnote" role="status">{note.text}{note.pick && <input className="pickurl" readOnly value={note.pick} onFocus={(e) => e.currentTarget.select()} />} {note.link && <Link to={note.link[0]}>{note.link[1]}</Link>}</p>}
-            {cachedAt && <p className="disc" style={{ textAlign: 'left' }}>Saved scan from {new Date(cachedAt).toLocaleTimeString()}. Rescan to read the chain again.</p>}
+            {cachedAt && (
+              <p className="disc" role={refreshingSaved ? 'status' : undefined} style={{ textAlign: 'left' }}>
+                {refreshingSaved
+                  ? `Saved scan from ${new Date(cachedAt).toLocaleTimeString()}. Reading the chain again…`
+                  : `Saved scan from ${new Date(cachedAt).toLocaleTimeString()}. Rescan to read the chain again.`}
+              </p>
+            )}
           </div>
           <div className="card gauge in">
             <div className="rhead"><span>RISK SCORE</span><span>0 SAFE · 100 DANGER</span></div>

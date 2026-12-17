@@ -39,6 +39,9 @@ export interface ServerFirstResult {
   report: ScanReport | null;
   cached: boolean;
   ownToken: boolean;
+  stale?: boolean;
+  refreshing?: boolean;
+  savedAgeSec?: number;
 }
 
 export const RATE_LIMIT_WAIT_MESSAGE = 'Many scans right now. Waiting for a free slot…';
@@ -87,8 +90,13 @@ export async function scanServerFirst(
       }
 
       if (res.report) {
-        if (isReportComplete(res.report)) radar().put(address, res.report);
-        return { report: res.report, cached: !!res.cached, ownToken: false };
+        if (isReportComplete(res.report) && !res.stale) radar().put(address, res.report);
+        return {
+          report: res.report,
+          cached: !!res.cached,
+          ownToken: false,
+          ...(res.stale ? { stale: true, refreshing: !!res.refreshing, savedAgeSec: res.savedAgeSec } : {}),
+        };
       }
 
       if (res.rateLimited) {

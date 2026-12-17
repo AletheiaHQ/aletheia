@@ -172,7 +172,7 @@ async function fetchModLiqBatched(
             const { pm, pools } = item;
             const fromBlock = Math.min(...pools.map((p) => p.createdBlock));
             const poolTopic: string | string[] = pools.length === 1 ? pools[0].poolId : pools.map((p) => p.poolId);
-            const remainingMs = Math.max(1_000, Math.min(8_000, deadline - Date.now()));
+            const remainingMs = Math.max(1_000, Math.min(10_000, deadline - Date.now()));
             try {
               // F1: Direct eth_getLogs so -32005 splits by pool list straight away instead of halving block ranges first;
               // deadlineCtrl bounds total wait to the scan budget while keeping normal RPC 429 retries intact.

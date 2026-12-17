@@ -83,11 +83,12 @@ export type ReportCache = ReturnType<typeof createReportCache>;
 interface QueuedJob {
   key: string;
   lane: 'user' | 'auto';
+  prioBox: { priority: 'user' | 'auto' };
   start: () => void;
 }
 
 export function createScanQueue(
-  run: (address: string, lane: 'user' | 'auto') => Promise<ScanReport>,
+  run: (address: string, lane: 'user' | 'auto', prioBox: { priority: 'user' | 'auto' }) => Promise<ScanReport>,
   {
     concurrency = 3,
     userConcurrency,
@@ -105,7 +106,7 @@ export function createScanQueue(
   } = {},
 ) {
   const lanes: { user: QueuedJob[]; auto: QueuedJob[] } = { user: [], auto: [] };
-  const inflight = new Map<string, { promise: Promise<ScanReport>; job: QueuedJob | null }>();
+  const inflight = new Map<string, { promise: Promise<ScanReport>; job: QueuedJob | null; prioBox: { priority: 'user' | 'auto' } }>();
   const splitLanes = userConcurrency !== undefined || autoConcurrency !== undefined;
   const maxRunUser = userConcurrency ?? concurrency;
   const maxRunAuto = autoConcurrency ?? concurrency;
@@ -124,11 +125,12 @@ export function createScanQueue(
 
   const pump = () => {
     if (splitLanes) {
-      // S2: visitors have their own dedicated slot(s) and never wait behind a running auto-scan
+      // S2: visitors have their own dedicated slot(s) and never wait behind a running auto-scan.
       while (runningUser < maxRunUser && lanes.user.length > 0) {
         startJob(lanes.user.shift()!, 'user');
       }
-      while (runningAuto < maxRunAuto && lanes.auto.length > 0) {
+      // H1: Hold new auto-scans while visitor scans are running/queued so visitors keep the full RPC slot budget.
+      while (runningUser === 0 && lanes.user.length === 0 && runningAuto < maxRunAuto && lanes.auto.length > 0) {
         startJob(lanes.auto.shift()!, 'auto');
       }
       return;
@@ -145,14 +147,17 @@ export function createScanQueue(
       const k = address.toLowerCase();
       const busy = inflight.get(k);
       if (busy) {
-        // Promote queued auto job to user lane so waiting visitors jump ahead of background scans
-        if (lane === 'user' && busy.job && busy.job.lane === 'auto' && lanes.user.length < maxUser) {
-          const idx = lanes.auto.indexOf(busy.job);
-          if (idx >= 0) {
-            lanes.auto.splice(idx, 1);
-            busy.job.lane = 'user';
-            lanes.user.push(busy.job);
-            pump();
+        // H1: Promote both queued and already-running auto jobs to user RPC priority when a visitor asks for the same token
+        if (lane === 'user') {
+          busy.prioBox.priority = 'user';
+          if (busy.job && busy.job.lane === 'auto' && lanes.user.length < maxUser) {
+            const idx = lanes.auto.indexOf(busy.job);
+            if (idx >= 0) {
+              lanes.auto.splice(idx, 1);
+              busy.job.lane = 'user';
+              lanes.user.push(busy.job);
+              pump();
+            }
           }
         }
         return busy.promise;
@@ -160,11 +165,13 @@ export function createScanQueue(
       if (lane === 'user' && lanes.user.length >= maxUser) return null;
       if (lane === 'auto' && lanes.auto.length >= maxAuto) return null;
 
+      const prioBox: { priority: 'user' | 'auto' } = { priority: lane };
       let job!: QueuedJob;
       const promise = new Promise<ScanReport>((resolve, reject) => {
         job = {
           key: k,
           lane,
+          prioBox,
           start: () => {
             const startedLane = job.lane;
             let done = false;
@@ -180,7 +187,7 @@ export function createScanQueue(
               else reject(payload);
             };
             const timer = setTimeout(() => finish(false, new Error(`scan job timed out after ${jobTimeoutMs}ms`)), jobTimeoutMs);
-            run(k, startedLane).then(
+            run(k, startedLane, prioBox).then(
               (val) => finish(true, val),
               (err) => finish(false, err),
             );
@@ -188,7 +195,7 @@ export function createScanQueue(
         };
         lanes[lane].push(job);
       });
-      inflight.set(k, { promise, job });
+      inflight.set(k, { promise, job, prioBox });
       pump();
       return promise;
     },

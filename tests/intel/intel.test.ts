@@ -38,7 +38,7 @@ describe('holderGraph', () => {
     expect(g.nodes.filter((n) => n.group === 'cluster')).toHaveLength(4);
     expect(g.nodes.find((n) => n.id === T(104))?.group).toBe('fedByCreator');
     expect(g.edges.length).toBeGreaterThanOrEqual(3);
-    expect(g.findings[0]).toBe('4 wallets bought in the launch block · 15.4%' /* 4.0+3.9+3.8+3.7 */);
+    expect(g.findings[0]).toBe('4 of the top 10 wallets bought in the launch block · hold 15.4%' /* 4.0+3.9+3.8+3.7 */);
   });
   it('places bubbles without overlap inside the box', () => {
     const g = holderGraph(holders, { firstBlockBuyers: [], fromCreator: [], poolShare: 0.3, creator: null }, 25);

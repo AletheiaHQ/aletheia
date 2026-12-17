@@ -638,7 +638,8 @@ export async function runExit(
     if (!opts.candidateHolders || Date.now() > deadlineMs - 1_000) {
       return { blocked: null, testedCount: 0, passedCount: 0, revertedCount: 0, rpcFailed: false };
     }
-    const remaining = Math.max(200, Math.min(6_500, deadlineMs - Date.now() - 2_000));
+    const maxCandWait = deadlineMs - simulatedAt > 15_000 ? 12_000 : 6_500;
+    const remaining = Math.max(200, Math.min(maxCandWait, deadlineMs - Date.now() - 2_000));
     const rawHolders = await Promise.race([
       opts.candidateHolders.catch(() => [] as string[]),
       sleep(remaining).then(() => [] as string[]),

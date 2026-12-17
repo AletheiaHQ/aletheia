@@ -132,7 +132,13 @@ export function scoreCreatorOnChain(input: {
   };
 }
 
-async function launchesOnPad(pad: Launchpad, creator: string, self: string, limit: number): Promise<{ entries: CreatorLaunchEntry[]; total: number; blocks: number[] }> {
+async function launchesOnPad(
+  pad: Launchpad,
+  creator: string,
+  self: string,
+  limit: number,
+  ascendDeadlineMs = ASCEND_DEADLINE_MS,
+): Promise<{ entries: CreatorLaunchEntry[]; total: number; blocks: number[] }> {
   const lp = LAUNCHPADS[pad];
   if ('topic' in lp.creatorIn && lp.tokenIn) {
     const topics: (string | null)[] = [lp.launchTopic];
@@ -152,7 +158,7 @@ async function launchesOnPad(pad: Launchpad, creator: string, self: string, limi
   }
   const { logs } = await getLogs(
     { address: lp.launcher, topics: [lp.launchTopic], fromBlock: 0, toBlock: 'latest' },
-    { chunk: FULL_RANGE, maxLogs: ASCEND_MAX_LOGS, deadline: Date.now() + ASCEND_DEADLINE_MS },
+    { chunk: FULL_RANGE, maxLogs: ASCEND_MAX_LOGS, deadline: Date.now() + ascendDeadlineMs },
   );
   const w = 'dataWord' in lp.creatorIn ? lp.creatorIn.dataWord : 0;
   const mineAll = logs
@@ -171,12 +177,16 @@ async function launchesOnPad(pad: Launchpad, creator: string, self: string, limi
   return { entries, total: Math.max(entries.length, mineAll.length - 1), blocks };
 }
 
-async function readCreatorLaunches(token: TokenInfo, limit: number): Promise<{ launches: CreatorLaunchEntry[]; totalEarlier: number; allBlocks: number[]; failedPads: Launchpad[] } | null> {
+async function readCreatorLaunches(
+  token: TokenInfo,
+  limit: number,
+  ascendDeadlineMs = ASCEND_DEADLINE_MS,
+): Promise<{ launches: CreatorLaunchEntry[]; totalEarlier: number; allBlocks: number[]; failedPads: Launchpad[] } | null> {
   if (!token.creator) return null;
   const self = token.address.toLowerCase();
   const creator = token.creator.toLowerCase();
 
-  const settled = await Promise.allSettled(ALL_PADS.map((pad) => launchesOnPad(pad, creator, self, limit)));
+  const settled = await Promise.allSettled(ALL_PADS.map((pad) => launchesOnPad(pad, creator, self, limit, ascendDeadlineMs)));
   const failedPads: Launchpad[] = [];
   const byToken = new Map<string, CreatorLaunchEntry>();
   let totalEarlier = 0;
@@ -217,9 +227,12 @@ export async function creatorLaunchSummary(token: TokenInfo, opts: { limit?: num
   return res ? { launches: res.launches, totalEarlier: res.totalEarlier } : null;
 }
 
-export async function runCreator(token: TokenInfo): Promise<CreatorResult> {
+export async function runCreator(token: TokenInfo, opts: { deadlineMs?: number } = {}): Promise<CreatorResult> {
   try {
-    const read = await readCreatorLaunches(token, CREATOR.maxHistory);
+    const t0 = Date.now();
+    const serverBudget = opts.deadlineMs !== undefined && opts.deadlineMs - t0 > 15_000;
+    const ascendMs = serverBudget ? 7_000 : ASCEND_DEADLINE_MS;
+    const read = await readCreatorLaunches(token, CREATOR.maxHistory, ascendMs);
     if (read === null) return scoreCreator(null);
     const { launches, totalEarlier, allBlocks, failedPads } = read;
     if (launches.length === 0) return scoreCreator([]);
@@ -242,7 +255,10 @@ export async function runCreator(token: TokenInfo): Promise<CreatorResult> {
         return headTs - ts <= 86_400;
       }).length;
 
-      const fates = await readCreatorTokenFates(launches, head, headTs, { budgetMs: 6_000, maxSwapChecks: MEDIAN_LIFE_WINDOW });
+      const fateBudgetMs = serverBudget && opts.deadlineMs !== undefined
+        ? Math.max(6_000, Math.min(11_000, opts.deadlineMs - Date.now() - 2_000))
+        : 6_000;
+      const fates = await readCreatorTokenFates(launches, head, headTs, { budgetMs: fateBudgetMs, maxSwapChecks: MEDIAN_LIFE_WINDOW });
       onChainFailedTokens = new Set(fates.filter((f) => f.outcome === 'unknown' && f.readFailed).map((f) => f.token.toLowerCase()));
       const resolvedCount = fates.filter((f) => f.outcome !== 'unknown').length;
       if (resolvedCount > 0 || launches24h >= CREATOR.launchFarm24h) {

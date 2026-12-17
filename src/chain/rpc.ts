@@ -10,6 +10,9 @@ export class RpcError extends Error {
   constructor(message: string, public code: number | 'timeout' | 'http' | 'network', public data?: string) { super(message); }
 }
 
+export type RpcPriority = 'watcher' | 'user' | 'auto';
+export interface RpcPriorityRef { priority: RpcPriority }
+
 /**
  * Settings. The browser uses the public RPC with at most 4 requests in flight (it answers HTTP 429 when hit too hard).
  * The engine (server) may raise maxInFlight and set callUrl: a keyed endpoint for everything except eth_getLogs
@@ -22,12 +25,47 @@ export const rpcConfig: {
   retryBaseMs: number;
   retries: number;
   slotWaitMs: number;
-} = { url: RPC_URL, callUrl: null, maxInFlight: 4, retryBaseMs: 400, retries: 5, slotWaitMs: 15_000 };
+  autoPromoteMs: number;
+} = { url: RPC_URL, callUrl: null, maxInFlight: 4, retryBaseMs: 400, retries: 5, slotWaitMs: 15_000, autoPromoteMs: 5_000 };
 
 let inFlight = 0;
-interface Waiter { resolve: () => void; timer: ReturnType<typeof setTimeout> }
+let priorityGetter: (() => RpcPriorityRef | undefined) | null = null;
+export function setRpcPriorityContext(fn: (() => RpcPriorityRef | undefined) | null): void {
+  priorityGetter = fn;
+}
+
+interface Waiter {
+  resolve: () => void;
+  timer: ReturnType<typeof setTimeout>;
+  queuedAt: number;
+  priorityRef: RpcPriorityRef | undefined;
+}
 const queue: Waiter[] = [];
 const recentLatencies: number[] = [];
+
+function effectiveRank(w: Waiter, now: number): number {
+  const p = w.priorityRef?.priority ?? 'user';
+  if (p === 'watcher') return 0;
+  if (p === 'user') return 1;
+  return now - w.queuedAt >= rpcConfig.autoPromoteMs ? 1 : 2;
+}
+
+function takeNextWaiter(): Waiter | undefined {
+  if (queue.length === 0) return undefined;
+  const now = Date.now();
+  let bestIdx = 0;
+  let bestRank = effectiveRank(queue[0], now);
+  let bestAt = queue[0].queuedAt;
+  for (let i = 1; i < queue.length; i++) {
+    const r = effectiveRank(queue[i], now);
+    if (r < bestRank || (r === bestRank && queue[i].queuedAt < bestAt)) {
+      bestIdx = i;
+      bestRank = r;
+      bestAt = queue[i].queuedAt;
+    }
+  }
+  return queue.splice(bestIdx, 1)[0];
+}
 
 export function rpcStats(): { inFlight: number; queued: number; maxInFlight: number } {
   return { inFlight, queued: queue.length, maxInFlight: rpcConfig.maxInFlight };
@@ -60,6 +98,8 @@ async function slot(waitMs = rpcConfig.slotWaitMs, signal?: AbortSignal): Promis
           signal?.removeEventListener('abort', onAbort);
           reject(new RpcError('rpc slot wait timed out', 'timeout'));
         }, waitMs),
+        queuedAt: Date.now(),
+        priorityRef: priorityGetter ? priorityGetter() : undefined,
       };
       const onAbort = () => {
         const i = queue.indexOf(w);
@@ -77,7 +117,7 @@ async function slot(waitMs = rpcConfig.slotWaitMs, signal?: AbortSignal): Promis
     if (released) return;
     released = true;
     inFlight = Math.max(0, inFlight - 1);
-    queue.shift()?.resolve();
+    takeNextWaiter()?.resolve();
   };
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

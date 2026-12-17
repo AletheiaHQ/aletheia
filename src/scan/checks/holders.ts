@@ -414,6 +414,7 @@ export async function runHolders(
   try {
     const t0 = Date.now(), from = token.createdBlock ?? 0;
     const scanDeadline = opts.deadlineMs ?? t0 + 13_500;
+    const budgetScale = Math.max(1, Math.min(2.2, (scanDeadline - t0) / 13_500));
     const sleep = (ms: number) => new Promise<null>((r) => setTimeout(() => r(null), Math.max(0, ms)));
 
     // G1.1: Dedicated launch-block Transfer read (fromBlock === toBlock === createdBlock), independent of early deadline
@@ -430,7 +431,7 @@ export async function runHolders(
         : Promise.resolve({ transfers: [] as Transfer[], failed: false });
 
     // the full history if it is short; a busy token stops at exactLogs or at the deadline, whichever comes first
-    let earlyDone = false, earlyDeadline = t0 + 3_000;
+    let earlyDone = false, earlyDeadline = t0 + Math.round(3_000 * budgetScale);
     const early = readTransfers(token.address, from, HOLDERS.exactLogs, () => earlyDeadline)
       .then((res) => {
         // G2: On full untruncated history, early.transfers ends at head (newest), so emit immediately!
@@ -448,7 +449,7 @@ export async function runHolders(
       .then((r) => r.truncated).catch(() => false);
     const recentP: Promise<{ transfers: Transfer[]; timedOut: boolean; failed: boolean }> = (async () => {
       const busy = await Promise.race([busyP, sleep(1_200)]);
-      if (busy === true) earlyDeadline = Math.min(earlyDeadline, Date.now() + 2_200); // give early enough time for -32005 halvings
+      if (busy === true) earlyDeadline = Math.min(earlyDeadline, Date.now() + Math.round(2_200 * budgetScale)); // give early enough time for -32005 halvings
       else {
         // quiet (or no answer yet): give the full replay until 1.2 s; if it finished, nothing more is needed
         await Promise.race([early.catch(() => null), sleep(t0 + 1_200 - Date.now())]);
@@ -458,7 +459,7 @@ export async function runHolders(
       try {
         const res = await getLogsBackwardWithStatus(
           { address: token.address, topics: [TRANSFER_TOPIC] },
-          { maxLogs: HOLDERS.recentLogs, chunk: 3_000, maxChunk: 48_000, stopAt: from, deadline: Math.min(Date.now() + 3_200, scanDeadline - 2_000) },
+          { maxLogs: HOLDERS.recentLogs, chunk: 3_000, maxChunk: 48_000, stopAt: from, deadline: Math.min(Date.now() + Math.round(3_200 * budgetScale), scanDeadline - 2_000) },
         );
         const ts = toTransfers(res.logs);
         emitCandidatesFrom(ts);
@@ -496,7 +497,7 @@ export async function runHolders(
             return readSecondaryPools(token.address, token.otherPools!, BigInt(h), {
               launchPoolManager: token.poolManager,
               launchPoolTokens,
-              deadlineMs: Math.min(t0 + 12_000, scanDeadline),
+              deadlineMs: Math.min(t0 + Math.round(12_000 * budgetScale), scanDeadline),
             });
           })
           .catch(() => ({ holdings: [] as SecondaryPoolHolding[], incomplete: true, checkedCount: 0, totalCount: token.otherPools!.length, logCalls: 0, notes: [] as string[] }))
@@ -511,7 +512,7 @@ export async function runHolders(
 
     // G1.2: When history is cut off and early read returned nothing, give it ONE targeted retry inside scan budget
     if (truncated && transfers.length === 0) {
-      const retryBudgetMs = Math.min(2_500, scanDeadline - Date.now() - 1_500);
+      const retryBudgetMs = Math.min(Math.round(2_500 * budgetScale), scanDeadline - Date.now() - 1_500);
       if (retryBudgetMs > 300) {
         try {
           const retryRes = await getLogs(

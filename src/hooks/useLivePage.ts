@@ -53,7 +53,7 @@ const chip = (r: ScanReport | undefined) => {
   return formatRadarChip(r.score, r.band, r.forcedHigh, fhs, partial);
 };
 const RADAR_ROWS = 8;
-const WALLET_CONCURRENCY = 2;
+const WALLET_CONCURRENCY = 1;
 const FARM_KEY = 'aletheia.radar.hideFarms.v1';
 const ago = (ts: number) => { const s = Math.max(0, Math.round(Date.now() / 1000 - ts)); return s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + 'm' : Math.round(s / 3600) + 'h'; };
 
