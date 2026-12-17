@@ -1,4 +1,4 @@
-import type { Launch, Launchpad, ScanReport } from '../src/lib/types';
+import type { FirstScoreRecord, Launch, Launchpad, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
 
 export const REPORT_SNAPSHOT_MAX_ROWS = 5_000;
 export const REPORT_SNAPSHOT_TTL_MS = 30 * 86_400 * 1000;
@@ -77,6 +77,19 @@ export interface PulseBatchResult {
   lastBlock: number;
 }
 
+export interface WatchedTokenRow {
+  token: string;
+  symbol: string;
+  launchpad: Launchpad | null;
+  creator: string | null;
+  createdBlock: number;
+  createdAt: number;
+  watchUntil: number;
+  watchedFromLaunch: boolean;
+  stateJson: string;
+  updatedAt: number;
+}
+
 export interface AppStore {
   getSummary(address: string): Promise<{ text: string; at: number } | null>;
   putSummary(address: string, text: string, at: number): Promise<void>;
@@ -122,6 +135,18 @@ export interface AppStore {
   takeNonce(nonce: string): Promise<number | null>;
   getWatch(wallet: string): Promise<string[] | null>;
   putWatch(wallet: string, tokens: string[], at: number): Promise<void>;
+
+  // Stage 2 C1: 24h watcher events, watched token state, gaps, and write-once first scores
+  putTokenEvent?(ev: TokenEvent): Promise<boolean>;
+  getTokenEvents?(token: string, top10Limit?: number): Promise<TokenEvent[]>;
+  getTokenEventsPage?(token: string, top10Limit?: number): Promise<{ events: TokenEvent[]; total: number }>;
+  putWatchedToken?(row: WatchedTokenRow): Promise<void>;
+  getWatchedToken?(token: string): Promise<WatchedTokenRow | null>;
+  listActiveWatchedTokens?(nowSec: number): Promise<WatchedTokenRow[]>;
+  putFirstScore?(rec: FirstScoreRecord): Promise<boolean>;
+  getFirstScore?(token: string): Promise<FirstScoreRecord | null>;
+  recordWatchGap?(gap: WatchGap): Promise<void>;
+  getWatchGaps?(sinceBlock?: number, limit?: number): Promise<WatchGap[]>;
 
   // Maintenance
   prune(nowMs: number): Promise<void>;

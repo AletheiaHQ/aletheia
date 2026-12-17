@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import type { ScanReport } from '../../src/lib/types';
+import type { Band, FirstScoreRecord, Launchpad, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../../src/scan/score';
 import { SCHEMA_SQL } from './schema';
@@ -13,6 +13,7 @@ import {
   type PulseBatchResult,
   type PulseScan,
   type ScanRow,
+  type WatchedTokenRow,
 } from '../types';
 
 export interface QueryResultLike<R = Record<string, unknown>> {
@@ -302,6 +303,227 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       );
     },
 
+    async putTokenEvent(ev) {
+      const r = await pool.query<{ event_key: string }>(
+        'INSERT INTO token_events (event_key, token, type, block, tx_hash, log_index, event_at, sentence, data_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (event_key) DO NOTHING RETURNING event_key',
+        [
+          ev.eventKey,
+          ev.token.toLowerCase(),
+          ev.type,
+          ev.block,
+          ev.txHash.toLowerCase(),
+          ev.logIndex,
+          ev.eventAt,
+          ev.sentence,
+          JSON.stringify(ev.data ?? {}),
+        ],
+      );
+      return r.rows.length > 0;
+    },
+    async getTokenEventsPage(token, top10Limit = 100) {
+      const a = token.toLowerCase();
+      type EvRow = {
+        event_key: string;
+        token: string;
+        type: TokenEventType;
+        block: string | number;
+        tx_hash: string;
+        log_index: number;
+        event_at: string | number;
+        sentence: string;
+        data_json: string;
+      };
+      const [rowsRes, countRes] = await Promise.all([
+        pool.query<EvRow>(
+          `SELECT event_key, token, type, block, tx_hash, log_index, event_at, sentence, data_json
+           FROM (
+             (SELECT event_key, token, type, block, tx_hash, log_index, event_at, sentence, data_json
+              FROM token_events
+              WHERE token = $1 AND type <> 'top10_sell')
+             UNION ALL
+             (SELECT event_key, token, type, block, tx_hash, log_index, event_at, sentence, data_json
+              FROM token_events
+              WHERE token = $1 AND type = 'top10_sell'
+              ORDER BY event_at DESC, block DESC, log_index DESC
+              LIMIT $2)
+           ) sub
+           ORDER BY event_at DESC, block DESC, log_index DESC,
+             CASE type
+               WHEN 'died' THEN 7
+               WHEN 'liquidity_drop' THEN 6
+               WHEN 'wash_pattern' THEN 5
+               WHEN 'sniper_dump' THEN 4
+               WHEN 'top10_sell' THEN 3
+               WHEN 'creator_sell' THEN 2
+               WHEN 'fee_change' THEN 1
+               ELSE 0
+             END DESC`,
+          [a, top10Limit],
+        ),
+        pool.query<{ n: string | number }>('SELECT COUNT(*)::int AS n FROM token_events WHERE token = $1', [a]),
+      ]);
+      const events = rowsRes.rows.map((x) => {
+        let data: Record<string, unknown> = {};
+        try { data = JSON.parse(x.data_json) as Record<string, unknown>; } catch { /* empty */ }
+        return {
+          eventKey: x.event_key,
+          token: x.token,
+          type: x.type,
+          block: Number(x.block),
+          txHash: x.tx_hash,
+          logIndex: Number(x.log_index),
+          eventAt: Number(x.event_at),
+          sentence: x.sentence,
+          data,
+        } satisfies TokenEvent;
+      });
+      return { events, total: Number(countRes.rows[0]?.n ?? events.length) };
+    },
+    async getTokenEvents(token, top10Limit = 100) {
+      const page = await this.getTokenEventsPage!(token, top10Limit);
+      return page.events;
+    },
+    async putWatchedToken(row) {
+      await pool.query(
+        'INSERT INTO watched_tokens (token, symbol, launchpad, creator, created_block, created_at, watch_until, watched_from_launch, state_json, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (token) DO UPDATE SET symbol = EXCLUDED.symbol, launchpad = EXCLUDED.launchpad, creator = EXCLUDED.creator, watch_until = EXCLUDED.watch_until, state_json = EXCLUDED.state_json, updated_at = EXCLUDED.updated_at',
+        [
+          row.token.toLowerCase(),
+          row.symbol,
+          row.launchpad ?? null,
+          row.creator ? row.creator.toLowerCase() : null,
+          row.createdBlock,
+          row.createdAt,
+          row.watchUntil,
+          row.watchedFromLaunch,
+          row.stateJson,
+          row.updatedAt,
+        ],
+      );
+    },
+    async getWatchedToken(token) {
+      const r = await pool.query<{
+        token: string;
+        symbol: string;
+        launchpad: Launchpad | null;
+        creator: string | null;
+        created_block: string | number;
+        created_at: string | number;
+        watch_until: string | number;
+        watched_from_launch: boolean;
+        state_json: string;
+        updated_at: string | number;
+      }>(
+        'SELECT token, symbol, launchpad, creator, created_block, created_at, watch_until, watched_from_launch, state_json, updated_at FROM watched_tokens WHERE token = $1',
+        [token.toLowerCase()],
+      );
+      const x = r.rows[0];
+      return x
+        ? {
+            token: x.token,
+            symbol: x.symbol,
+            launchpad: x.launchpad,
+            creator: x.creator,
+            createdBlock: Number(x.created_block),
+            createdAt: Number(x.created_at),
+            watchUntil: Number(x.watch_until),
+            watchedFromLaunch: Boolean(x.watched_from_launch),
+            stateJson: x.state_json,
+            updatedAt: Number(x.updated_at),
+          }
+        : null;
+    },
+    async listActiveWatchedTokens(nowSec) {
+      const r = await pool.query<{
+        token: string;
+        symbol: string;
+        launchpad: Launchpad | null;
+        creator: string | null;
+        created_block: string | number;
+        created_at: string | number;
+        watch_until: string | number;
+        watched_from_launch: boolean;
+        state_json: string;
+        updated_at: string | number;
+      }>(
+        'SELECT token, symbol, launchpad, creator, created_block, created_at, watch_until, watched_from_launch, state_json, updated_at FROM watched_tokens WHERE watch_until >= $1 ORDER BY created_at DESC LIMIT 10000',
+        [nowSec],
+      );
+      return r.rows.map((x) => ({
+        token: x.token,
+        symbol: x.symbol,
+        launchpad: x.launchpad,
+        creator: x.creator,
+        createdBlock: Number(x.created_block),
+        createdAt: Number(x.created_at),
+        watchUntil: Number(x.watch_until),
+        watchedFromLaunch: Boolean(x.watched_from_launch),
+        stateJson: x.state_json,
+        updatedAt: Number(x.updated_at),
+      }));
+    },
+    async putFirstScore(rec) {
+      const r = await pool.query<{ token: string }>(
+        'INSERT INTO first_scores (token, block, scored_at, score_version, band, score, checks_json, forced_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (token) DO NOTHING RETURNING token',
+        [
+          rec.token.toLowerCase(),
+          rec.block,
+          rec.scoredAt,
+          rec.scoreVersion,
+          rec.band,
+          rec.score,
+          JSON.stringify(rec.checks),
+          JSON.stringify(rec.forcedRules),
+        ],
+      );
+      return r.rows.length > 0;
+    },
+    async getFirstScore(token) {
+      const r = await pool.query<{
+        token: string;
+        block: string | number | null;
+        scored_at: string | number;
+        score_version: number;
+        band: Band | null;
+        score: number | null;
+        checks_json: string;
+        forced_json: string;
+      }>(
+        'SELECT token, block, scored_at, score_version, band, score, checks_json, forced_json FROM first_scores WHERE token = $1',
+        [token.toLowerCase()],
+      );
+      const x = r.rows[0];
+      if (!x) return null;
+      return {
+        token: x.token,
+        block: x.block !== null ? Number(x.block) : null,
+        scoredAt: Number(x.scored_at),
+        scoreVersion: Number(x.score_version),
+        band: x.band,
+        score: x.score !== null ? Number(x.score) : null,
+        checks: JSON.parse(x.checks_json) as FirstScoreRecord['checks'],
+        forcedRules: JSON.parse(x.forced_json) as FirstScoreRecord['forcedRules'],
+      };
+    },
+    async recordWatchGap(gap) {
+      await pool.query(
+        'INSERT INTO watch24_gaps (from_block, to_block, reason, recorded_at) VALUES ($1, $2, $3, $4)',
+        [gap.fromBlock, gap.toBlock, gap.reason, gap.recordedAt],
+      );
+    },
+    async getWatchGaps(sinceBlock, limit = 50) {
+      const sql = sinceBlock !== undefined
+        ? 'SELECT from_block, to_block, reason, recorded_at FROM watch24_gaps WHERE to_block >= $1 ORDER BY recorded_at DESC LIMIT $2'
+        : 'SELECT from_block, to_block, reason, recorded_at FROM watch24_gaps ORDER BY recorded_at DESC LIMIT $1';
+      const params = sinceBlock !== undefined ? [sinceBlock, limit] : [limit];
+      const r = await pool.query<{ from_block: string | number; to_block: string | number; reason: string; recorded_at: string | number }>(sql, params);
+      return r.rows.map((x) => ({
+        fromBlock: Number(x.from_block),
+        toBlock: Number(x.to_block),
+        reason: x.reason,
+        recordedAt: Number(x.recorded_at),
+      } satisfies WatchGap));
+    },
+
     async prune(nowMs) {
       const nowSec = Math.floor(nowMs / 1000);
       const minMinute = Math.floor(nowMs / 60_000) - 120;
@@ -310,6 +532,9 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
       const minHour = Math.floor(nowSec / 3600) * 3600 - 48 * 3600;
       const minDay = utcDay(nowMs - 2 * 86_400 * 1000);
       const minSnapMs = nowMs - REPORT_SNAPSHOT_TTL_MS;
+      const minEventSec = nowSec - 30 * 86_400;
+      const minWatchedUntil = nowSec - 7 * 86_400;
+      const minGapSec = nowSec - 7 * 86_400;
       await Promise.all([
         pool.query('DELETE FROM hits WHERE minute < $1', [minMinute]),
         pool.query('DELETE FROM nonces WHERE created_at < $1', [minNonceSec]),
@@ -317,6 +542,9 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         pool.query('DELETE FROM launch_counts WHERE hour < $1', [minHour]),
         pool.query('DELETE FROM creator_counts WHERE day < $1', [minDay]),
         pool.query('DELETE FROM creator_hour_counts WHERE hour < $1', [minHour]),
+        pool.query('DELETE FROM token_events WHERE event_at < $1', [minEventSec]),
+        pool.query('DELETE FROM watched_tokens WHERE watch_until < $1', [minWatchedUntil]),
+        pool.query('DELETE FROM watch24_gaps WHERE recorded_at < $1', [minGapSec]),
         pool.query(
           'DELETE FROM report_snapshots WHERE score_version <> $1 OR updated_at < $2 OR address IN (SELECT address FROM report_snapshots WHERE score_version = $1 ORDER BY updated_at DESC OFFSET $3)',
           [CURRENT_SCORE_VERSION, minSnapMs, REPORT_SNAPSHOT_MAX_ROWS],

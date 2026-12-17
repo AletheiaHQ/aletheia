@@ -10,7 +10,7 @@ export class RpcError extends Error {
   constructor(message: string, public code: number | 'timeout' | 'http' | 'network', public data?: string) { super(message); }
 }
 
-export type RpcPriority = 'watcher' | 'user' | 'auto';
+export type RpcPriority = 'watcher' | 'user' | 'auto' | 'watch24';
 export interface RpcPriorityRef { priority: RpcPriority }
 
 /**
@@ -42,11 +42,22 @@ interface Waiter {
 }
 const queue: Waiter[] = [];
 const recentLatencies: number[] = [];
+let totalRpcCalls = 0;
+const callsByPriority: Record<RpcPriority, number> = { watcher: 0, user: 0, auto: 0, watch24: 0 };
+
+export function rpcCallCount(): number {
+  return totalRpcCalls;
+}
+
+export function rpcCallCountsByPriority(): Record<RpcPriority, number> {
+  return { ...callsByPriority };
+}
 
 function effectiveRank(w: Waiter, now: number): number {
   const p = w.priorityRef?.priority ?? 'user';
   if (p === 'watcher') return 0;
   if (p === 'user') return 1;
+  if (p === 'watch24') return 3;
   return now - w.queuedAt >= rpcConfig.autoPromoteMs ? 1 : 2;
 }
 
@@ -131,6 +142,9 @@ export async function rpc<T>(method: string, params: unknown[], opts: { timeoutM
     // first try on the keyed endpoint (if any, and not for logs); every retry goes to the public one
     const keyed = attempt === 0 && !!rpcConfig.callUrl && method !== 'eth_getLogs';
     const t0 = Date.now();
+    totalRpcCalls++;
+    const prio: RpcPriority = priorityGetter?.()?.priority ?? 'user';
+    callsByPriority[prio]++;
     try {
       const out = await rpcOnce<T>(keyed ? rpcConfig.callUrl! : rpcConfig.url, method, params, opts);
       recordLatency(Date.now() - t0);

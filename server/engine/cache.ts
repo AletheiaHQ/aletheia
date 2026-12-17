@@ -202,6 +202,9 @@ export function createScanQueue(
     get waiting() {
       return { user: lanes.user.length, auto: lanes.auto.length, running: totalRunning() };
     },
+    isUserActive() {
+      return runningUser > 0 || lanes.user.length > 0;
+    },
   };
 }
 export type ScanQueue = ReturnType<typeof createScanQueue>;

@@ -1,5 +1,5 @@
 // Browser client for the unified Aletheia server routes. Every call resolves safely; none throws.
-import type { ScanReport, Stats, PulseData, AskReply as Reply } from '../lib/types';
+import type { ScanReport, Stats, PulseData, AskReply as Reply, TokenEventsResponse } from '../lib/types';
 export type AskReply = Reply & { left: number };
 export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy' | 'limit';
 export type ScanApiResult = {
@@ -165,6 +165,11 @@ export const api = {
 
   stats: () => call<Stats>('/api/stats'),
   pulse: () => call<PulseData>('/api/pulse'),
+  events: async (address: string, signal?: AbortSignal): Promise<TokenEventsResponse | null> => {
+    const res = await call<TokenEventsResponse>(`/v1/events/${encodeURIComponent(address)}`, { signal }, 10_000);
+    if (!res || !Array.isArray(res.events) || !Array.isArray(res.gaps)) return null;
+    return res;
+  },
   launches: (limit = 20) => call<{ launches: { token: string; symbol: string; launchpad: string; creator: string; block: number; timestamp: number; score: number | null; band: ScanReport['band']; scanned: boolean; liquidityUsd?: number | null; quoteLiquidityUsd?: number | null; launchFarm?: boolean; creatorLaunches24h?: number }[]; freshness: { head: number; indexed: number; ts: number } | null }>(`/v1/launches?limit=${limit}`),
   async health(): Promise<{ ok: boolean; db: boolean; ai: boolean; lastTickAgeSec?: number | null; rpcLatencyMs?: number | null; lagBlocks?: number | null } | null> {
     // S1: /health intentionally returns 503 when stale or DB is down; parse the JSON body on both 200 and 503

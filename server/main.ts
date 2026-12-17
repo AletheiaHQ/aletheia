@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rpcConfig, rpcStats, rpcLatencyMs, ethCall } from '../src/chain/rpc';
+import { rpcConfig, rpcStats, rpcLatencyMs, rpcCallCount, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
 import { scanToken, SERVER_SCAN_TIMEOUT_MS, retryIncompleteChecks, refreshExitOnReport, decodeString } from '../src/scan/scanToken';
 import { CURRENT_SCORE_VERSION } from '../src/scan/config';
@@ -18,6 +18,7 @@ import { createAiClient } from './ai';
 import { createReportCache, createScanQueue, isReportComplete } from './engine/cache';
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
+import { createWatch24, firstScoreFromReport, type Watch24 } from './engine/watch24';
 import { bucketLaunches, bucketCreatorHours, groupCreatorsByDay, createCreatorFarmTracker, createPulseWriter, FARM_THRESHOLD_24H } from './pulse';
 import { createUnifiedServer } from './http';
 import { isOwnToken } from './routes/context';
@@ -98,6 +99,14 @@ async function main() {
 
   let srv!: ReturnType<typeof createUnifiedServer>;
   let watcher: ReturnType<typeof startWatcher> | null = null;
+  let watch24: Watch24 | null = null;
+
+  const recordFirstCompleteScore = (r: ScanReport) => {
+    if (!r.token || !isReportComplete(r) || isOwnToken(r.token.address, config)) return;
+    const rec = firstScoreFromReport(r);
+    if (rec && store.putFirstScore) void Promise.resolve(store.putFirstScore(rec)).catch(() => {});
+    if (watch24) void watch24.enrichFromReport(r).catch(() => {});
+  };
 
   // H1: Deduplicated single-concurrency background retry for incomplete checks only (never counts against visitor scan limit)
   const partialRetryPending = new Set<string>();
@@ -124,6 +133,7 @@ async function main() {
             const complete = isReportComplete(fixed);
             if (complete && fixed.token) {
               cache.put(k, fixed);
+              recordFirstCompleteScore(fixed);
               if (!isOwnToken(fixed.token.address, config) && store.putReportSnapshot) {
                 void Promise.resolve(
                   store.putReportSnapshot(k, fixed.scoreVersion ?? CURRENT_SCORE_VERSION, fixed, Date.now()),
@@ -150,6 +160,7 @@ async function main() {
     cache.put(a, r);
     const complete = isReportComplete(r);
     if (complete && r.token) {
+      recordFirstCompleteScore(r);
       srv.scanned(a, r);
       if (lane === 'auto' && !isOwnToken(r.token.address, config)) {
         void store.logScan({
@@ -195,6 +206,7 @@ async function main() {
     freshness: () => fresh,
     lastTickAgeSec: () => watcher?.lastTickAgeSec() ?? 0,
     rpcLatencyMs: () => rpcLatencyMs(),
+    watch24Status: () => watch24?.status() ?? null,
     queueInfo: () => queue.waiting,
     tierOf,
   });
@@ -247,6 +259,31 @@ async function main() {
     onError: (e, pending) => log('pulse_batch_error', { error: String((e as Error)?.message ?? e), pending }),
   });
 
+  // Stage 2 C1: Shared 24 h watcher running at lowest RPC priority ('watch24').
+  // Initialize persisted startedAt/cursor/watched_tokens BEFORE launch watcher & warmLaunchCache so older tokens stay unwatched.
+  watch24 = createWatch24({
+    store,
+    autostart: false,
+    intervalMs: 15_000,
+    maxSpan: 2_000,
+    isUserBusy: () => queue.isUserActive(),
+    isOwnToken: (a) => isOwnToken(a, config),
+    onEvent: (ev) => {
+      srv.event(ev.token, ev);
+      log('watch24_event', { token: ev.token, type: ev.type, block: ev.block, tx: ev.txHash });
+    },
+    onTick: (info) => {
+      if (info.events > 0) log('watch24_tick', info);
+    },
+    onError: (e) => log('watch24_error', { error: String((e as Error)?.message ?? e).slice(0, 180) }),
+  });
+  try {
+    await watch24.init();
+  } catch (e) {
+    log('watch24_init_error', { error: String((e as Error)?.message ?? e).slice(0, 180) });
+  }
+  watch24.start();
+
   // Warm RAM launch cache on restart so Home ticker & /live radar aren't empty when last_block is near head
   if (lastBlockState !== null) {
     void warmLaunchCache({ cache, lookback: 6000, symbolOf })
@@ -258,6 +295,16 @@ async function main() {
             const n24 = farmTracker.count24h(l.creator, nowSec);
             l.creatorLaunches24h = n24;
             l.launchFarm = n24 >= FARM_THRESHOLD_24H;
+          }
+          if (!isOwnToken(l.token, config)) {
+            void watch24?.registerLaunch({
+              token: l.token,
+              symbol: l.symbol,
+              launchpad: l.launchpad,
+              creator: l.creator,
+              block: l.block,
+              timestamp: l.timestamp,
+            }).catch(() => {});
           }
         }
         log('cache_warmed', { launches: warmed.length });
@@ -316,7 +363,22 @@ async function main() {
         };
       });
       const added = cache.addLaunches(withSym);
-      for (const l of added) srv.launch(l);
+      for (const l of added) {
+        srv.launch(l);
+      }
+      // Register ALL launches in this batch (not just the newest 30) with watch24 so high-volume bursts never drop coverage
+      for (const l of rows) {
+        if (!isOwnToken(l.token, config)) {
+          void watch24?.registerLaunch({
+            token: l.token,
+            symbol: symMap.get(l.token.toLowerCase()) ?? short(l.token),
+            launchpad: l.launchpad,
+            creator: l.creator,
+            block: l.block,
+            timestamp: l.timestamp,
+          }).catch(() => {});
+        }
+      }
       if (added.length) log('launches', { n: added.length, totalBatch: rows.length, newest: added[0].token });
       if (config.autoScan) {
         // Catch-up guard (7.0 step 0 #5): only auto-scan launches from the last hour;
@@ -346,7 +408,14 @@ async function main() {
 
   // Log RPC slot utilization & queue length once a minute (7.0 step 0 #1)
   const rpcLogTimer = setInterval(() => {
-    log('rpc_stats', { ...rpcStats(), latencyMs: rpcLatencyMs(), queue: queue.waiting, lastTickAgeSec: watcher?.lastTickAgeSec() ?? null });
+    log('rpc_stats', {
+      ...rpcStats(),
+      rpcCalls: rpcCallCount(),
+      latencyMs: rpcLatencyMs(),
+      queue: queue.waiting,
+      lastTickAgeSec: watcher?.lastTickAgeSec() ?? null,
+      watch24: watch24?.status() ?? null,
+    });
   }, 60_000);
   rpcLogTimer.unref();
 
@@ -359,6 +428,7 @@ async function main() {
   const shutdown = async () => {
     log('shutting_down');
     watcher?.stop();
+    watch24?.stop();
     clearInterval(rpcLogTimer);
     clearInterval(pruneTimer);
     await srv.close().catch(() => {});

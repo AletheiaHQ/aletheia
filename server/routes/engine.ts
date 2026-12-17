@@ -1,9 +1,11 @@
 import { BLOCK_TIME_S } from '../../src/chain/launchpads';
+import { rpcCallCount, rpcCallCountsByPriority } from '../../src/chain/rpc';
 import { isAddress, normalise } from '../../src/lib/address';
-import type { ScanReport } from '../../src/lib/types';
+import type { ScanReport, TokenEventsResponse, TokenTimelineStatus } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION, EXIT } from '../../src/scan/config';
 import { refreshExitOnReport } from '../../src/scan/scanToken';
 import { isReportComplete } from '../engine/cache';
+import { firstScoreFromReport, WATCH_WINDOW_SEC } from '../engine/watch24';
 import type { LaunchRow } from '../types';
 import { isOwnToken, json, type RouteCtx } from './context';
 
@@ -93,6 +95,11 @@ function recordUserVisit(ctx: RouteCtx, ip: string, report: ScanReport, nowMs: n
   if (isOwnToken(report.token.address, ctx.config)) return;
   // A5: always persist last complete visitor-scanned report snapshot (never blocks or fails the scan response)
   persistVisitorSnapshot(ctx, report, nowMs);
+  // C1.3 (E7): write-once first complete score (ON CONFLICT DO NOTHING)
+  if (ctx.store.putFirstScore) {
+    const fsRec = firstScoreFromReport(report, Math.floor(nowMs / 1000));
+    if (fsRec) void Promise.resolve(ctx.store.putFirstScore(fsRec)).catch(() => {});
+  }
   if (report.score === null) return;
   const k = `${ip}:${report.token.address.toLowerCase()}`;
   const prev = userLogDedup.get(k);
@@ -120,6 +127,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     const stale = tickAge !== null && tickAge > 120;
     const ok = (!ctx.dbConfigured || db) && !stale;
     const f = ctx.freshness();
+    const w24 = ctx.watch24Status ? ctx.watch24Status() : null;
     return json({
       ok,
       db,
@@ -129,9 +137,153 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       lagBlocks: f ? f.head - f.indexed : null,
       lastTickAgeSec: tickAge,
       rpcLatencyMs: ctx.rpcLatencyMs ? ctx.rpcLatencyMs() : null,
+      rpcCalls: rpcCallCount(),
+      rpcCallsByPriority: rpcCallCountsByPriority(),
+      ...(w24 ? { watch24: w24 } : {}),
       ...ctx.cache.size,
       queue: ctx.queueInfo(),
     }, ok ? 200 : 503);
+  }
+
+  // Stage 2 C1.4: Token 24 h live timeline events & honest watcher state
+  const mEv = method === 'GET' ? /^\/v1\/events\/([^/]+)$/.exec(path) : null;
+  if (mEv) {
+    let raw: string;
+    try { raw = decodeURIComponent(mEv[1]); } catch { return json({ error: 'invalid_address' }, 400); }
+    if (!isAddress(raw)) return json({ error: 'invalid_address' }, 400);
+    const addr = normalise(raw);
+    if (isOwnToken(addr, ctx.config)) {
+      return json({
+        token: addr,
+        status: 'not_watched_from_launch',
+        watchedFromLaunch: false,
+        watchStartAt: null,
+        watchUntilAt: null,
+        watcherStartedAt: null,
+        watcherBehind: false,
+        watcherLagSec: null,
+        gaps: [],
+        events: [],
+      } satisfies TokenEventsResponse);
+    }
+
+    const nowSec = Math.floor(now() / 1000);
+    let watchedRow: Awaited<ReturnType<NonNullable<typeof ctx.store.getWatchedToken>>> = null;
+    let eventsPage: { events: TokenEventsResponse['events']; total: number } = { events: [], total: 0 };
+    let watcherSinceState: number | null = null;
+    let watcherFirstBlockState: number | null = null;
+    // L45.4: Never hide DB errors behind HTTP 200 empty list or not_watched_from_launch — return 503!
+    try {
+      const resAll = await Promise.all([
+        ctx.store.getWatchedToken ? ctx.store.getWatchedToken(addr) : Promise.resolve(null),
+        ctx.store.getTokenEventsPage
+          ? ctx.store.getTokenEventsPage(addr, 100)
+          : ctx.store.getTokenEvents
+            ? ctx.store.getTokenEvents(addr, 100).then((evs) => ({ events: evs, total: evs.length }))
+            : Promise.resolve({ events: [], total: 0 }),
+        ctx.store.getState('watch24_since'),
+        ctx.store.getState('watch24_first_block'),
+      ]);
+      watchedRow = resAll[0];
+      eventsPage = resAll[1];
+      watcherSinceState = resAll[2];
+      watcherFirstBlockState = resAll[3];
+    } catch {
+      return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
+    const events = eventsPage.events;
+    const total = eventsPage.total;
+    const w24 = ctx.watch24Status ? ctx.watch24Status() : null;
+    const watcherStartedAt = w24?.startedAt ?? watcherSinceState ?? null;
+    const watcherFirstBlock = w24?.firstBlock ?? watcherFirstBlockState ?? null;
+
+    let stoppedGap: { fromBlock: number; toBlock: number; reason: string } | null = null;
+    if (watchedRow?.stateJson) {
+      try {
+        const parsed = JSON.parse(watchedRow.stateJson) as { gapStopped?: { fromBlock: number; toBlock: number; reason: string } | null };
+        if (parsed?.gapStopped && typeof parsed.gapStopped.fromBlock === 'number' && typeof parsed.gapStopped.toBlock === 'number') {
+          stoppedGap = parsed.gapStopped;
+        }
+      } catch { /* ignore malformed stateJson */ }
+    }
+
+    let watchStartAt: number | null = watchedRow?.createdAt ?? null;
+    let watchUntilAt: number | null = watchedRow?.watchUntil ?? null;
+    let createdBlock: number | null = watchedRow?.createdBlock ?? null;
+    let knownLaunchpad = watchedRow?.launchpad ?? null;
+    if (watchStartAt === null || knownLaunchpad === null) {
+      const rep = ctx.cache.last(addr) ?? (await ctx.store.getReportSnapshot?.(addr, CURRENT_SCORE_VERSION).catch(() => null)) ?? null;
+      if (rep?.token) {
+        if (knownLaunchpad === null) knownLaunchpad = rep.token.launchpad ?? null;
+        if (createdBlock === null && rep.token.createdBlock) createdBlock = rep.token.createdBlock;
+        if (watchStartAt === null && rep.token.createdAtTs && Number.isFinite(rep.token.createdAtTs)) {
+          watchStartAt = rep.token.createdAtTs;
+          watchUntilAt = watchStartAt + WATCH_WINDOW_SEC;
+        }
+      }
+      if (watchStartAt === null || knownLaunchpad === null) {
+        const l = ctx.cache.launches(300).find((x) => x.token.toLowerCase() === addr);
+        if (l) {
+          if (knownLaunchpad === null) knownLaunchpad = l.launchpad ?? null;
+          if (createdBlock === null && l.block) createdBlock = l.block;
+          if (watchStartAt === null && l.timestamp > 0) {
+            watchStartAt = l.timestamp;
+            watchUntilAt = watchStartAt + WATCH_WINDOW_SEC;
+          }
+        }
+      }
+    }
+
+    // P5 & P6 & L45.3: Only a persisted watched_tokens row may give 'watching' or 'ended' (stoppedGap forces 'ended').
+    // A brand-new launchpad token (<= 2 min old and block >= watch24_first_block) gets 'starting'; everything else gets 'not_watched_from_launch'.
+    let watchedFromLaunch = false;
+    let status: TokenTimelineStatus = 'not_watched_from_launch';
+    if (watchedRow) {
+      watchedFromLaunch = watchedRow.watchedFromLaunch;
+      if (!watchedFromLaunch) {
+        status = 'not_watched_from_launch';
+      } else if (stoppedGap || nowSec >= watchedRow.watchUntil) {
+        status = 'ended';
+      } else {
+        status = 'watching';
+      }
+    } else if (
+      knownLaunchpad !== null &&
+      watchStartAt !== null &&
+      nowSec - watchStartAt >= 0 &&
+      nowSec - watchStartAt <= 120 &&
+      (watcherFirstBlock === null || createdBlock === null || createdBlock >= watcherFirstBlock)
+    ) {
+      watchedFromLaunch = true;
+      status = 'starting';
+    } else {
+      watchedFromLaunch = false;
+      status = 'not_watched_from_launch';
+    }
+
+    let gaps: TokenEventsResponse['gaps'] = [];
+    try {
+      gaps = ctx.store.getWatchGaps
+        ? await ctx.store.getWatchGaps(createdBlock ?? undefined, 20)
+        : [];
+    } catch {
+      return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
+
+    return json({
+      token: addr,
+      status,
+      watchedFromLaunch,
+      watchStartAt,
+      watchUntilAt,
+      watcherStartedAt,
+      watcherBehind: Boolean(w24?.behind),
+      watcherLagSec: w24 ? w24.lagSec : null,
+      gaps,
+      ...(stoppedGap ? { stoppedGap } : {}),
+      events,
+      total,
+    } satisfies TokenEventsResponse, 200, { 'cache-control': 'no-store' });
   }
 
   if (method === 'GET' && path === '/v1/launches') {

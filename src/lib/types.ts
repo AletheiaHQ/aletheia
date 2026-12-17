@@ -135,3 +135,63 @@ export interface PulseData {
   countingSince: number | null;
 }
 export interface Stats { scansToday: number; autoScansToday?: number; recent: { address: string; symbol: string; score: number | null; band: string | null; at: number }[] }
+
+export type TokenEventType =
+  | 'creator_sell'
+  | 'top10_sell'
+  | 'sniper_dump'
+  | 'liquidity_drop'
+  | 'fee_change'
+  | 'wash_pattern'
+  | 'died';
+
+export interface TokenEvent {
+  eventKey: string;
+  token: string;
+  type: TokenEventType;
+  block: number;
+  txHash: string;
+  logIndex: number;
+  /** Real block timestamp in Unix seconds. */
+  eventAt: number;
+  /** Plain factual sentence (never "scam" or "rug"). */
+  sentence: string;
+  data: Record<string, unknown>;
+}
+
+export interface WatchGap {
+  fromBlock: number;
+  toBlock: number;
+  reason: string;
+  recordedAt: number;
+}
+
+export type TokenTimelineStatus = 'starting' | 'watching' | 'ended' | 'not_watched_from_launch' | 'unavailable';
+
+export interface TokenEventsResponse {
+  token: string;
+  status: TokenTimelineStatus;
+  watchedFromLaunch: boolean;
+  watchStartAt: number | null;
+  watchUntilAt: number | null;
+  watcherStartedAt: number | null;
+  watcherBehind: boolean;
+  watcherLagSec: number | null;
+  gaps: WatchGap[];
+  /** Present when watching stopped early for this token because a block range during its 24 h window could not be read. */
+  stoppedGap?: { fromBlock: number; toBlock: number; reason: string } | null;
+  events: TokenEvent[];
+  /** Real total number of stored events for this token (events may cap top10_sell to newest 100 while always returning all other types). */
+  total?: number;
+}
+
+export interface FirstScoreRecord {
+  token: string;
+  block: number | null;
+  scoredAt: number;
+  scoreVersion: number;
+  band: Band | null;
+  score: number | null;
+  checks: { id: CheckId; level: Level; value: string }[];
+  forcedRules: ForcedHigh[];
+}

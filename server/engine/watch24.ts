@@ -1,0 +1,1841 @@
+// Stage 2 C1: Shared 24 h activity watcher for Elysium launches.
+// Uses ONE shared eth_getLogs reader per PoolManager per block range (never polling per token),
+// runs at the lowest RPC priority ('watch24'), splits ranges on -32005 (10,000-log limit),
+// retries failed ranges without skipping (recording a watch24_gap only when truly abandoned),
+// updates per-log state transactionally after DB writes succeed, and emits deduplicated events.
+import type { FirstScoreRecord, Launchpad, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
+import {
+  BURN_ADDRESSES,
+  INITIALIZE_TOPIC,
+  LAUNCHPADS,
+  launchpadOfInit,
+  POOL_MANAGERS,
+  TRANSFER_TOPIC,
+  type RpcLog,
+} from '../../src/chain/launchpads';
+import {
+  amountsInRange,
+  ELEOS_POOL_MANAGER,
+  hypeUsdPrice,
+  launchpadPoolKey,
+  MODIFY_LIQUIDITY_TOPIC,
+  NATIVE_HYPE,
+  SHARED_POOL_MANAGER,
+  SWAP_TOPIC,
+  USDC_ADDRESS,
+  WHYPE_ADDRESS,
+} from '../../src/chain/poolState';
+import { blockTimestamp, getCode, rpc, RpcError } from '../../src/chain/rpc';
+import { headInfo as chainHead } from '../../src/chain/launches';
+import { fromWord, isWalletCode, short } from '../../src/lib/address';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
+import { V4_POSITION_MANAGER } from '../../src/scan/otherPools';
+import { forcedHighList, isReportComplete } from '../../src/scan/score';
+import type { HoldersResult } from '../../src/scan/checks/holders';
+import type { AppStore, WatchedTokenRow } from '../types';
+import { runWithRpcPriority } from './rpcPriority';
+
+export const WATCH_WINDOW_SEC = 86_400;
+/** Rolling aggregation window for split creator_sell / top10_sell events (60 minutes). */
+export const SPLIT_SELL_WINDOW_SEC = 3_600;
+export const SNIPER_DUMP_WINDOW_SEC = 120;
+export const SELL_THRESHOLD_PCT = 1.0;
+export const LIQUIDITY_DROP_STEP = 0.30;
+export const LIQUIDITY_REARM_RATIO = 0.80;
+export const LIQUIDITY_REARM_SEC = 600; // 10 minutes continuously >= 80% of peak
+export const MIN_PEAK_QUOTE_USD = 50;
+export const FEE_CHANGE_MIN_PPM = 1_000; // 0.1%
+export const WASH_WINDOW_SEC = 300; // 5 minutes
+export const WASH_COOLDOWN_SEC = 4 * 3_600;
+export const DEFAULT_MAX_RANGE_FAIL_MS = 60 * 60 * 1000; // 60 minutes while head still works
+export const DEFAULT_MAX_CATCHUP_BLOCKS = 250_000;
+export const LIVE_BALANCES_CAP = 200;
+export const DUST_BALANCE_PPM = 500; // 0.05% of supply
+export const RECENT_BUYS_CAP = 100;
+
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+const DYNAMIC_FEE_FLAG = 0x800000;
+const BURN_SET = new Set(BURN_ADDRESSES.map((a) => a.toLowerCase()));
+const KNOWN_CONTRACTS = new Set<string>([
+  SHARED_POOL_MANAGER.toLowerCase(),
+  ELEOS_POOL_MANAGER.toLowerCase(),
+  V4_POSITION_MANAGER.toLowerCase(),
+  ...Object.values(LAUNCHPADS).flatMap((l) => [l.poolManager, l.hook, l.launcher].map((a) => a.toLowerCase())),
+]);
+const USD_STABLES = new Set<string>([USDC_ADDRESS.toLowerCase()]);
+
+const hex = (n: number) => '0x' + n.toString(16);
+const isLogLimitErr = (e: unknown): boolean =>
+  e instanceof RpcError &&
+  (e.code === -32005 || /block range|more than \d+ results|logs count limit|too many|limit exceeded/i.test(e.message));
+
+function signed256(hex64: string): bigint {
+  let v = BigInt('0x' + hex64);
+  if (v >= 1n << 255n) v -= 1n << 256n;
+  return v;
+}
+
+function fmtPct(pct: number): string {
+  const r = Math.round(pct * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+
+function fmtFeePct(ppm: number): string {
+  const pct = ppm / 10_000;
+  const r = Math.round(pct * 100) / 100;
+  return Number.isInteger(r) ? String(r) : String(r);
+}
+
+export interface WatchedPoolState {
+  poolId: string;
+  poolManager: string;
+  currency0: string;
+  currency1: string;
+  tokenIs1: boolean;
+  quoteDecimals: number;
+  quoteIsUsdStable: boolean;
+  quoteHuman: number;
+  activeLiq: string;
+  sqrtPriceX96: string;
+  lastTick: number | null;
+  lastFeePpm: number | null;
+  isPrimary: boolean;
+}
+
+/** Compact tuple [timestampSec, pctOfSupply] */
+type SellTuple = [number, number];
+/** Compact tuple [wallet, timestampSec, pctOfSupply] */
+type SniperTuple = [string, number, number];
+/** Compact tuple [buyTs, buyPpmOfSupply, sellPpmOfSupply] (1 ppm = 0.0001% of supply). */
+type RecentBuyTuple = [number, number, number];
+/** Compact tuple [wallet, buyTs, sellTs] */
+type RoundTripTuple = [string, number, number];
+
+export interface WatchedTokenState {
+  supply: string;
+  decimals: number;
+  pools: WatchedPoolState[];
+  /** Capped at 30 launch-block buyers to keep state_json compact. */
+  firstBlockBuyers: string[];
+  /** Single live EOA balance map (capped at 200 wallets, dropping < 0.05% dust first) used for live top-10 ranking. */
+  liveBalances: Record<string, string>;
+  /** Peak pool quote depth denominated in native quote currency (HYPE for HYPE/WHYPE pools, USD for USDC pools). */
+  peakQuote: number;
+  /** Lowest quote depth already reported as liquidity_drop (null until first drop or after 10-min >=80% re-arm). */
+  lowAlertQuote: number | null;
+  /** Timestamp when quote first stayed >= 80% of peakQuote continuously (resets if quote dips below 80%). */
+  rearmSinceTs: number | null;
+  peakTick: number | null;
+  hadTrades: boolean;
+  diedFired: boolean;
+  creatorSells: SellTuple[];
+  top10Sells: Record<string, SellTuple[]>;
+  sniperSells: SniperTuple[];
+  lastSniperDumpAt: number | null;
+  /** Rolling 5-min buys per wallet: [buyTs, buyWei, sellWei], capped at 25 newest. */
+  recentBuys: Record<string, RecentBuyTuple>;
+  /** Wallets that bought and sold >= 50% back within the same 5-min window: [wallet, buyTs, sellTs]. */
+  roundTrips: RoundTripTuple[];
+  washWinStartTs: number | null;
+  washWinStartPrice: number | null;
+  washWinSwaps: number;
+  /** Capped at 4 unique buyers (we only test <= 3). */
+  washWinBuyers: string[];
+  lastWashAt: number | null;
+  /** High-water mark of the last log applied to this token's state (idempotent rewind protection). */
+  lastLogBlock: number;
+  lastLogIndex: number;
+  /** Set when watching stops early because a block gap overlapped this token's watch window (L45.3). */
+  gapStopped?: { fromBlock: number; toBlock: number; reason: string } | null;
+}
+
+interface WatchedTokenMem {
+  token: string;
+  symbol: string;
+  launchpad: Launchpad | null;
+  creator: string | null;
+  createdBlock: number;
+  createdAt: number;
+  watchUntil: number;
+  watchedFromLaunch: boolean;
+  state: WatchedTokenState;
+  dirty: boolean;
+}
+
+export interface RegisterLaunchInput {
+  token: string;
+  symbol: string;
+  launchpad: Launchpad | null;
+  creator: string | null;
+  block: number;
+  timestamp: number;
+  poolId?: string | null;
+  poolManager?: string | null;
+  currency0?: string | null;
+  currency1?: string | null;
+  initSqrtPriceX96?: string | null;
+  initTick?: number | null;
+  initFeePpm?: number | null;
+  supply?: string | null;
+  decimals?: number;
+  firstBlockBuyers?: string[];
+  /** Ignored for live top-10 ranking (P8); retained as optional field for caller compatibility. */
+  top10?: string[];
+  watchedFromLaunch?: boolean;
+}
+
+export interface Watch24Status {
+  startedAt: number | null;
+  firstBlock: number | null;
+  lastBlock: number | null;
+  watching: number;
+  lagBlocks: number;
+  lagSec: number;
+  behind: boolean;
+  ticks: number;
+  eventsEmitted: number;
+  eventsByType: Record<TokenEventType, number>;
+  lastError: string | null;
+  stateWrites: number;
+  stateWriteBytes: number;
+}
+
+export interface Watch24Opts {
+  store: AppStore;
+  intervalMs?: number;
+  maxSpan?: number;
+  maxRangeFailMs?: number;
+  maxCatchupBlocks?: number;
+  liveBalancesCap?: number;
+  recentBuysCap?: number;
+  autostart?: boolean;
+  now?: () => number;
+  isUserBusy?: () => boolean;
+  isOwnToken?: (address: string) => boolean;
+  head?: () => Promise<{ head: number; ts: number }>;
+  getLogs?: (filter: { address: string | string[]; topics: (string | string[] | null)[]; fromBlock: number; toBlock: number }) => Promise<RpcLog[]>;
+  blockTs?: (blockNum: number) => Promise<number>;
+  isContract?: (address: string) => Promise<boolean>;
+  txFrom?: (txHash: string) => Promise<string | null>;
+  hypePriceUsd?: () => Promise<number | null>;
+  onEvent?: (ev: TokenEvent) => void;
+  onTick?: (info: { from: number; to: number; head: number; watching: number; events: number; ms: number }) => void;
+  onError?: (err: unknown) => void;
+}
+
+/** Builds a FirstScoreRecord from a complete ScanReport (E7 first bullet, write-once). Uses report.scannedAt for scoredAt (P20). */
+export function firstScoreFromReport(report: ScanReport, nowSec = Math.floor(Date.now() / 1000)): FirstScoreRecord | null {
+  if (!report.token || !isReportComplete(report)) return null;
+  const parsedScanSec = report.scannedAt ? Math.floor(Date.parse(report.scannedAt) / 1000) : NaN;
+  const scoredAt = Number.isFinite(parsedScanSec) && parsedScanSec > 0 ? parsedScanSec : nowSec;
+  return {
+    token: report.token.address.toLowerCase(),
+    block: report.readAtBlock ?? null,
+    scoredAt,
+    scoreVersion: report.scoreVersion ?? CURRENT_SCORE_VERSION,
+    band: report.band,
+    score: report.score,
+    checks: report.checks.map((c) => ({ id: c.id, level: c.level, value: c.value })),
+    forcedRules: forcedHighList(report),
+  };
+}
+
+function emptyState(supply: string, decimals: number, primaryPool: WatchedPoolState | null, firstBlockBuyers: string[] = []): WatchedTokenState {
+  return {
+    supply,
+    decimals,
+    pools: primaryPool ? [primaryPool] : [],
+    firstBlockBuyers: [...new Set(firstBlockBuyers.map((a) => a.toLowerCase()))].slice(0, 30),
+    liveBalances: {},
+    peakQuote: 0,
+    lowAlertQuote: null,
+    rearmSinceTs: null,
+    peakTick: primaryPool?.lastTick ?? null,
+    hadTrades: false,
+    diedFired: false,
+    creatorSells: [],
+    top10Sells: {},
+    sniperSells: [],
+    lastSniperDumpAt: null,
+    recentBuys: {},
+    roundTrips: [],
+    washWinStartTs: null,
+    washWinStartPrice: null,
+    washWinSwaps: 0,
+    washWinBuyers: [],
+    lastWashAt: null,
+    lastLogBlock: 0,
+    lastLogIndex: -1,
+  };
+}
+
+/** Normalizes any persisted state JSON (including older schemas) cleanly into WatchedTokenState. */
+function hydrateState(raw: Record<string, unknown>): WatchedTokenState {
+  const normSellArr = (arr: unknown): SellTuple[] => {
+    if (!Array.isArray(arr)) return [];
+    const out: SellTuple[] = [];
+    for (const item of arr) {
+      if (Array.isArray(item) && item.length >= 2) {
+        out.push([Number(item[0]), Number(item[1])]);
+      } else if (item && typeof item === 'object' && 'ts' in item && 'pct' in item) {
+        out.push([Number((item as { ts: number }).ts), Number((item as { pct: number }).pct)]);
+      }
+    }
+    return out;
+  };
+  const top10Sells: Record<string, SellTuple[]> = {};
+  if (raw.top10Sells && typeof raw.top10Sells === 'object') {
+    for (const [k, v] of Object.entries(raw.top10Sells as Record<string, unknown>)) {
+      const list = normSellArr(v);
+      if (list.length) top10Sells[k.toLowerCase()] = list;
+    }
+  }
+  const sniperSells: SniperTuple[] = [];
+  if (Array.isArray(raw.sniperSells)) {
+    for (const item of raw.sniperSells) {
+      if (Array.isArray(item) && item.length >= 3) {
+        sniperSells.push([String(item[0]).toLowerCase(), Number(item[1]), Number(item[2])]);
+      } else if (item && typeof item === 'object' && 'wallet' in item) {
+        const o = item as { wallet: string; ts: number; pct: number };
+        sniperSells.push([o.wallet.toLowerCase(), Number(o.ts), Number(o.pct)]);
+      }
+    }
+  }
+  const recentBuys: Record<string, RecentBuyTuple> = {};
+  if (raw.recentBuys && typeof raw.recentBuys === 'object') {
+    for (const [k, v] of Object.entries(raw.recentBuys as Record<string, unknown>)) {
+      if (Array.isArray(v) && v.length >= 3) {
+        recentBuys[k.toLowerCase()] = [Number(v[0]), Number(v[1]) || 0, Number(v[2]) || 0];
+      }
+    }
+  }
+  const roundTrips: RoundTripTuple[] = [];
+  if (Array.isArray(raw.roundTrips)) {
+    for (const r of raw.roundTrips) {
+      if (Array.isArray(r) && r.length >= 3) {
+        roundTrips.push([String(r[0]).toLowerCase(), Number(r[1]), Number(r[2])]);
+      }
+    }
+  }
+  return {
+    supply: typeof raw.supply === 'string' ? raw.supply : (1_000_000_000n * 10n ** 18n).toString(),
+    decimals: typeof raw.decimals === 'number' ? raw.decimals : 18,
+    pools: Array.isArray(raw.pools) ? (raw.pools as WatchedPoolState[]) : [],
+    firstBlockBuyers: Array.isArray(raw.firstBlockBuyers) ? (raw.firstBlockBuyers as string[]).slice(0, 20) : [],
+    liveBalances: raw.liveBalances && typeof raw.liveBalances === 'object' ? (raw.liveBalances as Record<string, string>) : {},
+    peakQuote: typeof raw.peakQuote === 'number' ? raw.peakQuote : 0,
+    lowAlertQuote: typeof raw.lowAlertQuote === 'number' ? raw.lowAlertQuote : null,
+    rearmSinceTs: typeof raw.rearmSinceTs === 'number' ? raw.rearmSinceTs : null,
+    peakTick: typeof raw.peakTick === 'number' ? raw.peakTick : null,
+    hadTrades: Boolean(raw.hadTrades),
+    diedFired: Boolean(raw.diedFired),
+    creatorSells: normSellArr(raw.creatorSells),
+    top10Sells,
+    sniperSells,
+    lastSniperDumpAt: typeof raw.lastSniperDumpAt === 'number' ? raw.lastSniperDumpAt : null,
+    recentBuys,
+    roundTrips,
+    washWinStartTs: typeof raw.washWinStartTs === 'number' ? raw.washWinStartTs : null,
+    washWinStartPrice: typeof raw.washWinStartPrice === 'number' ? raw.washWinStartPrice : null,
+    washWinSwaps: typeof raw.washWinSwaps === 'number' ? raw.washWinSwaps : 0,
+    washWinBuyers: Array.isArray(raw.washWinBuyers) ? (raw.washWinBuyers as string[]).slice(0, 4) : [],
+    lastWashAt: typeof raw.lastWashAt === 'number' ? raw.lastWashAt : null,
+    lastLogBlock: typeof raw.lastLogBlock === 'number' ? raw.lastLogBlock : 0,
+    lastLogIndex: typeof raw.lastLogIndex === 'number' ? raw.lastLogIndex : -1,
+    gapStopped:
+      raw.gapStopped && typeof raw.gapStopped === 'object'
+        ? (raw.gapStopped as { fromBlock: number; toBlock: number; reason: string })
+        : null,
+  };
+}
+
+function defaultPoolForLaunch(input: RegisterLaunchInput): WatchedPoolState | null {
+  const tok = input.token.toLowerCase();
+  if (input.poolId && input.poolManager) {
+    const c0 = (input.currency0 ?? NATIVE_HYPE).toLowerCase();
+    const c1 = (input.currency1 ?? tok).toLowerCase();
+    const tokenIs1 = c1 === tok;
+    const quoteAddr = tokenIs1 ? c0 : c1;
+    const quoteIsUsdStable = USD_STABLES.has(quoteAddr);
+    return {
+      poolId: input.poolId.toLowerCase(),
+      poolManager: input.poolManager.toLowerCase(),
+      currency0: c0,
+      currency1: c1,
+      tokenIs1,
+      quoteDecimals: quoteIsUsdStable ? 6 : 18,
+      quoteIsUsdStable,
+      quoteHuman: 0,
+      activeLiq: '0',
+      sqrtPriceX96: input.initSqrtPriceX96 ?? '0',
+      lastTick: input.initTick ?? null,
+      lastFeePpm: input.initFeePpm ?? null,
+      isPrimary: true,
+    };
+  }
+  if (input.launchpad) {
+    const key = launchpadPoolKey(tok, input.launchpad);
+    return {
+      poolId: key.poolId.toLowerCase(),
+      poolManager: key.poolManager.toLowerCase(),
+      currency0: key.currency0.toLowerCase(),
+      currency1: key.currency1.toLowerCase(),
+      tokenIs1: key.tokenIs1,
+      quoteDecimals: 18,
+      quoteIsUsdStable: false,
+      quoteHuman: 0,
+      activeLiq: key.defaultLiquidity.toString(),
+      sqrtPriceX96: input.initSqrtPriceX96 ?? '0',
+      lastTick: input.initTick ?? null,
+      lastFeePpm: input.initFeePpm ?? null,
+      isPrimary: true,
+    };
+  }
+  return null;
+}
+
+function parseInitData(data: string): { feePpm: number | null; sqrtPriceX96: string; tick: number | null } {
+  const raw = data.replace(/^0x/, '');
+  if (raw.length < 320) return { feePpm: null, sqrtPriceX96: '0', tick: null };
+  const feeRaw = Number(BigInt('0x' + raw.slice(0, 64)));
+  const feePpm = feeRaw === DYNAMIC_FEE_FLAG ? null : feeRaw;
+  const sqrtPriceX96 = BigInt('0x' + raw.slice(192, 256)).toString();
+  const tick = Number(signed256(raw.slice(256, 320)));
+  return { feePpm, sqrtPriceX96, tick };
+}
+
+function tickToPrice(tick: number, tokenIs1: boolean): number {
+  return tokenIs1 ? Math.pow(1.0001, -tick) : Math.pow(1.0001, tick);
+}
+
+function isQuoteSupported(addr: string): boolean {
+  const a = addr.toLowerCase();
+  return a === NATIVE_HYPE || a === WHYPE_ADDRESS.toLowerCase() || USD_STABLES.has(a);
+}
+
+/** L45.1: Single balance cap shared identically in memory and persisted state.
+ *  Keeps up to `cap` wallets (default 200); when over cap, drops balances below 0.05% of supply first. */
+function trimLiveBalances(st: WatchedTokenState, cap: number): void {
+  const keys = Object.keys(st.liveBalances);
+  if (keys.length <= cap) return;
+  const entries = keys
+    .map((k) => [k, BigInt(st.liveBalances[k])] as const)
+    .filter(([, v]) => v > 0n);
+  if (entries.length <= cap) {
+    st.liveBalances = Object.fromEntries(entries.map(([k, v]) => [k, '0x' + v.toString(16)]));
+    return;
+  }
+  let supply = 0n;
+  try { supply = BigInt(st.supply || '0'); } catch { supply = 0n; }
+  const dustWei = supply > 0n ? (supply * BigInt(DUST_BALANCE_PPM)) / 1_000_000n : 0n;
+  const aboveDust = dustWei > 0n ? entries.filter(([, v]) => v >= dustWei) : entries;
+  let kept: readonly (readonly [string, bigint])[];
+  if (aboveDust.length >= cap) {
+    kept = [...aboveDust].sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0)).slice(0, cap);
+  } else {
+    // Dropped dust first; if still room under cap, keep largest remaining balances in rank order
+    const belowDust = dustWei > 0n
+      ? entries.filter(([, v]) => v < dustWei).sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0))
+      : [];
+    kept = [...aboveDust, ...belowDust.slice(0, cap - aboveDust.length)];
+  }
+  st.liveBalances = Object.fromEntries(kept.map(([k, v]) => [k, '0x' + v.toString(16)]));
+}
+
+/** Prunes expired rolling windows and enforces identical caps in memory & saved state (P12, P19, L45.1). */
+function pruneTransientState(st: WatchedTokenState, refTs: number, liveCap = LIVE_BALANCES_CAP, recentCap = RECENT_BUYS_CAP): void {
+  if (st.creatorSells.length) {
+    st.creatorSells = st.creatorSells.filter((s) => refTs - s[0] <= SPLIT_SELL_WINDOW_SEC);
+  }
+  for (const [k, list] of Object.entries(st.top10Sells)) {
+    const kept = list.filter((s) => refTs - s[0] <= SPLIT_SELL_WINDOW_SEC);
+    if (kept.length) st.top10Sells[k] = kept;
+    else delete st.top10Sells[k];
+  }
+  if (st.sniperSells.length) {
+    st.sniperSells = st.sniperSells.filter((s) => refTs - s[1] <= SNIPER_DUMP_WINDOW_SEC);
+  }
+  if (st.lastWashAt !== null && refTs - st.lastWashAt < WASH_COOLDOWN_SEC - WASH_WINDOW_SEC) {
+    // Wash detection is in its 4 h cooldown; no need to persist wash buffers until 5 min before cooldown ends
+    st.recentBuys = {};
+    st.roundTrips = [];
+    st.washWinBuyers = [];
+    st.washWinStartTs = null;
+    st.washWinStartPrice = null;
+    st.washWinSwaps = 0;
+  } else {
+    const buyEntries = Object.entries(st.recentBuys).filter(([, v]) => refTs - v[0] <= WASH_WINDOW_SEC);
+    if (buyEntries.length > recentCap) {
+      buyEntries.sort((a, b) => b[1][0] - a[1][0]);
+      st.recentBuys = Object.fromEntries(buyEntries.slice(0, recentCap));
+    } else {
+      st.recentBuys = Object.fromEntries(buyEntries);
+    }
+    if (st.roundTrips.length) {
+      st.roundTrips = st.roundTrips.filter((r) => refTs - r[1] <= WASH_WINDOW_SEC).slice(-10);
+    }
+    if (st.washWinBuyers.length > 4) {
+      st.washWinBuyers = st.washWinBuyers.slice(0, 4);
+    }
+  }
+  if (st.firstBlockBuyers.length > 20) {
+    st.firstBlockBuyers = st.firstBlockBuyers.slice(0, 20);
+  }
+  trimLiveBalances(st, liveCap);
+  for (const p of st.pools) {
+    p.quoteHuman = Math.round(p.quoteHuman * 1e6) / 1e6;
+  }
+}
+
+/** Strips default/empty fields before JSON persistence so state_json stays minimal (P19). */
+function serializeState(st: WatchedTokenState): string {
+  const out: Record<string, unknown> = {
+    supply: st.supply,
+    pools: st.pools,
+    peakQuote: Math.round(st.peakQuote * 1e6) / 1e6,
+    lastLogBlock: st.lastLogBlock,
+    lastLogIndex: st.lastLogIndex,
+  };
+  if (st.decimals !== 18) out.decimals = st.decimals;
+  if (st.firstBlockBuyers.length) out.firstBlockBuyers = st.firstBlockBuyers;
+  if (Object.keys(st.liveBalances).length) out.liveBalances = st.liveBalances;
+  if (st.lowAlertQuote !== null) out.lowAlertQuote = Math.round(st.lowAlertQuote * 1e6) / 1e6;
+  if (st.rearmSinceTs !== null) out.rearmSinceTs = st.rearmSinceTs;
+  if (st.peakTick !== null) out.peakTick = st.peakTick;
+  if (st.hadTrades) out.hadTrades = true;
+  if (st.diedFired) out.diedFired = true;
+  if (st.creatorSells.length) out.creatorSells = st.creatorSells;
+  if (Object.keys(st.top10Sells).length) out.top10Sells = st.top10Sells;
+  if (st.sniperSells.length) out.sniperSells = st.sniperSells;
+  if (st.lastSniperDumpAt !== null) out.lastSniperDumpAt = st.lastSniperDumpAt;
+  if (Object.keys(st.recentBuys).length) out.recentBuys = st.recentBuys;
+  if (st.roundTrips.length) out.roundTrips = st.roundTrips;
+  if (st.washWinStartTs !== null) {
+    out.washWinStartTs = st.washWinStartTs;
+    out.washWinStartPrice = st.washWinStartPrice;
+    out.washWinSwaps = st.washWinSwaps;
+    if (st.washWinBuyers.length) out.washWinBuyers = st.washWinBuyers;
+  }
+  if (st.lastWashAt !== null) out.lastWashAt = st.lastWashAt;
+  if (st.gapStopped) out.gapStopped = st.gapStopped;
+  return JSON.stringify(out);
+}
+
+export function createWatch24(opts: Watch24Opts) {
+  const intervalMs = opts.intervalMs ?? 15_000;
+  const maxSpan = opts.maxSpan ?? 2_000;
+  const maxRangeFailMs = opts.maxRangeFailMs ?? DEFAULT_MAX_RANGE_FAIL_MS;
+  const maxCatchupBlocks = opts.maxCatchupBlocks ?? DEFAULT_MAX_CATCHUP_BLOCKS;
+  const liveCap = opts.liveBalancesCap ?? LIVE_BALANCES_CAP;
+  const recentCap = opts.recentBuysCap ?? RECENT_BUYS_CAP;
+  const now = opts.now ?? Date.now;
+  const headFn = opts.head ?? chainHead;
+  const getLogsRaw = opts.getLogs ?? (async (f) =>
+    rpc<RpcLog[]>('eth_getLogs', [{
+      address: f.address,
+      topics: f.topics,
+      fromBlock: hex(f.fromBlock),
+      toBlock: hex(f.toBlock),
+    }], { timeoutMs: 12_000, retries: 2 }));
+  const blockTsFn = opts.blockTs ?? blockTimestamp;
+
+  // Bounded caches for VERIFIED contract checks and VERIFIED tx.from lookups (never cache failed reads — P2)
+  const codeCache = new Map<string, boolean>();
+  const txFromCache = new Map<string, string>();
+  let cachedHypeUsd: { price: number; at: number } | null = null;
+
+  const isContractFn = async (addr: string): Promise<boolean> => {
+    const a = addr.toLowerCase();
+    if (a === ZERO_ADDR || BURN_SET.has(a)) return true;
+    if (KNOWN_CONTRACTS.has(a)) return true;
+    const hit = codeCache.get(a);
+    if (hit !== undefined) return hit;
+    // P2: Do NOT swallow RPC errors or cache false on failure — throw so the range is retried.
+    const res = opts.isContract
+      ? await opts.isContract(a)
+      : !isWalletCode(await getCode(a));
+    if (codeCache.size > 10_000) codeCache.clear();
+    codeCache.set(a, res);
+    return res;
+  };
+
+  const txFromFn = async (txHash: string): Promise<string> => {
+    const h = txHash.toLowerCase();
+    const hit = txFromCache.get(h);
+    if (hit !== undefined) return hit;
+    // P2: Do NOT swallow RPC errors or cache null — throw so the range is retried.
+    let from: string | null;
+    if (opts.txFrom) {
+      from = await opts.txFrom(h);
+    } else {
+      const tx = await rpc<{ from?: string } | null>('eth_getTransactionByHash', [h], { timeoutMs: 8_000, retries: 1 });
+      from = tx?.from ? tx.from.toLowerCase() : null;
+    }
+    if (!from) {
+      throw new RpcError(`eth_getTransactionByHash returned null for ${h}`, 'network');
+    }
+    const clean = from.toLowerCase();
+    if (txFromCache.size > 5_000) txFromCache.clear();
+    txFromCache.set(h, clean);
+    return clean;
+  };
+
+  const getHypeUsd = async (): Promise<number> => {
+    const nowMs = now();
+    if (cachedHypeUsd && nowMs - cachedHypeUsd.at < 60_000) return cachedHypeUsd.price;
+    if (opts.hypePriceUsd) {
+      const p = await opts.hypePriceUsd();
+      if (p !== null && Number.isFinite(p) && p > 0) {
+        cachedHypeUsd = { price: p, at: nowMs };
+        return p;
+      }
+    } else {
+      const info = await hypeUsdPrice();
+      if (info && Number.isFinite(info.price) && info.price > 0) {
+        cachedHypeUsd = { price: info.price, at: nowMs };
+        return info.price;
+      }
+    }
+    // P3: Never invent a fallback price (like 60). If we have a recent real price (< 10 min), reuse it; otherwise fail & retry.
+    if (cachedHypeUsd && nowMs - cachedHypeUsd.at < 600_000) return cachedHypeUsd.price;
+    throw new RpcError('HYPE USD price unavailable', 'network');
+  };
+
+  const watched = new Map<string, WatchedTokenMem>();
+  const poolIndex = new Map<string, string>(); // `${poolManager}:${poolId}` -> token address
+
+  let initialized = false;
+  let startedAt: number | null = null;
+  let firstBlock: number | null = null;
+  let lastBlock: number | null = null;
+  let pendingRange: { from: number; to: number } | null = null;
+  let rangeFirstFailMs: number | null = null;
+  let rangeHeadWorkedDuringFail = false;
+  let lastHead = 0;
+  let lastHeadTs = 0;
+  let lastSuccessTs = 0;
+  let lastSuccessWallSec = 0;
+  let yieldStartMs: number | null = null;
+  let consecutiveFailures = 0;
+  let lastError: string | null = null;
+  let ticks = 0;
+  let eventsEmitted = 0;
+  let stateWrites = 0;
+  let stateWriteBytes = 0;
+  const eventsByType: Record<TokenEventType, number> = {
+    creator_sell: 0,
+    top10_sell: 0,
+    sniper_dump: 0,
+    liquidity_drop: 0,
+    fee_change: 0,
+    wash_pattern: 0,
+    died: 0,
+  };
+
+  let running = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlightTick = false;
+
+  // L45.5: Serialize registerLaunch, enrichFromReport, and tick so concurrent state updates are never overwritten by w.state = draft.
+  let opChain: Promise<void> = Promise.resolve();
+  function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const next = opChain.then(fn, fn);
+    opChain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  const indexTokenPools = (w: WatchedTokenMem) => {
+    for (const p of w.state.pools) {
+      poolIndex.set(`${p.poolManager}:${p.poolId}`, w.token);
+    }
+  };
+
+  const removeTokenFromIndex = (w: WatchedTokenMem) => {
+    for (const p of w.state.pools) {
+      const k = `${p.poolManager}:${p.poolId}`;
+      if (poolIndex.get(k) === w.token) poolIndex.delete(k);
+    }
+  };
+
+  const toRow = (w: WatchedTokenMem, refTs?: number): WatchedTokenRow => {
+    const ts = refTs ?? Math.floor(now() / 1000);
+    pruneTransientState(w.state, ts, liveCap, recentCap);
+    const stateJson = serializeState(w.state);
+    return {
+      token: w.token,
+      symbol: w.symbol,
+      launchpad: w.launchpad,
+      creator: w.creator,
+      createdBlock: w.createdBlock,
+      createdAt: w.createdAt,
+      watchUntil: w.watchUntil,
+      watchedFromLaunch: w.watchedFromLaunch,
+      stateJson,
+      updatedAt: Math.floor(now() / 1000),
+    };
+  };
+
+  const persistWatchedToken = async (w: WatchedTokenMem, refTs?: number): Promise<void> => {
+    if (!opts.store.putWatchedToken) return;
+    const row = toRow(w, refTs);
+    await opts.store.putWatchedToken(row); // P10: never swallow DB write errors
+    stateWrites++;
+    stateWriteBytes += Buffer.byteLength(row.stateJson, 'utf8');
+  };
+
+  /** Splits eth_getLogs ranges on -32005 (10,000-log limit) down to single blocks. Never skips a failed range. */
+  async function fetchLogsSplit(
+    address: string | string[],
+    topics: (string | string[] | null)[],
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<RpcLog[]> {
+    try {
+      return await getLogsRaw({ address, topics, fromBlock, toBlock });
+    } catch (e) {
+      if (isLogLimitErr(e) && toBlock > fromBlock) {
+        const mid = Math.floor((fromBlock + toBlock) / 2);
+        const left = await fetchLogsSplit(address, topics, fromBlock, mid);
+        const right = await fetchLogsSplit(address, topics, mid + 1, toBlock);
+        return [...left, ...right];
+      }
+      throw e;
+    }
+  }
+
+  async function init(): Promise<void> {
+    const nowSec = Math.floor(now() / 1000);
+    // P10: Never swallow DB errors on startup — let caller retry instead of silently continuing with empty state.
+    const storedSince = await opts.store.getState('watch24_since');
+    if (storedSince !== null && storedSince > 0) {
+      startedAt = storedSince;
+    } else {
+      startedAt = nowSec;
+      await opts.store.setState('watch24_since', startedAt);
+    }
+
+    const storedBlock = await opts.store.getState('watch24_last_block');
+    if (storedBlock !== null && storedBlock > 0) lastBlock = storedBlock;
+
+    const storedFirst = await opts.store.getState('watch24_first_block');
+    if (storedFirst !== null && storedFirst > 0) {
+      firstBlock = storedFirst;
+    } else if (lastBlock !== null) {
+      firstBlock = lastBlock + 1;
+      await opts.store.setState('watch24_first_block', firstBlock);
+    }
+
+    if (opts.store.listActiveWatchedTokens) {
+      const rows = await opts.store.listActiveWatchedTokens(nowSec);
+      for (const r of rows) {
+        const tok = r.token.toLowerCase();
+        if (watched.has(tok)) continue;
+        try {
+          const parsed = hydrateState(JSON.parse(r.stateJson) as Record<string, unknown>);
+          if (parsed.gapStopped) continue; // L45.3: never resume tokens ended by a block gap
+          const mem: WatchedTokenMem = {
+            token: tok,
+            symbol: r.symbol,
+            launchpad: r.launchpad,
+            creator: r.creator ? r.creator.toLowerCase() : null,
+            createdBlock: r.createdBlock,
+            createdAt: r.createdAt,
+            watchUntil: r.watchUntil,
+            watchedFromLaunch: r.watchedFromLaunch,
+            state: parsed,
+            dirty: false,
+          };
+          watched.set(mem.token, mem);
+          indexTokenPools(mem);
+        } catch { /* skip malformed state */ }
+      }
+    }
+
+    if (lastSuccessWallSec === 0) lastSuccessWallSec = nowSec;
+    initialized = true;
+  }
+
+  async function registerLaunchInner(input: RegisterLaunchInput): Promise<void> {
+    const tok = input.token.toLowerCase();
+    const nowSec = Math.floor(now() / 1000);
+    const watchUntil = input.timestamp + WATCH_WINDOW_SEC;
+    if (watchUntil < nowSec) return;
+    const existing = watched.get(tok);
+    if (existing) {
+      if (input.symbol && input.symbol !== short(tok) && existing.symbol !== input.symbol) { existing.symbol = input.symbol; existing.dirty = true; }
+      if (input.creator && (!existing.creator || existing.creator !== input.creator.toLowerCase())) {
+        existing.creator = input.creator.toLowerCase();
+        existing.dirty = true;
+      }
+      if (input.supply && input.supply !== existing.state.supply) { existing.state.supply = input.supply; existing.dirty = true; }
+      if (input.firstBlockBuyers?.length) {
+        const s = new Set([...existing.state.firstBlockBuyers, ...input.firstBlockBuyers.map((a) => a.toLowerCase())]);
+        existing.state.firstBlockBuyers = [...s].slice(0, 20);
+        existing.dirty = true;
+      }
+      if (existing.dirty) {
+        await persistWatchedToken(existing, input.timestamp);
+        existing.dirty = false;
+      }
+      return;
+    }
+
+    // P6: Compare creation block strictly against watch24_first_block (no -120 s fudge allowance!).
+    const watchedFromLaunch =
+      input.watchedFromLaunch !== undefined
+        ? input.watchedFromLaunch
+        : firstBlock !== null
+          ? input.block >= firstBlock
+          : true;
+    if (!watchedFromLaunch) return;
+
+    const primary = defaultPoolForLaunch(input);
+    const sup = input.supply && BigInt(input.supply) > 0n ? input.supply : (1_000_000_000n * 10n ** 18n).toString();
+    // L45.5: Mark dirty BEFORE initial save so a failed first save still retries on the next tick!
+    const mem: WatchedTokenMem = {
+      token: tok,
+      symbol: input.symbol || short(tok),
+      launchpad: input.launchpad,
+      creator: input.creator ? input.creator.toLowerCase() : null,
+      createdBlock: input.block,
+      createdAt: input.timestamp,
+      watchUntil,
+      watchedFromLaunch: true,
+      state: emptyState(sup, input.decimals ?? 18, primary, input.firstBlockBuyers ?? []),
+      dirty: true,
+    };
+    watched.set(tok, mem);
+    indexTokenPools(mem);
+    await persistWatchedToken(mem, input.timestamp);
+    mem.dirty = false;
+  }
+
+  function registerLaunch(input: RegisterLaunchInput): Promise<void> {
+    return runExclusive(() => registerLaunchInner(input));
+  }
+
+  function enrichFromReport(report: ScanReport): Promise<void> {
+    return runExclusive(() => enrichFromReportInner(report));
+  }
+
+  async function enrichFromReportInner(report: ScanReport): Promise<void> {
+    if (!report.token || !isReportComplete(report)) return;
+    const tok = report.token.address.toLowerCase();
+    const w = watched.get(tok);
+    if (!w) return;
+    if (report.token.supply) {
+      try {
+        if (BigInt(report.token.supply) > 0n && report.token.supply !== w.state.supply) {
+          w.state.supply = report.token.supply;
+          w.dirty = true;
+        }
+      } catch { /* ignore */ }
+    }
+    if (typeof report.token.decimals === 'number' && report.token.decimals !== w.state.decimals) {
+      w.state.decimals = report.token.decimals;
+      w.dirty = true;
+    }
+    if (report.token.symbol && report.token.symbol !== w.symbol) {
+      w.symbol = report.token.symbol;
+      w.dirty = true;
+    }
+    const hc = report.checks.find((c) => c.id === 'holders') as HoldersResult | undefined;
+    if (hc?.firstBlockBuyers?.length) {
+      const merged = new Set([...w.state.firstBlockBuyers, ...hc.firstBlockBuyers.map((a) => a.toLowerCase())]);
+      const next = [...merged].slice(0, 30);
+      if (next.length !== w.state.firstBlockBuyers.length) {
+        w.state.firstBlockBuyers = next;
+        w.dirty = true;
+      }
+    }
+    // P8: Never union stale scan top10 into live ranking! Only register any secondary pools discovered during scan.
+    const ensurePool = (p: { poolId: string; poolManager: string; currency0: string; currency1: string }, isPrimary: boolean) => {
+      const pid = p.poolId.toLowerCase();
+      const pm = p.poolManager.toLowerCase();
+      if (w.state.pools.some((x) => x.poolId === pid && x.poolManager === pm)) return;
+      const c0 = p.currency0.toLowerCase();
+      const c1 = p.currency1.toLowerCase();
+      const tokenIs1 = c1 === tok;
+      const quoteAddr = tokenIs1 ? c0 : c1;
+      const quoteIsUsdStable = USD_STABLES.has(quoteAddr);
+      w.state.pools.push({
+        poolId: pid,
+        poolManager: pm,
+        currency0: c0,
+        currency1: c1,
+        tokenIs1,
+        quoteDecimals: quoteIsUsdStable ? 6 : 18,
+        quoteIsUsdStable,
+        quoteHuman: 0,
+        activeLiq: '0',
+        sqrtPriceX96: '0',
+        lastTick: null,
+        lastFeePpm: null,
+        isPrimary,
+      });
+      poolIndex.set(`${pm}:${pid}`, tok);
+      w.dirty = true;
+    };
+    if (report.token.poolId && report.token.poolManager && report.token.currency0 && report.token.currency1) {
+      ensurePool(
+        {
+          poolId: report.token.poolId,
+          poolManager: report.token.poolManager,
+          currency0: report.token.currency0,
+          currency1: report.token.currency1,
+        },
+        true,
+      );
+    }
+    for (const op of report.token.otherPools ?? []) {
+      ensurePool(op, false);
+    }
+    if (w.dirty) {
+      await persistWatchedToken(w).catch(() => {});
+      w.dirty = false;
+    }
+  }
+
+  function makeEvent(
+    token: string,
+    type: TokenEventType,
+    block: number,
+    txHash: string,
+    logIndex: number,
+    eventAt: number,
+    sentence: string,
+    data: Record<string, unknown>,
+  ): TokenEvent {
+    const th = txHash.toLowerCase();
+    return {
+      eventKey: `${token}:${type}:${th}:${logIndex}`,
+      token,
+      type,
+      block,
+      txHash: th,
+      logIndex,
+      eventAt,
+      sentence,
+      data,
+    };
+  }
+
+  function isNonHolder(pools: WatchedPoolState[], addr: string): boolean {
+    const a = addr.toLowerCase();
+    if (a === ZERO_ADDR || BURN_SET.has(a) || KNOWN_CONTRACTS.has(a)) return true;
+    if (pools.some((p) => p.poolManager === a)) return true;
+    return false;
+  }
+
+  /** P8: Single live ranking at the exact moment of the sell (no stale scan union). */
+  function liveTop10Set(st: WatchedTokenState, creator: string | null): Set<string> {
+    const ranked = Object.entries(st.liveBalances)
+      .map(([a, v]) => [a, BigInt(v)] as const)
+      .filter(([a, v]) => v > 0n && a !== creator && !isNonHolder(st.pools, a))
+      .sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0))
+      .slice(0, 10);
+    return new Set(ranked.map(([a]) => a));
+  }
+
+  function updateLiveBalance(st: WatchedTokenState, creator: string | null, wallet: string, delta: bigint) {
+    const a = wallet.toLowerCase();
+    if (isNonHolder(st.pools, a) || a === creator) return;
+    const cur = BigInt(st.liveBalances[a] ?? '0');
+    const next = cur + delta;
+    if (next <= 0n) {
+      delete st.liveBalances[a];
+    } else {
+      st.liveBalances[a] = '0x' + next.toString(16);
+    }
+    // L45.1: Exact same balance cap in memory and in persisted state (200 wallets, dropping <0.05% dust first)
+    trimLiveBalances(st, liveCap);
+  }
+
+  /** P3: Total pool quote depth denominated in primary pool's native quote currency (HYPE, or USD for USDC pools). */
+  function totalQuoteNative(st: WatchedTokenState, hypeUsd: number): { quote: number; quoteUsd: number; peakUsd: number } {
+    const primaryIsUsd = st.pools[0]?.quoteIsUsdStable ?? false;
+    let quote = 0;
+    for (const p of st.pools) {
+      if (p.quoteIsUsdStable === primaryIsUsd) {
+        quote += p.quoteHuman;
+      } else {
+        quote += primaryIsUsd ? p.quoteHuman * hypeUsd : p.quoteHuman / hypeUsd;
+      }
+    }
+    const quoteUsd = primaryIsUsd ? quote : quote * hypeUsd;
+    const peakUsd = primaryIsUsd ? st.peakQuote : st.peakQuote * hypeUsd;
+    return { quote, quoteUsd, peakUsd };
+  }
+
+  /** Pure evaluation against a draft state; pushes any candidate events into `pending` (P1, P3, P4, P13). */
+  function evaluateLiquidityAndDeathDraft(
+    token: string,
+    st: WatchedTokenState,
+    hypeUsd: number,
+    block: number,
+    txHash: string,
+    logIndex: number,
+    eventAt: number,
+    optsEval: { fromModLiq?: boolean; currentTick?: number | null; tokenIs1?: boolean },
+    pending: TokenEvent[],
+  ) {
+    const { quote: curQuote, quoteUsd: curQuoteUsd } = totalQuoteNative(st, hypeUsd);
+    if (curQuote > st.peakQuote) {
+      st.peakQuote = curQuote;
+    }
+    const primaryIsUsd = st.pools[0]?.quoteIsUsdStable ?? false;
+    const peakQuoteUsd = primaryIsUsd ? st.peakQuote : st.peakQuote * hypeUsd;
+
+    // P3 & P13: Measure peak & drop in quote currency; alert again only when 30 pts of peak below the lowest level
+    // already reported; re-arm ONLY after staying >= 80% of peak continuously for 10 minutes (600 s).
+    if (st.peakQuote > 0 && peakQuoteUsd >= MIN_PEAK_QUOTE_USD) {
+      if (st.lowAlertQuote !== null) {
+        if (curQuote >= st.peakQuote * LIQUIDITY_REARM_RATIO) {
+          if (st.rearmSinceTs === null) {
+            st.rearmSinceTs = eventAt;
+          } else if (eventAt - st.rearmSinceTs >= LIQUIDITY_REARM_SEC) {
+            st.lowAlertQuote = null;
+            st.rearmSinceTs = null;
+          }
+        } else {
+          st.rearmSinceTs = null;
+        }
+      }
+
+      const dropFromPeak = Math.max(0, Math.min(1, (st.peakQuote - curQuote) / st.peakQuote));
+      const shouldAlert =
+        st.lowAlertQuote === null
+          ? dropFromPeak >= LIQUIDITY_DROP_STEP
+          : curQuote <= st.lowAlertQuote - st.peakQuote * LIQUIDITY_DROP_STEP + 1e-12;
+
+      if (shouldAlert) {
+        st.lowAlertQuote = curQuote;
+        st.rearmSinceTs = null;
+        const dropPct = Math.round(dropFromPeak * 100);
+        const sentence = optsEval.fromModLiq
+          ? `Liquidity removed without a swap: pool depth fell ${dropPct}% from peak`
+          : `Pool liquidity fell ${dropPct}% from peak`;
+        pending.push(
+          makeEvent(token, 'liquidity_drop', block, txHash, logIndex, eventAt, sentence, {
+            dropPct,
+            quoteUsd: Math.round(curQuoteUsd),
+            peakQuoteUsd: Math.round(peakQuoteUsd),
+            viaModifyLiquidity: Boolean(optsEval.fromModLiq),
+          }),
+        );
+      }
+    }
+
+    // Died check (traded before, >=90% price drop from peak with <$50 quote, OR active liquidity pulled to 0 leaving <$1)
+    if (!st.diedFired && st.hadTrades && st.peakQuote > 0 && peakQuoteUsd >= MIN_PEAK_QUOTE_USD) {
+      let dropFromPeakPct: number | null = null;
+      if (st.peakTick !== null && optsEval.currentTick !== null && optsEval.currentTick !== undefined) {
+        const is1 = optsEval.tokenIs1 ?? true;
+        const peakP = tickToPrice(st.peakTick, is1);
+        const curP = tickToPrice(optsEval.currentTick, is1);
+        if (peakP > 0) dropFromPeakPct = Math.max(0, Math.min(100, (1 - curP / peakP) * 100));
+      }
+      const totalActiveLiq = st.pools.reduce((acc, p) => acc + BigInt(p.activeLiq || '0'), 0n);
+      const diedByPrice = dropFromPeakPct !== null && dropFromPeakPct >= 90 && curQuoteUsd < 50;
+      const diedByPull = Boolean(optsEval.fromModLiq) && totalActiveLiq === 0n && curQuoteUsd < 1;
+      if (diedByPrice || diedByPull) {
+        st.diedFired = true;
+        const sentence = diedByPrice
+          ? `Pool emptied: price fell ${fmtPct(dropFromPeakPct!)}% from peak with $${Math.round(curQuoteUsd)} quote left`
+          : `Pool emptied: liquidity removed with $${Math.round(curQuoteUsd)} quote left`;
+        pending.push(
+          makeEvent(token, 'died', block, txHash, logIndex, eventAt, sentence, {
+            dropFromPeakPct: dropFromPeakPct !== null ? Math.round(dropFromPeakPct * 10) / 10 : null,
+            quoteUsd: Math.round(curQuoteUsd),
+            peakQuoteUsd: Math.round(peakQuoteUsd),
+          }),
+        );
+      }
+    }
+  }
+
+  async function processRange(fromBlock: number, toBlock: number, headTs: number): Promise<number> {
+    const nowSec = Math.max(headTs, Math.floor(now() / 1000));
+    // Evict tokens whose 24 h watch window has ended
+    for (const [k, w] of watched) {
+      if (nowSec > w.watchUntil + 300) {
+        removeTokenFromIndex(w);
+        watched.delete(k);
+      }
+    }
+
+    // 1) One shared eth_getLogs per PoolManager reading Initialize + Swap + ModifyLiquidity
+    const pmLogArrays = await Promise.all(
+      POOL_MANAGERS.map((pm) =>
+        fetchLogsSplit(pm, [[INITIALIZE_TOPIC, SWAP_TOPIC, MODIFY_LIQUIDITY_TOPIC]], fromBlock, toBlock),
+      ),
+    );
+    const allPmLogs = pmLogArrays
+      .flat()
+      .sort((a, b) => parseInt(a.blockNumber, 16) - parseInt(b.blockNumber, 16) || parseInt(a.logIndex, 16) - parseInt(b.logIndex, 16));
+
+    const blockTsLocal = new Map<number, number>();
+    const getLogTs = async (l: RpcLog): Promise<number> => {
+      if (l.blockTimestamp) {
+        const parsed = parseInt(l.blockTimestamp, 16);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      const blk = parseInt(l.blockNumber, 16);
+      const cached = blockTsLocal.get(blk);
+      if (cached !== undefined) return cached;
+      const ts = await blockTsFn(blk);
+      blockTsLocal.set(blk, ts);
+      return ts;
+    };
+
+    // 2) Match Initialize logs first (auto-register new launchpad launches + attach secondary pools + capture sqrtPriceX96/tick)
+    const relevantLogs: { kind: 'swap' | 'modliq'; log: RpcLog; token: string; poolId: string; pm: string }[] = [];
+    const swapTokens = new Set<string>();
+    const swapTxSet = new Set<string>();
+
+    for (const l of allPmLogs) {
+      const t0 = l.topics[0];
+      const pm = l.address.toLowerCase();
+      if (t0 === INITIALIZE_TOPIC && l.topics.length >= 4) {
+        const pid = l.topics[1].toLowerCase();
+        const c0 = fromWord(l.topics[2]);
+        const c1 = fromWord(l.topics[3]);
+        const initParsed = parseInitData(l.data);
+        const w = watched.get(c0) ?? watched.get(c1);
+        if (w) {
+          const existingPool = w.state.pools.find((p) => p.poolId === pid && p.poolManager === pm);
+          if (existingPool) {
+            if (existingPool.sqrtPriceX96 === '0' && initParsed.sqrtPriceX96 !== '0') {
+              existingPool.sqrtPriceX96 = initParsed.sqrtPriceX96;
+              existingPool.lastTick = initParsed.tick;
+              if (existingPool.lastFeePpm === null && initParsed.feePpm !== null) existingPool.lastFeePpm = initParsed.feePpm;
+              if (existingPool.isPrimary && w.state.peakTick === null && initParsed.tick !== null) w.state.peakTick = initParsed.tick;
+              w.dirty = true;
+            }
+          } else {
+            const tokenIs1 = c1 === w.token;
+            const quoteAddr = tokenIs1 ? c0 : c1;
+            const quoteIsUsdStable = USD_STABLES.has(quoteAddr);
+            w.state.pools.push({
+              poolId: pid,
+              poolManager: pm,
+              currency0: c0,
+              currency1: c1,
+              tokenIs1,
+              quoteDecimals: quoteIsUsdStable ? 6 : 18,
+              quoteIsUsdStable,
+              quoteHuman: 0,
+              activeLiq: '0',
+              sqrtPriceX96: initParsed.sqrtPriceX96,
+              lastTick: initParsed.tick,
+              lastFeePpm: initParsed.feePpm,
+              isPrimary: false,
+            });
+            poolIndex.set(`${pm}:${pid}`, w.token);
+            w.dirty = true;
+          }
+        } else {
+          const lp = launchpadOfInit(l);
+          if (lp) {
+            const tok = isQuoteSupported(c0) ? c1 : isQuoteSupported(c1) ? c0 : null;
+            if (tok && !opts.isOwnToken?.(tok)) {
+              const initBlk = parseInt(l.blockNumber, 16);
+              if (firstBlock === null || initBlk >= firstBlock) {
+                const initTs = await getLogTs(l);
+                const creator = await txFromFn(l.transactionHash);
+                await registerLaunchInner({
+                  token: tok,
+                  symbol: short(tok),
+                  launchpad: lp,
+                  creator,
+                  block: initBlk,
+                  timestamp: initTs,
+                  poolId: pid,
+                  poolManager: pm,
+                  currency0: c0,
+                  currency1: c1,
+                  initSqrtPriceX96: initParsed.sqrtPriceX96,
+                  initTick: initParsed.tick,
+                  initFeePpm: initParsed.feePpm,
+                  watchedFromLaunch: true,
+                });
+              }
+            }
+          }
+        }
+        continue;
+      }
+      if ((t0 === SWAP_TOPIC || t0 === MODIFY_LIQUIDITY_TOPIC) && l.topics.length >= 2) {
+        const pid = l.topics[1].toLowerCase();
+        const tok = poolIndex.get(`${pm}:${pid}`);
+        if (!tok) continue;
+        const w = watched.get(tok);
+        if (!w) continue;
+        if (t0 === SWAP_TOPIC) {
+          relevantLogs.push({ kind: 'swap', log: l, token: tok, poolId: pid, pm });
+          swapTokens.add(tok);
+          swapTxSet.add(l.transactionHash.toLowerCase());
+        } else {
+          relevantLogs.push({ kind: 'modliq', log: l, token: tok, poolId: pid, pm });
+        }
+      }
+    }
+
+    if (relevantLogs.length === 0) {
+      // Persist any tokens dirtied by Initialize updates above (P10: never swallow DB errors)
+      for (const w of watched.values()) {
+        if (w.dirty) {
+          await persistWatchedToken(w, nowSec);
+          w.dirty = false;
+        }
+      }
+      return 0;
+    }
+
+    // 3) Batch-fetch Transfer logs ONLY for tokens that had Swap logs in this range (plain transfers without swaps ignored!)
+    const transfersByTxToken = new Map<string, { from: string; to: string; value: bigint; logIndex: number }[]>();
+    if (swapTokens.size > 0) {
+      const tokList = [...swapTokens];
+      for (let i = 0; i < tokList.length; i += 50) {
+        const slice = tokList.slice(i, i + 50);
+        const trLogs = await fetchLogsSplit(slice, [TRANSFER_TOPIC], fromBlock, toBlock);
+        for (const tr of trLogs) {
+          const th = tr.transactionHash.toLowerCase();
+          if (!swapTxSet.has(th) || tr.topics.length < 3) continue;
+          const tok = tr.address.toLowerCase();
+          const k = `${th}:${tok}`;
+          let arr = transfersByTxToken.get(k);
+          if (!arr) { arr = []; transfersByTxToken.set(k, arr); }
+          arr.push({
+            from: fromWord(tr.topics[1]),
+            to: fromWord(tr.topics[2]),
+            value: BigInt(tr.data === '0x' ? '0' : tr.data),
+            logIndex: parseInt(tr.logIndex, 16),
+          });
+        }
+      }
+    }
+
+    // P3: Require a real positive HYPE USD price before processing swaps/liquidity (never invent 60).
+    const hypeUsd = await getHypeUsd();
+    const beforeEmitted = eventsEmitted;
+    let latestEventTs = nowSec;
+
+    for (const item of relevantLogs) {
+      const w = watched.get(item.token);
+      if (!w) continue;
+      const blk = parseInt(item.log.blockNumber, 16);
+      const logIdx = parseInt(item.log.logIndex, 16);
+      const lastBlk = w.state.lastLogBlock ?? 0;
+      const lastIdx = w.state.lastLogIndex ?? -1;
+      if (blk < lastBlk || (blk === lastBlk && logIdx <= lastIdx)) {
+        continue; // Already applied before rewind/retry
+      }
+      const txHash = item.log.transactionHash.toLowerCase();
+      const ts = await getLogTs(item.log);
+      if (ts > latestEventTs) latestEventTs = ts;
+      if (ts > w.watchUntil) continue; // Strictly inside first 24 h
+
+      // P1: Work on a deep clone `draft` of token state; commit ONLY after all events for this log are stored!
+      const draft = structuredClone(w.state);
+      const pool = draft.pools.find((p) => p.poolId === item.poolId && p.poolManager === item.pm);
+      if (!pool) continue;
+      const pending: TokenEvent[] = [];
+
+      if (item.kind === 'modliq') {
+        const raw = item.log.data.replace(/^0x/, '');
+        if (raw.length < 256) continue;
+        const tl = Number(signed256(raw.slice(0, 64)));
+        const tu = Number(signed256(raw.slice(64, 128)));
+        const delta = signed256(raw.slice(128, 192));
+        const prevLiq = BigInt(pool.activeLiq || '0');
+        const inRange = pool.lastTick !== null && pool.lastTick >= tl && pool.lastTick < tu;
+        const quoteSupported = isQuoteSupported(pool.tokenIs1 ? pool.currency0 : pool.currency1);
+
+        if (delta > 0n) {
+          if (inRange) pool.activeLiq = (prevLiq + delta).toString();
+          if (pool.sqrtPriceX96 !== '0' && quoteSupported) {
+            const { amount0, amount1 } = amountsInRange(delta, BigInt(pool.sqrtPriceX96), tl, tu);
+            const qRaw = pool.tokenIs1 ? amount0 : amount1;
+            const qHuman = qRaw / 10 ** pool.quoteDecimals;
+            if (Number.isFinite(qHuman) && qHuman > 0) {
+              pool.quoteHuman += qHuman;
+              const { quote } = totalQuoteNative(draft, hypeUsd);
+              if (quote > draft.peakQuote) draft.peakQuote = quote;
+            }
+          }
+        } else if (delta < 0n) {
+          const removed = -delta;
+          if (inRange) {
+            pool.activeLiq = (prevLiq > removed ? prevLiq - removed : 0n).toString();
+          }
+          // P4: Use position ticks + amountsInRange to measure real quote removed; out-of-range token-only removals have qHuman = 0!
+          let qHuman = 0;
+          if (pool.sqrtPriceX96 !== '0' && quoteSupported) {
+            const { amount0, amount1 } = amountsInRange(removed, BigInt(pool.sqrtPriceX96), tl, tu);
+            const qRaw = pool.tokenIs1 ? amount0 : amount1;
+            const calc = qRaw / 10 ** pool.quoteDecimals;
+            if (Number.isFinite(calc) && calc > 0) qHuman = calc;
+          }
+          if (qHuman > 0) {
+            pool.quoteHuman = Math.max(0, pool.quoteHuman - qHuman);
+          }
+          if (qHuman > 0 || inRange) {
+            evaluateLiquidityAndDeathDraft(
+              w.token,
+              draft,
+              hypeUsd,
+              blk,
+              txHash,
+              logIdx,
+              ts,
+              { fromModLiq: true, currentTick: pool.lastTick, tokenIs1: pool.tokenIs1 },
+              pending,
+            );
+          }
+        }
+      } else {
+        // Swap event
+        const raw = item.log.data.replace(/^0x/, '');
+        if (raw.length < 384) continue;
+        const a0 = signed256(raw.slice(0, 64));
+        const a1 = signed256(raw.slice(64, 128));
+        const sqrtPriceX96 = BigInt('0x' + raw.slice(128, 192));
+        const liq = BigInt('0x' + raw.slice(192, 256));
+        const tick = Number(signed256(raw.slice(256, 320)));
+        const feePpm = Number(BigInt('0x' + raw.slice(320, 384)));
+
+        const tokenDelta = pool.tokenIs1 ? a1 : a0;
+        const quoteDelta = pool.tokenIs1 ? a0 : a1;
+        const isSell = tokenDelta < 0n;
+        const tokenAbs = tokenDelta < 0n ? -tokenDelta : tokenDelta;
+        const supply = BigInt(draft.supply || '0');
+        const sellPct = supply > 0n ? Number((tokenAbs * 100_000n) / supply) / 1_000 : 0;
+
+        // Resolve real seller / buyer BEFORE mutating/storing events (throws on RPC failure so range retries — P2)
+        const swapSender = item.log.topics.length >= 3 ? fromWord(item.log.topics[2]) : null;
+        const txTransfers = transfersByTxToken.get(`${txHash}:${w.token}`) ?? [];
+        const pmTransfers = txTransfers.filter((t) => (isSell ? t.to === item.pm : t.from === item.pm));
+        let chosenTr = pmTransfers[0];
+        for (const cand of pmTransfers) {
+          if (cand.value === tokenAbs) { chosenTr = cand; break; }
+          if (chosenTr && cand.value > chosenTr.value) chosenTr = cand;
+        }
+        let actor: string | null = chosenTr ? (isSell ? chosenTr.from : chosenTr.to) : null;
+        for (let hop = 0; hop < 2 && actor; hop++) {
+          const nextTr = txTransfers.find((t) =>
+            t !== chosenTr &&
+            (isSell
+              ? t.to === actor && t.from !== item.pm && t.from !== ZERO_ADDR
+              : t.from === actor && t.to !== item.pm && t.to !== ZERO_ADDR),
+          );
+          if (!nextTr) break;
+          codeCache.set(actor, true);
+          actor = isSell ? nextTr.from : nextTr.to;
+        }
+        if (!actor) {
+          actor = await txFromFn(txHash);
+        } else {
+          const knownC = KNOWN_CONTRACTS.has(actor) || actor === ZERO_ADDR || BURN_SET.has(actor) || codeCache.get(actor) === true;
+          if (knownC) {
+            actor = await txFromFn(txHash);
+          } else {
+            const needsCodeCheck = isSell
+              ? sellPct >= 0.2 || actor === w.creator || actor === swapSender
+              : blk === w.createdBlock || sellPct >= 0.5 || actor === swapSender;
+            if (needsCodeCheck && (await isContractFn(actor))) {
+              actor = await txFromFn(txHash);
+            }
+          }
+        }
+        const actorLow = actor.toLowerCase();
+
+        // Update pool reserves, price peak, and active liquidity on `draft`
+        const quoteAddr = pool.tokenIs1 ? pool.currency0 : pool.currency1;
+        if (isQuoteSupported(quoteAddr)) {
+          const dqHuman = -Number(quoteDelta) / 10 ** pool.quoteDecimals;
+          if (Number.isFinite(dqHuman)) {
+            pool.quoteHuman = Math.max(0, pool.quoteHuman + dqHuman);
+          }
+        }
+        pool.activeLiq = liq.toString();
+        pool.sqrtPriceX96 = sqrtPriceX96.toString();
+        pool.lastTick = tick;
+        draft.hadTrades = true;
+        if (pool.isPrimary) {
+          if (draft.peakTick === null || (pool.tokenIs1 ? tick < draft.peakTick : tick > draft.peakTick)) {
+            draft.peakTick = tick;
+          }
+        }
+
+        // Fee change
+        if (pool.lastFeePpm !== null && Math.abs(feePpm - pool.lastFeePpm) >= FEE_CHANGE_MIN_PPM) {
+          const fromF = fmtFeePct(pool.lastFeePpm);
+          const toF = fmtFeePct(feePpm);
+          pending.push(
+            makeEvent(
+              w.token,
+              'fee_change',
+              blk,
+              txHash,
+              logIdx,
+              ts,
+              `Swap fee changed from ${fromF}% to ${toF}%`,
+              { fromFeePpm: pool.lastFeePpm, toFeePpm: feePpm, fromPct: Number(fromF), toPct: Number(toF) },
+            ),
+          );
+        }
+        pool.lastFeePpm = feePpm;
+
+        // Prune expired rolling entries on `draft` (P7, P12)
+        for (const [bk, bv] of Object.entries(draft.recentBuys)) {
+          if (ts - bv[0] > WASH_WINDOW_SEC) delete draft.recentBuys[bk];
+        }
+        draft.roundTrips = draft.roundTrips.filter((r) => ts - r[1] <= WASH_WINDOW_SEC);
+        for (const [tk, list] of Object.entries(draft.top10Sells)) {
+          const kept = list.filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
+          if (kept.length) draft.top10Sells[tk] = kept;
+          else delete draft.top10Sells[tk];
+        }
+
+        const amtPpm = supply > 0n ? Math.max(1, Number((tokenAbs * 1_000_000n) / supply)) : 1;
+        if (!isSell) {
+          updateLiveBalance(draft, w.creator, actorLow, tokenAbs);
+          if (blk === w.createdBlock && actorLow !== w.creator && !isNonHolder(draft.pools, actorLow)) {
+            if (!draft.firstBlockBuyers.includes(actorLow) && draft.firstBlockBuyers.length < 20) {
+              draft.firstBlockBuyers.push(actorLow);
+            }
+          }
+          const prevBuy = draft.recentBuys[actorLow];
+          if (prevBuy && ts - prevBuy[0] <= WASH_WINDOW_SEC) {
+            draft.recentBuys[actorLow] = [prevBuy[0], prevBuy[1] + amtPpm, prevBuy[2]];
+          } else {
+            draft.recentBuys[actorLow] = [ts, amtPpm, 0];
+          }
+          const rbEntries = Object.entries(draft.recentBuys);
+          if (rbEntries.length > recentCap) {
+            rbEntries.sort((a, b) => b[1][0] - a[1][0]);
+            draft.recentBuys = Object.fromEntries(rbEntries.slice(0, recentCap));
+          }
+        } else if (sellPct > 0) {
+          // P8: Single live top-10 ranking at the exact moment of the sell (before deducting this sell)
+          const top10Now = liveTop10Set(draft, w.creator);
+          updateLiveBalance(draft, w.creator, actorLow, -tokenAbs);
+
+          // P7: Wallet counts as round-trip ONLY if buy & sell are in same 5-min window AND cumulative sold >= 50% of bought
+          const bought = draft.recentBuys[actorLow];
+          if (bought && ts >= bought[0] && ts - bought[0] <= WASH_WINDOW_SEC) {
+            const newSold = bought[2] + amtPpm;
+            bought[2] = newSold;
+            if (bought[1] > 0 && newSold * 2 >= bought[1]) {
+              const idx = draft.roundTrips.findIndex((r) => r[0] === actorLow);
+              if (idx >= 0) draft.roundTrips[idx] = [actorLow, bought[0], ts];
+              else draft.roundTrips.push([actorLow, bought[0], ts]);
+              delete draft.recentBuys[actorLow];
+            }
+          }
+
+          // 1) creator_sell (rolling 60-min window > 1%)
+          if (w.creator && actorLow === w.creator) {
+            draft.creatorSells = draft.creatorSells.filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
+            const sellPctR = Math.round(sellPct * 100) / 100;
+            draft.creatorSells.push([ts, sellPctR]);
+            const cumPct = draft.creatorSells.reduce((acc, s) => acc + s[1], 0);
+            if (cumPct > SELL_THRESHOLD_PCT) {
+              const count = draft.creatorSells.length;
+              const sentence = count === 1
+                ? `Creator sold ${fmtPct(cumPct)}% of supply`
+                : `Creator sold ${fmtPct(cumPct)}% of supply across ${count} sells`;
+              pending.push(
+                makeEvent(w.token, 'creator_sell', blk, txHash, logIdx, ts, sentence, {
+                  pct: Math.round(cumPct * 100) / 100,
+                  sells: count,
+                  windowSec: SPLIT_SELL_WINDOW_SEC,
+                  seller: actorLow,
+                }),
+              );
+              draft.creatorSells = [];
+            }
+          } else if (top10Now.has(actorLow)) {
+            // 2) top10_sell (rolling 60-min window > 1%)
+            const list = (draft.top10Sells[actorLow] ?? []).filter((s) => ts - s[0] <= SPLIT_SELL_WINDOW_SEC);
+            const sellPctR = Math.round(sellPct * 100) / 100;
+            list.push([ts, sellPctR]);
+            const cumPct = list.reduce((acc, s) => acc + s[1], 0);
+            if (cumPct > SELL_THRESHOLD_PCT) {
+              const count = list.length;
+              const sentence = count === 1
+                ? `Top-10 holder ${short(actorLow)} sold ${fmtPct(cumPct)}% of supply`
+                : `Top-10 holder ${short(actorLow)} sold ${fmtPct(cumPct)}% of supply across ${count} sells`;
+              pending.push(
+                makeEvent(w.token, 'top10_sell', blk, txHash, logIdx, ts, sentence, {
+                  pct: Math.round(cumPct * 100) / 100,
+                  sells: count,
+                  windowSec: SPLIT_SELL_WINDOW_SEC,
+                  seller: actorLow,
+                }),
+              );
+              delete draft.top10Sells[actorLow];
+            } else {
+              draft.top10Sells[actorLow] = list;
+            }
+          }
+
+          // 3) sniper_dump (>= 3 distinct launch-block buyers selling within 2 min)
+          if (draft.firstBlockBuyers.includes(actorLow) && actorLow !== w.creator) {
+            draft.sniperSells = draft.sniperSells.filter((s) => ts - s[1] <= SNIPER_DUMP_WINDOW_SEC);
+            draft.sniperSells.push([actorLow, ts, sellPct]);
+            const distinct = new Set(draft.sniperSells.map((s) => s[0]));
+            const cooled = draft.lastSniperDumpAt === null || ts - draft.lastSniperDumpAt >= 300;
+            if (distinct.size >= 3 && cooled) {
+              const totalPct = draft.sniperSells.reduce((acc, s) => acc + s[2], 0);
+              pending.push(
+                makeEvent(
+                  w.token,
+                  'sniper_dump',
+                  blk,
+                  txHash,
+                  logIdx,
+                  ts,
+                  `${distinct.size} launch-block buyers sold ${fmtPct(totalPct)}% of supply within 2 min`,
+                  { wallets: distinct.size, pct: Math.round(totalPct * 100) / 100 },
+                ),
+              );
+              draft.lastSniperDumpAt = ts;
+              draft.sniperSells = [];
+            }
+          }
+        }
+
+        // 4) wash_pattern (all >= 10 round-trip buys & sells in ONE 5-min window with >=50% sell-back, OR price >= +50% over >=20 swaps with <=3 buyers)
+        const curPrice = tickToPrice(tick, pool.tokenIs1);
+        if (draft.washWinStartTs === null || ts - draft.washWinStartTs > 900) {
+          draft.washWinStartTs = ts;
+          draft.washWinStartPrice = curPrice;
+          draft.washWinSwaps = 1;
+          draft.washWinBuyers = !isSell ? [actorLow] : [];
+        } else {
+          draft.washWinSwaps++;
+          if (!isSell && !draft.washWinBuyers.includes(actorLow) && draft.washWinBuyers.length < 4) {
+            draft.washWinBuyers.push(actorLow);
+          }
+        }
+        const washCooled = draft.lastWashAt === null || ts - draft.lastWashAt >= WASH_COOLDOWN_SEC;
+        if (washCooled) {
+          if (draft.roundTrips.length >= 10) {
+            const n = draft.roundTrips.length;
+            pending.push(
+              makeEvent(
+                w.token,
+                'wash_pattern',
+                blk,
+                txHash,
+                logIdx,
+                ts,
+                `Circular trading pattern: ${n} wallets bought and sold back within 5 min`,
+                { roundTripWallets: n },
+              ),
+            );
+            draft.lastWashAt = ts;
+            draft.roundTrips = [];
+          } else if (
+            draft.washWinSwaps >= 20 &&
+            draft.washWinStartPrice !== null &&
+            draft.washWinStartPrice > 0 &&
+            curPrice >= draft.washWinStartPrice * 1.5 &&
+            draft.washWinBuyers.length <= 3
+          ) {
+            const risePct = Math.round(((curPrice - draft.washWinStartPrice) / draft.washWinStartPrice) * 100);
+            pending.push(
+              makeEvent(
+                w.token,
+                'wash_pattern',
+                blk,
+                txHash,
+                logIdx,
+                ts,
+                `Price rose ${risePct}% across ${draft.washWinSwaps} swaps with ${draft.washWinBuyers.length} unique buyers`,
+                { risePct, swaps: draft.washWinSwaps, uniqueBuyers: draft.washWinBuyers.length },
+              ),
+            );
+            draft.lastWashAt = ts;
+          }
+        }
+
+        // 5) liquidity_drop & 6) died
+        evaluateLiquidityAndDeathDraft(
+          w.token,
+          draft,
+          hypeUsd,
+          blk,
+          txHash,
+          logIdx,
+          ts,
+          { fromModLiq: false, currentTick: tick, tokenIs1: pool.tokenIs1 },
+          pending,
+        );
+      }
+
+      // P1: Store ALL events for this log BEFORE committing `draft` to `w.state`!
+      // If any DB insert fails, `w.state` stays completely untouched so retrying the range never doubles state.
+      const insertedEvents: TokenEvent[] = [];
+      for (const ev of pending) {
+        const inserted = opts.store.putTokenEvent ? await opts.store.putTokenEvent(ev) : true;
+        if (inserted) insertedEvents.push(ev);
+      }
+      draft.lastLogBlock = blk;
+      draft.lastLogIndex = logIdx;
+      w.state = draft;
+      w.dirty = true;
+      for (const ev of insertedEvents) {
+        eventsEmitted++;
+        eventsByType[ev.type]++;
+        opts.onEvent?.(ev);
+      }
+    }
+
+    // P10: Persist ALL dirty token states BEFORE returning so cursor never advances past unsaved state!
+    for (const w of watched.values()) {
+      if (w.dirty) {
+        await persistWatchedToken(w, latestEventTs);
+        w.dirty = false;
+      }
+    }
+
+    return eventsEmitted - beforeEmitted;
+  }
+
+  async function recordGap(fromBlock: number, toBlock: number, reason: string): Promise<void> {
+    const gap: WatchGap = { fromBlock, toBlock, reason, recordedAt: Math.floor(now() / 1000) };
+    await opts.store.recordWatchGap?.(gap);
+  }
+
+  /** L45.3: Record a gap and immediately end watching for every token alive during [fromBlock..toBlock] so stale numbers never emit events. */
+  async function recordGapAndStopAffected(fromBlock: number, toBlock: number, reason: string): Promise<void> {
+    await recordGap(fromBlock, toBlock, reason);
+    const stopAtSec = Math.floor(now() / 1000);
+    for (const [tok, w] of [...watched.entries()]) {
+      if (w.createdBlock <= toBlock) {
+        w.state.gapStopped = { fromBlock, toBlock, reason };
+        w.watchUntil = Math.min(w.watchUntil, stopAtSec);
+        w.dirty = true;
+        await persistWatchedToken(w, stopAtSec).catch(() => {});
+        w.dirty = false;
+        removeTokenFromIndex(w);
+        watched.delete(tok);
+      }
+    }
+  }
+
+  function tick(): Promise<boolean> {
+    if (inFlightTick) return Promise.resolve(false);
+    inFlightTick = true;
+    return runExclusive(async () => {
+      const t0 = now();
+      let headWorkedThisTick = false;
+      try {
+        return await runWithRpcPriority('watch24', async () => {
+          if (!initialized) {
+            await init();
+          }
+          const h = await headFn();
+          headWorkedThisTick = true;
+          lastHead = h.head;
+          lastHeadTs = h.ts;
+          const nowWallSec = Math.floor(now() / 1000);
+
+          // First start with no stored cursor: start from head (store watch24_first_block = head + 1 — P6)
+          if (lastBlock === null) {
+            lastBlock = h.head;
+            if (firstBlock === null) {
+              firstBlock = h.head + 1;
+              await opts.store.setState('watch24_first_block', firstBlock);
+            }
+            await opts.store.setState('watch24_last_block', lastBlock);
+            lastSuccessTs = h.ts;
+            lastSuccessWallSec = nowWallSec;
+            consecutiveFailures = 0;
+            lastError = null;
+            return false;
+          }
+
+          // P11 + L45.3: If offline downtime exceeded maxCatchupBlocks, record the missed gap and end affected tokens before resuming
+          if (!pendingRange && h.head - lastBlock > maxCatchupBlocks) {
+            const skipTo = h.head - maxCatchupBlocks;
+            await recordGapAndStopAffected(lastBlock + 1, skipTo, 'offline gap exceeded catch-up window');
+            lastBlock = skipTo;
+            await opts.store.setState('watch24_last_block', lastBlock);
+          }
+
+          let from: number;
+          let to: number;
+          if (pendingRange) {
+            from = pendingRange.from;
+            to = pendingRange.to;
+            // Head read worked while retrying this pendingRange
+            rangeHeadWorkedDuringFail = true;
+          } else {
+            from = lastBlock + 1;
+            if (from > h.head) {
+              lastSuccessTs = h.ts;
+              lastSuccessWallSec = nowWallSec;
+              consecutiveFailures = 0;
+              lastError = null;
+              return false;
+            }
+            to = Math.min(h.head, from + maxSpan - 1);
+            pendingRange = { from, to };
+            rangeFirstFailMs = null;
+            rangeHeadWorkedDuringFail = false;
+          }
+
+          const emittedHere = await processRange(from, to, h.ts);
+          pendingRange = null;
+          rangeFirstFailMs = null;
+          rangeHeadWorkedDuringFail = false;
+          lastBlock = Math.max(lastBlock, to);
+          await opts.store.setState('watch24_last_block', lastBlock); // P10: never swallow cursor save failure
+          lastSuccessTs = h.ts;
+          lastSuccessWallSec = Math.floor(now() / 1000);
+          consecutiveFailures = 0;
+          lastError = null;
+          ticks++;
+          opts.onTick?.({ from, to, head: h.head, watching: watched.size, events: emittedHere, ms: now() - t0 });
+          return lastBlock < h.head;
+        });
+      } catch (e) {
+        consecutiveFailures++;
+        lastError = String((e as Error)?.message ?? e).slice(0, 180);
+        opts.onError?.(e);
+        // L45.2 & L45.3: Abandon a range ONLY when BOTH are true:
+        // (1) the same range has failed for >= 60 min (maxRangeFailMs), AND
+        // (2) the head read actually worked in that time (never throw away blocks during a node outage!).
+        if (pendingRange && headWorkedThisTick) {
+          rangeHeadWorkedDuringFail = true;
+          const nowMs = now();
+          if (rangeFirstFailMs === null) {
+            rangeFirstFailMs = nowMs;
+          } else if (rangeHeadWorkedDuringFail && nowMs - rangeFirstFailMs >= maxRangeFailMs) {
+            const abandoned = pendingRange;
+            try {
+              await recordGapAndStopAffected(abandoned.from, abandoned.to, lastError || 'range failed for 60 min');
+              pendingRange = null;
+              rangeFirstFailMs = null;
+              rangeHeadWorkedDuringFail = false;
+              lastBlock = Math.max(lastBlock ?? 0, abandoned.to);
+              await opts.store.setState('watch24_last_block', lastBlock);
+              return lastBlock < lastHead;
+            } catch {
+              // If DB is also down, keep pendingRange and rethrow
+            }
+          }
+        }
+        throw e;
+      } finally {
+        inFlightTick = false;
+      }
+    });
+  }
+
+  async function loop() {
+    if (!running) return;
+    // P9: Measure lag against the real wall clock and force a tick after at most 30 s even if visitor scans stay busy
+    const nowMs = now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const wallLagSec = lastSuccessWallSec > 0 ? Math.max(0, nowSec - lastSuccessWallSec) : 0;
+    if (opts.isUserBusy?.()) {
+      if (yieldStartMs === null) yieldStartMs = nowMs;
+      if (wallLagSec < 30 && nowMs - yieldStartMs < 30_000) {
+        timer = setTimeout(() => void loop(), 2_000);
+        if (typeof timer.unref === 'function') timer.unref();
+        return;
+      }
+      yieldStartMs = null;
+    } else {
+      yieldStartMs = null;
+    }
+
+    let more = false;
+    try {
+      more = await tick();
+    } catch { /* error already reported via onError; pendingRange / init will be retried */ }
+    if (!running) return;
+    // L45.2: Growing pause up to 60 s during failures; normal 2 s catchup / intervalMs when healthy
+    const delay =
+      consecutiveFailures > 0
+        ? Math.min(60_000, intervalMs * Math.pow(2, Math.min(consecutiveFailures - 1, 3)))
+        : more
+          ? 2_000
+          : intervalMs;
+    timer = setTimeout(() => void loop(), delay);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
+  function start() {
+    if (running) return;
+    running = true;
+    const boot = initialized ? Promise.resolve() : init();
+    void boot.then(
+      () => {
+        if (running) void loop();
+      },
+      (e) => {
+        // P10: Report startup load failure, keep initialized = false so behind === true, and retry via loop()!
+        consecutiveFailures++;
+        lastError = String((e as Error)?.message ?? e).slice(0, 180);
+        opts.onError?.(e);
+        if (running) {
+          timer = setTimeout(() => void loop(), Math.min(intervalMs, 5_000));
+          if (typeof timer.unref === 'function') timer.unref();
+        }
+      },
+    );
+  }
+
+  function stop() {
+    running = false;
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+  }
+
+  function status(): Watch24Status {
+    const nowSec = Math.floor(now() / 1000);
+    const lagBlocks = lastHead > 0 && lastBlock !== null ? Math.max(0, lastHead - lastBlock) : 0;
+    // P9: Measure lag against the real wall clock so a stopped watcher never reports lagSec: 0, behind: false
+    const wallLagSec = lastSuccessWallSec > 0 ? Math.max(0, nowSec - lastSuccessWallSec) : 0;
+    const chainLagSec = lastHeadTs > 0 && lastSuccessTs > 0 ? Math.max(0, lastHeadTs - lastSuccessTs) : 0;
+    const lagSec = Math.max(wallLagSec, chainLagSec);
+    const behind = !initialized || (!inFlightTick && pendingRange !== null) || consecutiveFailures > 0 || lagSec > 60 || lagBlocks > 1_000;
+    return {
+      startedAt,
+      firstBlock,
+      lastBlock,
+      watching: watched.size,
+      lagBlocks,
+      lagSec,
+      behind,
+      ticks,
+      eventsEmitted,
+      eventsByType: { ...eventsByType },
+      lastError,
+      stateWrites,
+      stateWriteBytes,
+    };
+  }
+
+  if (opts.autostart !== false) {
+    start();
+  }
+
+  return {
+    init,
+    start,
+    stop,
+    tick,
+    registerLaunch,
+    enrichFromReport,
+    recordGap,
+    status,
+  };
+}
+export type Watch24 = ReturnType<typeof createWatch24>;

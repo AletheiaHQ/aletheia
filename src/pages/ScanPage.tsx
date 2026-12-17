@@ -15,6 +15,7 @@ import { formatExitUsd, exitSizeStatusText } from '../scan/checks/exit';
 import { saveCard } from '../card/renderCard';
 import { copyText } from '../components/copy';
 import { TokenFacts } from '../components/TokenFacts';
+import { TokenTimeline } from '../components/TokenTimeline';
 import { useWatchlist, useCreatorWatchlist } from '../watch/watchlist';
 import { useSession } from '../wallet/session';
 import { tierLimits } from '../wallet/tier';
@@ -436,6 +437,7 @@ export default function ScanPage() {
             <p className="disc">A score is a signal, not a guarantee.<br />Not financial advice. Always do your own research.</p>
           </div>
         </div>
+        <TokenTimeline address={t.address} createdAtTs={t.createdAtTs ?? null} />
         <div className="evidence">
           {report.checks.map((c) => (
             <div key={c.id} className="card ev" style={{ ['--c' as string]: COLOR[c.level] }}>

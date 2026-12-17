@@ -1,4 +1,4 @@
-import type { ScanReport } from '../../src/lib/types';
+import type { FirstScoreRecord, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../../src/scan/score';
 import {
@@ -12,6 +12,7 @@ import {
   type PulseBatchResult,
   type PulseScan,
   type ScanRow,
+  type WatchedTokenRow,
 } from '../types';
 
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -30,6 +31,10 @@ export function createMemoryStore(): AppStore {
   const nonces = new Map<string, number>();
   const watchlists = new Map<string, string[]>();
   const reportSnapshots = new Map<string, { scoreVersion: number; report: ScanReport; updatedAt: number }>();
+  const tokenEvents = new Map<string, TokenEvent>();
+  const watchedTokens = new Map<string, WatchedTokenRow>();
+  const firstScores = new Map<string, FirstScoreRecord>();
+  const watchGaps: WatchGap[] = [];
 
   const trimSnapshots = (nowMs: number, keepVersion?: number) => {
     const cutoff = nowMs - REPORT_SNAPSHOT_TTL_MS;
@@ -246,6 +251,70 @@ export function createMemoryStore(): AppStore {
     async getWatch(wallet) { return watchlists.get(wallet) ?? null; },
     async putWatch(wallet, tokens) { watchlists.set(wallet, [...tokens]); },
 
+    async putTokenEvent(ev) {
+      if (tokenEvents.has(ev.eventKey)) return false;
+      tokenEvents.set(ev.eventKey, { ...ev, token: ev.token.toLowerCase(), txHash: ev.txHash.toLowerCase() });
+      if (tokenEvents.size > 100_000) {
+        const oldest = [...tokenEvents.entries()].sort((a, b) => a[1].eventAt - b[1].eventAt).slice(0, 20_000);
+        for (const [k] of oldest) tokenEvents.delete(k);
+      }
+      return true;
+    },
+    async getTokenEventsPage(token, top10Limit = 100) {
+      const rank: Record<string, number> = {
+        fee_change: 1,
+        creator_sell: 2,
+        top10_sell: 3,
+        sniper_dump: 4,
+        wash_pattern: 5,
+        liquidity_drop: 6,
+        died: 7,
+      };
+      const cmp = (x: TokenEvent, y: TokenEvent) =>
+        y.eventAt - x.eventAt ||
+        y.block - x.block ||
+        y.logIndex - x.logIndex ||
+        (rank[y.type] ?? 0) - (rank[x.type] ?? 0);
+      const a = token.toLowerCase();
+      const all = [...tokenEvents.values()].filter((e) => e.token === a);
+      const nonTop10 = all.filter((e) => e.type !== 'top10_sell');
+      const top10 = all.filter((e) => e.type === 'top10_sell').sort(cmp).slice(0, top10Limit);
+      return {
+        events: [...nonTop10, ...top10].sort(cmp),
+        total: all.length,
+      };
+    },
+    async getTokenEvents(token, top10Limit = 100) {
+      const page = await this.getTokenEventsPage!(token, top10Limit);
+      return page.events;
+    },
+    async putWatchedToken(row) {
+      watchedTokens.set(row.token.toLowerCase(), { ...row, token: row.token.toLowerCase(), creator: row.creator ? row.creator.toLowerCase() : null });
+    },
+    async getWatchedToken(token) {
+      return watchedTokens.get(token.toLowerCase()) ?? null;
+    },
+    async listActiveWatchedTokens(nowSec) {
+      return [...watchedTokens.values()].filter((r) => r.watchUntil >= nowSec);
+    },
+    async putFirstScore(rec) {
+      const k = rec.token.toLowerCase();
+      if (firstScores.has(k)) return false;
+      firstScores.set(k, { ...rec, token: k, checks: [...rec.checks], forcedRules: [...rec.forcedRules] });
+      return true;
+    },
+    async getFirstScore(token) {
+      return firstScores.get(token.toLowerCase()) ?? null;
+    },
+    async recordWatchGap(gap) {
+      watchGaps.push({ ...gap });
+      if (watchGaps.length > 500) watchGaps.splice(0, watchGaps.length - 500);
+    },
+    async getWatchGaps(sinceBlock, limit = 50) {
+      const filtered = sinceBlock !== undefined ? watchGaps.filter((g) => g.toBlock >= sinceBlock) : watchGaps;
+      return filtered.slice(-limit);
+    },
+
     async prune(nowMs) {
       const nowSec = Math.floor(nowMs / 1000);
       const minMinute = Math.floor(nowMs / 60_000) - 120;
@@ -259,6 +328,12 @@ export function createMemoryStore(): AppStore {
       const minDay = utcDay(nowMs - 2 * 86_400 * 1000);
       for (const [k, v] of creatorCounts) if (v.day < minDay) creatorCounts.delete(k);
       for (const [k, v] of creatorHourCounts) if (v.hour < minHour) creatorHourCounts.delete(k);
+      const minEventSec = nowSec - 30 * 86_400;
+      for (const [k, v] of tokenEvents) if (v.eventAt < minEventSec) tokenEvents.delete(k);
+      const minWatchedUntil = nowSec - 7 * 86_400;
+      for (const [k, v] of watchedTokens) if (v.watchUntil < minWatchedUntil) watchedTokens.delete(k);
+      const minGapSec = nowSec - 7 * 86_400;
+      for (let i = watchGaps.length - 1; i >= 0; i--) if (watchGaps[i].recordedAt < minGapSec) watchGaps.splice(i, 1);
       trimSnapshots(nowMs, CURRENT_SCORE_VERSION);
     },
     async close() {},

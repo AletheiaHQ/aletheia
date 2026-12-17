@@ -1,4 +1,4 @@
-import type { ForcedHigh, Launch, ScanReport } from '../lib/types';
+import type { ForcedHigh, Launch, ScanReport, TokenEvent } from '../lib/types';
 
 export interface WsLaunch extends Launch {
   symbol: string;
@@ -21,13 +21,17 @@ export type WsEvent =
   | { type: 'hello'; freshness: WsFreshness | null; launches: WsLaunch[] }
   | { type: 'launch'; launch: WsLaunch }
   | { type: 'scan'; address: string; report: ScanReport; score: number | null; band: ScanReport['band']; forcedHigh?: ForcedHigh | null; forcedHighs?: ForcedHigh[] }
+  | { type: 'event'; address: string; event: TokenEvent }
   | { type: 'head'; freshness: WsFreshness };
 
 type Listener = (ev: WsEvent) => void;
+type OpenListener = () => void;
 
 const listeners = new Set<Listener>();
+const openListeners = new Set<OpenListener>();
 let ws: WebSocket | null = null;
 let open = false;
+let everOpened = false;
 let attempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let lastFreshness: WsFreshness | null = null;
@@ -44,8 +48,13 @@ function connect() {
     return;
   }
   ws.addEventListener('open', () => {
+    const wasReconnect = everOpened;
+    everOpened = true;
     open = true;
     attempt = 0;
+    if (wasReconnect) {
+      for (const fn of openListeners) fn();
+    }
   });
   ws.addEventListener('message', (e) => {
     let ev: WsEvent;
@@ -103,6 +112,12 @@ export const engineWs = {
     return () => {
       listeners.delete(fn);
       disconnectIfIdle();
+    };
+  },
+  onOpen(fn: OpenListener): () => void {
+    openListeners.add(fn);
+    return () => {
+      openListeners.delete(fn);
     };
   },
   connected: () => open,

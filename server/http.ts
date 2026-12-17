@@ -3,10 +3,11 @@ import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { ScanReport, Tier, TokenInfo } from '../src/lib/types';
+import type { ScanReport, Tier, TokenEvent, TokenInfo } from '../src/lib/types';
 import type { SingleSellQuoteResult } from '../src/chain/quote';
 import type { AiClient } from './ai';
 import type { ReportCache } from './engine/cache';
+import type { Watch24Status } from './engine/watch24';
 import { dispatchRoute, type RouteCtx } from './routes/context';
 import { renderNotFoundPage } from './routes/api';
 import { launchView } from './routes/engine';
@@ -55,6 +56,7 @@ export interface UnifiedServerDeps {
   freshness: () => Freshness | null;
   lastTickAgeSec?: () => number | null;
   rpcLatencyMs?: () => number | null;
+  watch24Status?: () => Watch24Status | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   now?: () => number;
@@ -316,6 +318,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         freshness: deps.freshness,
         lastTickAgeSec: deps.lastTickAgeSec,
         rpcLatencyMs: deps.rpcLatencyMs,
+        watch24Status: deps.watch24Status,
         queueInfo: deps.queueInfo,
         tierOf: deps.tierOf,
         htmlTemplate,
@@ -406,6 +409,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
     broadcast,
     launch: (l: LaunchRow) => broadcast({ type: 'launch', launch: launchView(l, undefined) }),
     scanned: (address: string, r: ScanReport) => broadcast({ type: 'scan', address: address.toLowerCase(), report: r, score: r.score, band: r.band, forcedHigh: r.forcedHigh ?? null, forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []) }),
+    event: (address: string, ev: TokenEvent) => broadcast({ type: 'event', address: address.toLowerCase(), event: ev }),
     head: (f: Freshness) => broadcast({ type: 'head', freshness: f }),
     get clients() { return wss.clients.size; },
     close,

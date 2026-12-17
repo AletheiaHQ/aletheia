@@ -3,6 +3,7 @@ import type { SingleSellQuoteResult } from '../../src/chain/quote';
 import { isAddress, normalise } from '../../src/lib/address';
 import type { AiClient } from '../ai';
 import type { ReportCache } from '../engine/cache';
+import type { Watch24Status } from '../engine/watch24';
 import type { AppStore, Freshness, ServerConfig } from '../types';
 import { BadRequest, UnsupportedMediaType } from '../validate';
 import { handleApi } from './api';
@@ -24,6 +25,7 @@ export interface RouteCtx {
   freshness: () => Freshness | null;
   lastTickAgeSec?: () => number | null;
   rpcLatencyMs?: () => number | null;
+  watch24Status?: () => Watch24Status | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   htmlTemplate: () => string;

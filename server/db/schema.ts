@@ -98,4 +98,54 @@ CREATE TABLE IF NOT EXISTS report_snapshots (
   updated_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS report_snapshots_ver_updated ON report_snapshots(score_version, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS token_events (
+  id BIGSERIAL PRIMARY KEY,
+  event_key TEXT NOT NULL UNIQUE,
+  token TEXT NOT NULL,
+  type TEXT NOT NULL,
+  block BIGINT NOT NULL,
+  tx_hash TEXT NOT NULL,
+  log_index INTEGER NOT NULL DEFAULT 0,
+  event_at BIGINT NOT NULL,
+  sentence TEXT NOT NULL,
+  data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS token_events_token_at ON token_events(token, event_at DESC, block DESC, log_index DESC);
+CREATE INDEX IF NOT EXISTS token_events_at ON token_events(event_at DESC);
+
+CREATE TABLE IF NOT EXISTS watched_tokens (
+  token TEXT PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  launchpad TEXT,
+  creator TEXT,
+  created_block BIGINT NOT NULL,
+  created_at BIGINT NOT NULL,
+  watch_until BIGINT NOT NULL,
+  watched_from_launch BOOLEAN NOT NULL DEFAULT TRUE,
+  state_json TEXT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS watched_tokens_until ON watched_tokens(watch_until DESC);
+
+CREATE TABLE IF NOT EXISTS first_scores (
+  token TEXT PRIMARY KEY,
+  block BIGINT,
+  scored_at BIGINT NOT NULL,
+  score_version INTEGER NOT NULL,
+  band TEXT,
+  score INTEGER,
+  checks_json TEXT NOT NULL,
+  forced_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS first_scores_at ON first_scores(scored_at DESC);
+
+CREATE TABLE IF NOT EXISTS watch24_gaps (
+  id BIGSERIAL PRIMARY KEY,
+  from_block BIGINT NOT NULL,
+  to_block BIGINT NOT NULL,
+  reason TEXT NOT NULL,
+  recorded_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS watch24_gaps_blocks ON watch24_gaps(from_block, to_block);
 `;

@@ -1,6 +1,7 @@
 import { factsFrom } from '../../src/lib/askFacts';
 import { CHECK_IDS, type CheckId } from '../../src/lib/types';
 import { parseSellQuestionUsd, quoteSingleSellUsd, type SingleSellQuoteResult } from '../../src/chain/quote';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { reportContentHash } from '../../src/scan/score';
 import { TIER_LIMITS } from '../../src/wallet/tier';
 import { isReportComplete } from '../engine/cache';
@@ -82,20 +83,28 @@ export async function handleAsk(req: Request, method: string, path: string, ctx:
     const id = sess ? 'w:' + sess.wallet : ipId;
     const limit = sess ? TIER_LIMITS[liveTier].asks : ASK_LIMIT;
 
-    // Resolve server-authoritative complete scan report before reserving quota (B1 / B2 / S4)
-    let report = ctx.cache.get(addr) ?? (await ctx.scan(addr));
+    // Resolve server-authoritative complete scan report before reserving quota (B1 / B2 / S4 / C1.5).
+    // C1.5: If the server already holds a complete report (fresh cache, last cache, or persisted snapshot),
+    // use it at once without rescanning first (eliminates the ~11 s stall on 409 over an older page report).
+    let report = ctx.cache.get(addr) ?? null;
+    if (!report || !report.token || !isReportComplete(report)) {
+      const last = ctx.cache.last(addr);
+      if (last && last.token && isReportComplete(last) && (last.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION) {
+        report = last;
+      } else {
+        const snap = await ctx.store.getReportSnapshot?.(addr, CURRENT_SCORE_VERSION).catch(() => null);
+        if (snap && snap.token && isReportComplete(snap)) report = snap;
+      }
+    }
+    if (!report || !report.token || !isReportComplete(report)) {
+      report = await ctx.scan(addr);
+    }
     if (!report || !report.token || !isReportComplete(report)) return json({ busy: true });
-    let serverHash = report.reportHash ?? reportContentHash(report);
+    const serverHash = report.reportHash ?? reportContentHash(report);
+    // S4 + C1.5: if the authoritative report differs from what the visitor is viewing, return 409 immediately
+    // with the server's complete report (0 quota spent, 0 rescan wait) so the client updates and resends once.
     if (clientHash && serverHash !== clientHash) {
-      const refreshed = await ctx.scan(addr, { fresh: true }).catch(() => null);
-      if (refreshed && refreshed.token && isReportComplete(refreshed)) {
-        report = refreshed;
-        serverHash = report.reportHash ?? reportContentHash(report);
-      }
-      // S4: if the authoritative report still differs from what the visitor is viewing, tell the client so it updates the screen instead of answering from another report
-      if (serverHash !== clientHash) {
-        return json({ updated: true, report, reportHash: serverHash }, 409);
-      }
+      return json({ updated: true, report, reportHash: serverHash }, 409);
     }
     const facts = factsFrom(report);
     if (!facts) return json({ busy: true });
