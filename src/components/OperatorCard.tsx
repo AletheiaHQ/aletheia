@@ -1,0 +1,164 @@
+// Stage 3 Part D1: Neutral Operator card (local only; factual copy: "linked by funding transfers", no accusatory labels).
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import type { OperatorGroup, OperatorTokenOutcome } from '../lib/types';
+import { short } from '../lib/address';
+import { usd } from '../scan/config';
+
+const EXPLORER_ADDR = (a: string) => `https://elysium.kinetiq.xyz/address/${a}`;
+const EXPLORER_TX = (tx: string) => `https://elysium.kinetiq.xyz/tx/${tx}`;
+
+const OUTCOME_LABEL: Record<OperatorTokenOutcome, string> = {
+  alive: 'alive',
+  dead: 'dead',
+  emptied: 'emptied',
+  unknown: 'no data',
+};
+
+export interface OperatorCardProps {
+  operator: OperatorGroup;
+  highlightWallet?: string | null;
+  initialTab?: 'chain' | 'tokens' | 'dead';
+}
+
+export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }: OperatorCardProps) {
+  const [tab, setTab] = useState<'chain' | 'tokens' | 'dead'>(initialTab);
+  const [showAllTokens, setShowAllTokens] = useState(false);
+
+  const deadList = operator.tokens.filter((t) => t.outcome === 'dead' || t.outcome === 'emptied');
+  const shownTokens = tab === 'dead' ? deadList : operator.tokens;
+  const visibleTokens = showAllTokens ? shownTokens : shownTokens.slice(0, 12);
+  const hl = highlightWallet?.toLowerCase() ?? null;
+
+  return (
+    <div className="op-card" data-testid="operator-card">
+      <div className="op-head">
+        <div>
+          <strong className="op-id">{operator.id}</strong>
+          <span className="op-sub">Linked by funding transfers</span>
+        </div>
+        <div className="op-stats">
+          <span>{operator.wallets.length} wallets</span>
+          <span>{operator.totalTokens} tokens</span>
+          <span>{operator.deadTokens + operator.emptiedTokens} died</span>
+          <span>{operator.aliveTokens} alive</span>
+        </div>
+      </div>
+
+      {operator.aliases.length > 0 && (
+        <p className="op-alias">Previous IDs kept valid: {operator.aliases.join(', ')}</p>
+      )}
+
+      <div className="op-tabs" role="tablist" aria-label="Operator evidence views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'chain'}
+          className={'op-tab' + (tab === 'chain' ? ' on' : '')}
+          onClick={() => setTab('chain')}
+        >
+          Funding chain ({operator.links.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'tokens'}
+          className={'op-tab' + (tab === 'tokens' ? ' on' : '')}
+          onClick={() => setTab('tokens')}
+        >
+          All tokens ({operator.totalTokens})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'dead'}
+          className={'op-tab' + (tab === 'dead' ? ' on' : '')}
+          onClick={() => setTab('dead')}
+        >
+          Died ({deadList.length})
+        </button>
+      </div>
+
+      {tab === 'chain' && (
+        <div className="op-chain" aria-label="Wallet funding chain over time">
+          {operator.links.length === 0 ? (
+            <p className="op-empty">No transfer links stored.</p>
+          ) : (
+            <ol className="op-chain-list">
+              {operator.links.map((lnk) => (
+                <li key={lnk.linkKey} className="op-hop">
+                  <div className="op-hop-wallets">
+                    <a
+                      href={EXPLORER_ADDR(lnk.fromWallet)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={'op-w' + (hl === lnk.fromWallet.toLowerCase() ? ' hl' : '')}
+                    >
+                      {short(lnk.fromWallet)}
+                    </a>
+                    <span className="op-arrow" aria-hidden="true">→</span>
+                    <a
+                      href={EXPLORER_ADDR(lnk.toWallet)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={'op-w' + (hl === lnk.toWallet.toLowerCase() ? ' hl' : '')}
+                    >
+                      {short(lnk.toWallet)}
+                    </a>
+                  </div>
+                  <div className="op-hop-meta">
+                    <span>
+                      {lnk.valueHype !== null ? `${lnk.valueHype.toFixed(2)} HYPE` : 'HYPE transfer'}
+                      {lnk.pctMoved !== null ? ` (${Math.round(lnk.pctMoved)}% of balance)` : ''}
+                    </span>
+                    <span className="op-rule">
+                      {lnk.rule === 'money_chain' ? 'money chain' : `shared funder · ${lnk.secondSignal ?? 'second signal'}`}
+                    </span>
+                    <a href={EXPLORER_TX(lnk.txHash)} target="_blank" rel="noopener noreferrer" className="op-tx">
+                      tx {short(lnk.txHash)} ↗
+                    </a>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      )}
+
+      {(tab === 'tokens' || tab === 'dead') && (
+        <div className="op-tokens">
+          {visibleTokens.length === 0 ? (
+            <p className="op-empty">No tokens in this view.</p>
+          ) : (
+            <div className="op-tok-list" role="table" aria-label="Operator launched tokens">
+              {visibleTokens.map((t) => (
+                <div key={t.token} className="op-tok-row" role="row">
+                  <Link to={`/scan/${t.token}`} className="op-tok-sym" role="cell">
+                    ${t.symbol}
+                  </Link>
+                  <span className="op-tok-lp" role="cell">{t.launchpad}</span>
+                  <span className="op-tok-cr" role="cell">{short(t.creator)}</span>
+                  <span className="op-tok-liq" role="cell">
+                    {t.liquidityUsd !== null ? usd(t.liquidityUsd) : '—'}
+                  </span>
+                  <span className={'op-out op-out-' + t.outcome} role="cell">
+                    {OUTCOME_LABEL[t.outcome]}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {shownTokens.length > 12 && (
+            <button type="button" className="op-more" onClick={() => setShowAllTokens((v) => !v)}>
+              {showAllTokens ? 'Show fewer' : `Show all ${shownTokens.length} tokens`}
+            </button>
+          )}
+        </div>
+      )}
+
+      <p className="op-note">
+        Linked by on-chain funding transfers only. A score is a signal, not a guarantee.
+      </p>
+    </div>
+  );
+}

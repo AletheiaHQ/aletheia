@@ -1,5 +1,5 @@
 // Browser client for the unified Aletheia server routes. Every call resolves safely; none throws.
-import type { FirstBuyersResponse, ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, WatchedEventsResponse } from '../lib/types';
+import type { CreatorOperatorResponse, FirstBuyersResponse, OperatorGroup, ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, WatchedEventsResponse } from '../lib/types';
 import type { RadarQueryResponse } from '../live/radarFilter';
 export type AskReply = Reply & { left: number };
 export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy' | 'limit';
@@ -174,6 +174,17 @@ export const api = {
   firstBuyers: async (address: string, signal?: AbortSignal): Promise<FirstBuyersResponse | null> => {
     const res = await call<FirstBuyersResponse>(`/v1/buyers/${encodeURIComponent(address)}`, { signal }, 25_000);
     if (!res || !Array.isArray(res.buyers)) return null;
+    return res;
+  },
+  creatorOperator: async (wallet: string, hintBlock?: number | null, signal?: AbortSignal): Promise<CreatorOperatorResponse | null> => {
+    const q = hintBlock !== null && hintBlock !== undefined && hintBlock > 0 ? `?hintBlock=${Math.trunc(hintBlock)}` : '';
+    const res = await call<CreatorOperatorResponse>(`/v1/operator/creator/${encodeURIComponent(wallet)}${q}`, { signal }, 10_000);
+    if (!res || typeof res.wallet !== 'string') return null;
+    return res;
+  },
+  operatorById: async (idOrAlias: string, signal?: AbortSignal): Promise<OperatorGroup | null> => {
+    const res = await call<OperatorGroup>(`/v1/operator/${encodeURIComponent(idOrAlias)}`, { signal }, 10_000);
+    if (!res || typeof res.id !== 'string') return null;
     return res;
   },
   rugFeed: async (limit = 30, before?: string | null, signal?: AbortSignal): Promise<RugFeedResponse | null> => {

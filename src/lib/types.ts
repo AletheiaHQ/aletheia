@@ -282,3 +282,84 @@ export interface FirstBuyersResponse {
   cached?: boolean;
   balancesAgeSec?: number;
 }
+
+// Stage 3 D1: Operators (linked by funding transfers, evidence-only, score version unchanged)
+export type FirstFunderStatus = 'found' | 'not_direct' | 'not_read';
+
+export interface FirstFunderRecord {
+  wallet: string;
+  funder: string | null;
+  txHash: string | null;
+  block: number | null;
+  blockTs: number | null;
+  valueWei: string | null;
+  valueHype: number | null;
+  funderBalBeforeWei: string | null;
+  funderPctMoved: number | null;
+  funderNonceNow: number | null;
+  funderIsContract?: boolean | null;
+  /** All-time launch count of `funder` across Montra, Eleos, and Ascend (null = unread or skipped for infra/contract). */
+  funderLaunchCount?: number | null;
+  /** Unix epoch seconds when `funderLaunchCount` was last read on chain (refreshed at most once per day). */
+  funderLaunchCountAt?: number | null;
+  status: FirstFunderStatus;
+  readAt: number;
+}
+
+export type OperatorLinkRule = 'money_chain' | 'shared_funder';
+
+export interface OperatorLink {
+  linkKey: string;
+  fromWallet: string;
+  toWallet: string;
+  rule: OperatorLinkRule;
+  txHash: string;
+  block: number;
+  blockTs: number | null;
+  valueHype: number | null;
+  pctMoved: number | null;
+  secondSignal?: string | null;
+  createdAt: number;
+}
+
+export type OperatorTokenOutcome = 'alive' | 'dead' | 'emptied' | 'unknown';
+
+export interface OperatorTokenSummary {
+  token: string;
+  symbol: string;
+  launchpad: Launchpad;
+  creator: string;
+  block: number;
+  timestamp: number;
+  score: number | null;
+  band: Band | null;
+  liquidityUsd: number | null;
+  quoteLiquidityUsd?: number | null;
+  outcome: OperatorTokenOutcome;
+}
+
+export interface OperatorGroup {
+  id: string;
+  aliases: string[];
+  anchorWallet: string;
+  wallets: string[];
+  links: OperatorLink[];
+  tokens: OperatorTokenSummary[];
+  totalTokens: number;
+  deadTokens: number;
+  emptiedTokens: number;
+  aliveTokens: number;
+  unknownTokens: number;
+  updatedAt: number;
+}
+
+export interface CreatorOperatorResponse {
+  wallet: string;
+  walletAgeMinutes: number | null;
+  fundingStatus: FirstFunderStatus | 'pending';
+  firstFunder: FirstFunderRecord | null;
+  operator: OperatorGroup | null;
+  chainCreatorCount: number;
+  summaryLine: string | null;
+  excludedFunderReason: string | null;
+}

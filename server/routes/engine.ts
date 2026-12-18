@@ -28,6 +28,7 @@ export const EXIT_REFRESH_PER_MINUTE = 15;
 export const FEED_PER_MINUTE = 60;
 export const WATCHED_EVENTS_PER_MINUTE = 30;
 export const BUYERS_PER_MINUTE = 20;
+export const OPERATOR_PER_MINUTE = 40;
 const BUYERS_CACHE_TTL_MS = 60_000;
 const BUYERS_CACHE_MAX = 500;
 const FEED_CACHE_TTL_MS = 3_000;
@@ -721,6 +722,71 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       return json({ ...result, cached: false, balancesAgeSec: 0 }, 200, { 'cache-control': 'private, max-age=15' });
     } catch {
       return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
+  }
+
+  // Stage 3 D1: Non-blocking creator operator lookup (arrives after report, never delays /v1/scan)
+  const mOpCreator = method === 'GET' ? /^\/v1\/operator\/creator\/([^/]+)$/.exec(path) : null;
+  if (mOpCreator) {
+    let raw: string;
+    try { raw = decodeURIComponent(mOpCreator[1]); } catch { return json({ error: 'invalid_address' }, 400); }
+    if (!isAddress(raw)) return json({ error: 'invalid_address' }, 400);
+    const wallet = normalise(raw);
+    const ip = ctx.clientIp(req);
+    const nowMs = now();
+    const minute = Math.floor(nowMs / 60_000);
+    try {
+      if ((await ctx.store.hit('operator:' + ip, minute)) > OPERATOR_PER_MINUTE) {
+        return json({ error: 'rate_limited' }, 429, retryAfterHeader(nowMs));
+      }
+    } catch {
+      return json({ error: 'unavailable' }, 503);
+    }
+    const rawHint = url.searchParams.get('hintBlock');
+    const hintBlock = rawHint && /^\d+$/.test(rawHint) ? Number(rawHint) : null;
+    if (!ctx.getCreatorOperator) {
+      return json({
+        wallet,
+        walletAgeMinutes: null,
+        fundingStatus: 'not_read',
+        firstFunder: null,
+        operator: null,
+        chainCreatorCount: 0,
+        summaryLine: 'Funding not read.',
+        excludedFunderReason: null,
+      }, 200);
+    }
+    try {
+      const resp = await ctx.getCreatorOperator(wallet, hintBlock);
+      return json(resp, 200, { 'cache-control': 'no-store' });
+    } catch {
+      return json({ error: 'unavailable' }, 503);
+    }
+  }
+
+  // Stage 3 D1: Operator group lookup by neutral ID (`Operator #A3F2` or `A3F2`) including historical merged aliases
+  const mOpId = method === 'GET' ? /^\/v1\/operator\/([^/]+)$/.exec(path) : null;
+  if (mOpId) {
+    let raw: string;
+    try { raw = decodeURIComponent(mOpId[1]); } catch { return json({ error: 'invalid_operator_id' }, 400); }
+    if (!raw || raw.length > 32) return json({ error: 'invalid_operator_id' }, 400);
+    const ip = ctx.clientIp(req);
+    const nowMs = now();
+    const minute = Math.floor(nowMs / 60_000);
+    try {
+      if ((await ctx.store.hit('operator:' + ip, minute)) > OPERATOR_PER_MINUTE) {
+        return json({ error: 'rate_limited' }, 429, retryAfterHeader(nowMs));
+      }
+    } catch {
+      return json({ error: 'unavailable' }, 503);
+    }
+    if (!ctx.getOperatorById) return json({ error: 'not_found' }, 404);
+    try {
+      const grp = await ctx.getOperatorById(raw);
+      if (!grp) return json({ error: 'not_found' }, 404);
+      return json(grp, 200, { 'cache-control': 'no-store' });
+    } catch {
+      return json({ error: 'unavailable' }, 503);
     }
   }
 

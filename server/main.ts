@@ -22,6 +22,7 @@ import { createReportCache, createScanQueue, createPartialRetryScheduler, create
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
 import { createRadarBackfill, createUnscoredNonFarmSweeper } from './engine/radarBackfill';
+import { createOperatorEngine, type OperatorEngine } from './engine/operators';
 import {
   createWatch24,
   createForcedRescoreScheduler,
@@ -117,6 +118,7 @@ async function main() {
   let watch24: Watch24 | null = null;
   let radarBackfill: ReturnType<typeof createRadarBackfill> | null = null;
   let unscoredSweeper: ReturnType<typeof createUnscoredNonFarmSweeper> | null = null;
+  let operatorEngine: OperatorEngine | null = null;
 
   const resolveLive: ResolveLiveFn = async (address) => {
     const k = address.toLowerCase();
@@ -310,6 +312,20 @@ async function main() {
     watch24Status: () => watch24?.status() ?? null,
     watch24StoppedToken: (a) => watch24?.stoppedToken(a) ?? null,
     radarBackfillStatus: () => radarBackfill?.status() ?? null,
+    getCreatorOperator: (wallet, hintBlock) =>
+      operatorEngine
+        ? operatorEngine.getCreatorOperator(wallet, { hintBlock })
+        : Promise.resolve({
+            wallet: wallet.toLowerCase(),
+            walletAgeMinutes: null,
+            fundingStatus: 'not_read',
+            firstFunder: null,
+            operator: null,
+            chainCreatorCount: 0,
+            summaryLine: 'Funding not read.',
+            excludedFunderReason: null,
+          }),
+    getOperatorById: (idOrAlias) => (operatorEngine ? operatorEngine.getOperatorById(idOrAlias) : Promise.resolve(null)),
     queueInfo: () => queue.waiting,
     tierOf,
   });
@@ -521,6 +537,13 @@ async function main() {
   });
   unscoredSweeper.start();
 
+  // Stage 3 D1: Lowest-priority non-blocking operator engine (yields completely to visitor scans, never delays /v1/scan)
+  operatorEngine = createOperatorEngine({
+    store,
+    shouldYield: () => queue.isUserActive(),
+    log,
+  });
+
   watcher = startWatcher({
     initialLastBlock: lastBlockState,
     tickTimeoutMs: 30_000,
@@ -668,6 +691,7 @@ async function main() {
     watch24?.stop();
     radarBackfill?.stop();
     unscoredSweeper?.stop();
+    operatorEngine?.stop();
     forcedRescore.stop();
     partialRetry.stop();
     clearInterval(rpcLogTimer);

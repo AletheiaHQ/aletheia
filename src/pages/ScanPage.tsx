@@ -17,6 +17,7 @@ import { copyText } from '../components/copy';
 import { TokenFacts } from '../components/TokenFacts';
 import { TokenTimeline } from '../components/TokenTimeline';
 import { FirstBuyers } from '../components/FirstBuyers';
+import { CreatorOperatorLine } from '../components/CreatorOperatorLine';
 import { useWatchlist, useCreatorWatchlist } from '../watch/watchlist';
 import { useSession } from '../wallet/session';
 import { tierLimits } from '../wallet/tier';
@@ -483,6 +484,9 @@ export default function ScanPage() {
                 <ExitDetail exit={report.exit} cacheAgeSec={exitCacheAgeSec} nowMs={nowMs} />
               )}
               {c.evidence.length > 0 && <ul>{c.evidence.map((e, i) => <li key={i}>{e}</li>)}</ul>}
+              {c.id === 'creator' && t.creator && (
+                <CreatorOperatorLine creator={t.creator} createdBlock={t.createdBlock} />
+              )}
               {c.id === 'contract' && report.hookXRay && (
                 <HookPanel hx={report.hookXRay} copied={hookCopied} onCopy={copyHookAddr} />
               )}

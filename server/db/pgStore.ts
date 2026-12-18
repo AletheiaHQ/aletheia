@@ -1,8 +1,9 @@
 import { Pool } from 'pg';
-import type { Band, FirstBuyersResponse, FirstScoreRecord, ForcedHigh, Launchpad, RugFeedItem, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstFunderStatus, FirstScoreRecord, ForcedHigh, Launchpad, OperatorGroup, OperatorLink, OperatorLinkRule, RugFeedItem, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
 import { extractReportRadarMetrics, type RadarCursor, type RadarLaunchItem } from '../../src/live/radarFilter';
+import { normalizeOperatorId, type CreatorLaunchInfo } from '../../src/scan/operators';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../../src/scan/score';
 import { SCHEMA_SQL } from './schema';
@@ -1146,6 +1147,242 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         missingDataCount: Number(missingRes.rows[0]?.n ?? 0),
         total24h: Number(total24hRes.rows[0]?.n ?? 0),
       };
+    },
+
+    // Stage 3 D1: Operators (persisted forever in PostgreSQL)
+    async getFirstFunder(wallet) {
+      type FRow = {
+        wallet: string; funder: string | null; tx_hash: string | null; block: string | number | null;
+        block_ts: string | number | null; value_wei: string | null; value_hype: number | null;
+        funder_bal_before_wei: string | null; funder_pct_moved: number | null;
+        funder_nonce_now: number | null; funder_is_contract: boolean | null;
+        funder_launch_count: number | null; funder_launch_count_at: string | number | null;
+        status: string; read_at: string | number;
+      };
+      const r = await pool.query<FRow>('SELECT * FROM wallet_first_funders WHERE wallet = $1 LIMIT 1', [wallet.toLowerCase()]);
+      const x = r.rows[0];
+      if (!x) return null;
+      return {
+        wallet: x.wallet,
+        funder: x.funder,
+        txHash: x.tx_hash,
+        block: x.block !== null ? Number(x.block) : null,
+        blockTs: x.block_ts !== null ? Number(x.block_ts) : null,
+        valueWei: x.value_wei,
+        valueHype: x.value_hype !== null ? Number(x.value_hype) : null,
+        funderBalBeforeWei: x.funder_bal_before_wei,
+        funderPctMoved: x.funder_pct_moved !== null ? Number(x.funder_pct_moved) : null,
+        funderNonceNow: x.funder_nonce_now !== null ? Number(x.funder_nonce_now) : null,
+        funderIsContract: x.funder_is_contract,
+        funderLaunchCount: x.funder_launch_count !== null && x.funder_launch_count !== undefined ? Number(x.funder_launch_count) : null,
+        funderLaunchCountAt: x.funder_launch_count_at !== null && x.funder_launch_count_at !== undefined ? Number(x.funder_launch_count_at) : null,
+        status: x.status as FirstFunderStatus,
+        readAt: Number(x.read_at),
+      };
+    },
+    async putFirstFunder(rec) {
+      await pool.query(
+        `INSERT INTO wallet_first_funders
+          (wallet, funder, tx_hash, block, block_ts, value_wei, value_hype,
+           funder_bal_before_wei, funder_pct_moved, funder_nonce_now, funder_is_contract,
+           funder_launch_count, funder_launch_count_at, status, read_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+         ON CONFLICT (wallet) DO UPDATE SET
+           funder = COALESCE(EXCLUDED.funder, wallet_first_funders.funder),
+           tx_hash = COALESCE(EXCLUDED.tx_hash, wallet_first_funders.tx_hash),
+           block = COALESCE(EXCLUDED.block, wallet_first_funders.block),
+           block_ts = COALESCE(EXCLUDED.block_ts, wallet_first_funders.block_ts),
+           value_wei = COALESCE(EXCLUDED.value_wei, wallet_first_funders.value_wei),
+           value_hype = COALESCE(EXCLUDED.value_hype, wallet_first_funders.value_hype),
+           funder_bal_before_wei = COALESCE(EXCLUDED.funder_bal_before_wei, wallet_first_funders.funder_bal_before_wei),
+           funder_pct_moved = COALESCE(EXCLUDED.funder_pct_moved, wallet_first_funders.funder_pct_moved),
+           funder_nonce_now = COALESCE(EXCLUDED.funder_nonce_now, wallet_first_funders.funder_nonce_now),
+           funder_is_contract = COALESCE(EXCLUDED.funder_is_contract, wallet_first_funders.funder_is_contract),
+           funder_launch_count = COALESCE(EXCLUDED.funder_launch_count, wallet_first_funders.funder_launch_count),
+           funder_launch_count_at = COALESCE(EXCLUDED.funder_launch_count_at, wallet_first_funders.funder_launch_count_at),
+           status = CASE WHEN wallet_first_funders.status = 'found' THEN 'found' ELSE EXCLUDED.status END,
+           read_at = EXCLUDED.read_at`,
+        [
+          rec.wallet.toLowerCase(),
+          rec.funder ? rec.funder.toLowerCase() : null,
+          rec.txHash ? rec.txHash.toLowerCase() : null,
+          rec.block !== null ? Math.trunc(rec.block) : null,
+          rec.blockTs !== null ? Math.trunc(rec.blockTs) : null,
+          rec.valueWei,
+          rec.valueHype,
+          rec.funderBalBeforeWei,
+          rec.funderPctMoved,
+          rec.funderNonceNow !== null ? Math.trunc(rec.funderNonceNow) : null,
+          rec.funderIsContract ?? null,
+          rec.funderLaunchCount !== null && rec.funderLaunchCount !== undefined ? Math.trunc(rec.funderLaunchCount) : null,
+          rec.funderLaunchCountAt !== null && rec.funderLaunchCountAt !== undefined ? Math.floor(rec.funderLaunchCountAt) : null,
+          rec.status,
+          Math.floor(rec.readAt),
+        ],
+      );
+    },
+    async listFirstFunders(wallets) {
+      type FRow = {
+        wallet: string; funder: string | null; tx_hash: string | null; block: string | number | null;
+        block_ts: string | number | null; value_wei: string | null; value_hype: number | null;
+        funder_bal_before_wei: string | null; funder_pct_moved: number | null;
+        funder_nonce_now: number | null; funder_is_contract: boolean | null;
+        funder_launch_count: number | null; funder_launch_count_at: string | number | null;
+        status: string; read_at: string | number;
+      };
+      const r = wallets && wallets.length
+        ? await pool.query<FRow>('SELECT * FROM wallet_first_funders WHERE wallet = ANY($1)', [wallets.map((w) => w.toLowerCase())])
+        : await pool.query<FRow>('SELECT * FROM wallet_first_funders');
+      return r.rows.map((x) => ({
+        wallet: x.wallet,
+        funder: x.funder,
+        txHash: x.tx_hash,
+        block: x.block !== null ? Number(x.block) : null,
+        blockTs: x.block_ts !== null ? Number(x.block_ts) : null,
+        valueWei: x.value_wei,
+        valueHype: x.value_hype !== null ? Number(x.value_hype) : null,
+        funderBalBeforeWei: x.funder_bal_before_wei,
+        funderPctMoved: x.funder_pct_moved !== null ? Number(x.funder_pct_moved) : null,
+        funderNonceNow: x.funder_nonce_now !== null ? Number(x.funder_nonce_now) : null,
+        funderIsContract: x.funder_is_contract,
+        funderLaunchCount: x.funder_launch_count !== null && x.funder_launch_count !== undefined ? Number(x.funder_launch_count) : null,
+        funderLaunchCountAt: x.funder_launch_count_at !== null && x.funder_launch_count_at !== undefined ? Number(x.funder_launch_count_at) : null,
+        status: x.status as FirstFunderStatus,
+        readAt: Number(x.read_at),
+      }));
+    },
+    async putOperatorLinks(links) {
+      if (!links.length) return;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const l of links) {
+          await client.query(
+            `INSERT INTO operator_links
+              (link_key, from_wallet, to_wallet, rule, tx_hash, block, block_ts, value_hype, pct_moved, second_signal, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             ON CONFLICT (link_key) DO UPDATE SET
+               rule = CASE WHEN operator_links.rule = 'money_chain' THEN 'money_chain' ELSE EXCLUDED.rule END,
+               second_signal = COALESCE(EXCLUDED.second_signal, operator_links.second_signal)`,
+            [
+              l.linkKey, l.fromWallet.toLowerCase(), l.toWallet.toLowerCase(), l.rule, l.txHash.toLowerCase(),
+              Math.trunc(l.block), l.blockTs !== null ? Math.trunc(l.blockTs) : null, l.valueHype, l.pctMoved,
+              l.secondSignal ?? null, Math.floor(l.createdAt),
+            ],
+          );
+        }
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw e;
+      } finally {
+        client.release();
+      }
+    },
+    async listOperatorLinks() {
+      type LRow = {
+        link_key: string; from_wallet: string; to_wallet: string; rule: string; tx_hash: string;
+        block: string | number; block_ts: string | number | null; value_hype: number | null;
+        pct_moved: number | null; second_signal: string | null; created_at: string | number;
+      };
+      const r = await pool.query<LRow>('SELECT * FROM operator_links ORDER BY block ASC, link_key ASC');
+      return r.rows.map((x) => ({
+        linkKey: x.link_key,
+        fromWallet: x.from_wallet,
+        toWallet: x.to_wallet,
+        rule: x.rule as OperatorLinkRule,
+        txHash: x.tx_hash,
+        block: Number(x.block),
+        blockTs: x.block_ts !== null ? Number(x.block_ts) : null,
+        valueHype: x.value_hype !== null ? Number(x.value_hype) : null,
+        pctMoved: x.pct_moved !== null ? Number(x.pct_moved) : null,
+        secondSignal: x.second_signal,
+        createdAt: Number(x.created_at),
+      }));
+    },
+    async saveOperatorGroups(groups, aliases) {
+      const client = await pool.connect();
+      const nowSec = Math.floor(Date.now() / 1000);
+      try {
+        await client.query('BEGIN');
+        await client.query('DELETE FROM operator_groups');
+        for (const g of groups) {
+          await client.query(
+            'INSERT INTO operator_groups (operator_id, anchor_wallet, data_json, updated_at) VALUES ($1, $2, $3, $4)',
+            [g.id, g.anchorWallet.toLowerCase(), JSON.stringify(g), Math.floor(g.updatedAt)],
+          );
+        }
+        for (const [aliasId, canonicalId] of aliases) {
+          await client.query(
+            `INSERT INTO operator_id_aliases (alias_id, canonical_id, merged_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (alias_id) DO UPDATE SET canonical_id = EXCLUDED.canonical_id, merged_at = EXCLUDED.merged_at`,
+            [aliasId, canonicalId, nowSec],
+          );
+        }
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw e;
+      } finally {
+        client.release();
+      }
+    },
+    async getOperatorGroup(idOrAlias) {
+      const norm = normalizeOperatorId(idOrAlias);
+      const r1 = await pool.query<{ data_json: string }>('SELECT data_json FROM operator_groups WHERE operator_id = $1 LIMIT 1', [norm]);
+      if (r1.rows[0]) {
+        try { return JSON.parse(r1.rows[0].data_json) as OperatorGroup; } catch { return null; }
+      }
+      const rA = await pool.query<{ canonical_id: string }>('SELECT canonical_id FROM operator_id_aliases WHERE alias_id = $1 LIMIT 1', [norm]);
+      if (!rA.rows[0]) return null;
+      const r2 = await pool.query<{ data_json: string }>('SELECT data_json FROM operator_groups WHERE operator_id = $1 LIMIT 1', [rA.rows[0].canonical_id]);
+      if (!r2.rows[0]) return null;
+      try { return JSON.parse(r2.rows[0].data_json) as OperatorGroup; } catch { return null; }
+    },
+    async listOperatorGroups() {
+      const r = await pool.query<{ data_json: string }>('SELECT data_json FROM operator_groups ORDER BY updated_at DESC');
+      const out: OperatorGroup[] = [];
+      for (const row of r.rows) {
+        try { out.push(JSON.parse(row.data_json) as OperatorGroup); } catch { /* ignore */ }
+      }
+      return out;
+    },
+    async listOperatorAliases() {
+      const r = await pool.query<{ alias_id: string; canonical_id: string }>('SELECT alias_id, canonical_id FROM operator_id_aliases');
+      return new Map(r.rows.map((x) => [x.alias_id, x.canonical_id]));
+    },
+    async listCreatorLaunchesForOperators(creators) {
+      type RRow = {
+        token: string; symbol: string; launchpad: Launchpad; creator: string;
+        created_block: string | number; created_at: string | number;
+        score: number | null; band: Band | null; liquidity_usd: number | null; quote_liquidity_usd: number | null;
+        has_died: boolean; has_emptied: boolean;
+      };
+      const baseSql = `
+        SELECT r.token, r.symbol, r.launchpad, r.creator, r.created_block, r.created_at,
+               r.score, r.band, r.liquidity_usd, r.quote_liquidity_usd,
+               EXISTS (SELECT 1 FROM token_events e WHERE e.token = r.token AND e.type = 'died') AS has_died,
+               EXISTS (SELECT 1 FROM token_events e WHERE e.token = r.token AND e.type = 'liquidity_drop' AND COALESCE((e.data_json::jsonb->>'dropPct')::double precision, 0) >= 95) AS has_emptied
+        FROM radar_launches r
+        WHERE r.creator <> ''`;
+      const res = creators && creators.length
+        ? await pool.query<RRow>(`${baseSql} AND r.creator = ANY($1) ORDER BY r.created_block DESC`, [creators.map((c) => c.toLowerCase())])
+        : await pool.query<RRow>(`${baseSql} ORDER BY r.created_block DESC LIMIT 25000`);
+      return res.rows.map((x) => ({
+        token: x.token,
+        symbol: x.symbol,
+        launchpad: x.launchpad,
+        creator: x.creator,
+        block: Number(x.created_block),
+        timestamp: Number(x.created_at),
+        score: x.score !== null && x.score !== undefined ? Number(x.score) : null,
+        band: x.band ?? null,
+        liquidityUsd: x.liquidity_usd !== null && x.liquidity_usd !== undefined ? Number(x.liquidity_usd) : null,
+        quoteLiquidityUsd: x.quote_liquidity_usd !== null && x.quote_liquidity_usd !== undefined ? Number(x.quote_liquidity_usd) : null,
+        hasDiedEvent: Boolean(x.has_died),
+        hasEmptiedEvent: Boolean(x.has_emptied),
+      }));
     },
 
     async prune(nowMs) {

@@ -1,7 +1,8 @@
-import type { FirstBuyersResponse, FirstScoreRecord, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
+import type { FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, OperatorGroup, OperatorLink, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
 import { evaluateRadarFilter, extractReportRadarMetrics, type RadarCursor, type RadarLaunchItem } from '../../src/live/radarFilter';
+import { normalizeOperatorId, type CreatorLaunchInfo } from '../../src/scan/operators';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from '../../src/scan/score';
 import {
@@ -42,6 +43,10 @@ export function createMemoryStore(): AppStore {
   const watchGaps: WatchGap[] = [];
   const firstBuyers = new Map<string, { data: FirstBuyersResponse; updatedAt: number }>();
   const radarLaunches = new Map<string, RadarLaunchItem>();
+  const firstFunders = new Map<string, FirstFunderRecord>();
+  const operatorLinks = new Map<string, OperatorLink>();
+  const operatorGroups = new Map<string, OperatorGroup>();
+  const operatorAliases = new Map<string, string>();
 
   const trimSnapshots = (nowMs: number, keepVersion?: number) => {
     const cutoff = nowMs - REPORT_SNAPSHOT_TTL_MS;
@@ -551,6 +556,94 @@ export function createMemoryStore(): AppStore {
         missingDataCount,
         total24h: all24h.length,
       };
+    },
+
+    // Stage 3 D1: Operators
+    async getFirstFunder(wallet) {
+      const hit = firstFunders.get(wallet.toLowerCase());
+      return hit ? { ...hit } : null;
+    },
+    async putFirstFunder(rec) {
+      firstFunders.set(rec.wallet.toLowerCase(), {
+        ...rec,
+        wallet: rec.wallet.toLowerCase(),
+        funder: rec.funder ? rec.funder.toLowerCase() : null,
+        txHash: rec.txHash ? rec.txHash.toLowerCase() : null,
+      });
+    },
+    async listFirstFunders(wallets) {
+      if (!wallets) return [...firstFunders.values()].map((x) => ({ ...x }));
+      const out: FirstFunderRecord[] = [];
+      for (const w of wallets) {
+        const hit = firstFunders.get(w.toLowerCase());
+        if (hit) out.push({ ...hit });
+      }
+      return out;
+    },
+    async putOperatorLinks(links) {
+      for (const l of links) operatorLinks.set(l.linkKey, { ...l });
+    },
+    async listOperatorLinks() {
+      return [...operatorLinks.values()].map((x) => ({ ...x }));
+    },
+    async saveOperatorGroups(groups, aliases) {
+      operatorGroups.clear();
+      for (const g of groups) {
+        operatorGroups.set(g.id, {
+          ...g,
+          aliases: [...g.aliases],
+          wallets: [...g.wallets],
+          links: g.links.map((l) => ({ ...l })),
+          tokens: g.tokens.map((t) => ({ ...t })),
+        });
+      }
+      for (const [k, v] of aliases) operatorAliases.set(k, v);
+    },
+    async getOperatorGroup(idOrAlias) {
+      const norm = normalizeOperatorId(idOrAlias);
+      const direct = operatorGroups.get(norm);
+      if (direct) return direct;
+      const canonical = operatorAliases.get(norm);
+      return canonical ? (operatorGroups.get(canonical) ?? null) : null;
+    },
+    async listOperatorGroups() {
+      return [...operatorGroups.values()];
+    },
+    async listOperatorAliases() {
+      return new Map(operatorAliases);
+    },
+    async listCreatorLaunchesForOperators(creators) {
+      const filter = creators ? new Set(creators.map((c) => c.toLowerCase())) : null;
+      const diedSet = new Set<string>();
+      const emptiedSet = new Set<string>();
+      for (const ev of tokenEvents.values()) {
+        if (ev.type === 'died') diedSet.add(ev.token.toLowerCase());
+        if (ev.type === 'liquidity_drop') {
+          const drop = Number((ev.data as { dropPct?: unknown })?.dropPct ?? 0);
+          if (drop >= 95) emptiedSet.add(ev.token.toLowerCase());
+        }
+      }
+      const out: CreatorLaunchInfo[] = [];
+      for (const r of radarLaunches.values()) {
+        if (!r.creator) continue;
+        if (filter && !filter.has(r.creator.toLowerCase())) continue;
+        const tok = r.token.toLowerCase();
+        out.push({
+          token: tok,
+          symbol: r.symbol,
+          launchpad: r.launchpad,
+          creator: r.creator.toLowerCase(),
+          block: r.block,
+          timestamp: r.timestamp,
+          score: r.score,
+          band: r.band,
+          liquidityUsd: r.liquidityUsd,
+          quoteLiquidityUsd: r.quoteLiquidityUsd,
+          hasDiedEvent: diedSet.has(tok),
+          hasEmptiedEvent: emptiedSet.has(tok),
+        });
+      }
+      return out;
     },
 
     async prune(nowMs) {

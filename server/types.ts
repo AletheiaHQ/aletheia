@@ -1,5 +1,6 @@
-import type { Band, FirstBuyersResponse, FirstScoreRecord, Launch, Launchpad, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launch, Launchpad, OperatorGroup, OperatorLink, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
 import type { RadarCursor, RadarFilters, RadarLaunchItem } from '../src/live/radarFilter';
+import type { CreatorLaunchInfo } from '../src/scan/operators';
 
 export const REPORT_SNAPSHOT_MAX_ROWS = 5_000;
 export const REPORT_SNAPSHOT_TTL_MS = 30 * 86_400 * 1000;
@@ -198,6 +199,18 @@ export interface AppStore {
     missingDataCount: number;
     total24h: number;
   }>;
+
+  // Stage 3 D1: Operators (wallet first funders, tx-proven links, neutral groups + merge aliases)
+  getFirstFunder?(wallet: string): Promise<FirstFunderRecord | null>;
+  putFirstFunder?(rec: FirstFunderRecord): Promise<void>;
+  listFirstFunders?(wallets?: string[]): Promise<FirstFunderRecord[]>;
+  putOperatorLinks?(links: OperatorLink[]): Promise<void>;
+  listOperatorLinks?(): Promise<OperatorLink[]>;
+  saveOperatorGroups?(groups: OperatorGroup[], aliases: Map<string, string>): Promise<void>;
+  getOperatorGroup?(idOrAlias: string): Promise<OperatorGroup | null>;
+  listOperatorGroups?(): Promise<OperatorGroup[]>;
+  listOperatorAliases?(): Promise<Map<string, string>>;
+  listCreatorLaunchesForOperators?(creators?: string[]): Promise<CreatorLaunchInfo[]>;
 
   // Maintenance
   prune(nowMs: number): Promise<void>;

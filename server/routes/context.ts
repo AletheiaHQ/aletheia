@@ -1,4 +1,4 @@
-import type { FirstBuyersResponse, ScanReport, Tier, TokenInfo } from '../../src/lib/types';
+import type { CreatorOperatorResponse, FirstBuyersResponse, OperatorGroup, ScanReport, Tier, TokenInfo } from '../../src/lib/types';
 import type { RadarBackfillStatus } from '../../src/live/radarFilter';
 import type { SingleSellQuoteResult } from '../../src/chain/quote';
 import { isAddress, normalise } from '../../src/lib/address';
@@ -32,6 +32,8 @@ export interface RouteCtx {
   watch24Status?: () => Watch24Status | null;
   watch24StoppedToken?: (address: string) => { reason: string; field: string | null; code: string; stoppedAt: number } | null;
   radarBackfillStatus?: () => RadarBackfillStatus | null;
+  getCreatorOperator?: (wallet: string, hintBlock?: number | null) => Promise<CreatorOperatorResponse>;
+  getOperatorById?: (idOrAlias: string) => Promise<OperatorGroup | null>;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   htmlTemplate: () => string;

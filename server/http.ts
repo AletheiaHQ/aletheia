@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { FirstBuyersResponse, ScanReport, Tier, TokenEvent, TokenInfo } from '../src/lib/types';
+import type { CreatorOperatorResponse, FirstBuyersResponse, OperatorGroup, ScanReport, Tier, TokenEvent, TokenInfo } from '../src/lib/types';
 import type { RadarBackfillStatus } from '../src/live/radarFilter';
 import type { SingleSellQuoteResult } from '../src/chain/quote';
 import type { AiClient } from './ai';
@@ -62,6 +62,8 @@ export interface UnifiedServerDeps {
   watch24Status?: () => Watch24Status | null;
   watch24StoppedToken?: (address: string) => { reason: string; field: string | null; code: string; stoppedAt: number } | null;
   radarBackfillStatus?: () => RadarBackfillStatus | null;
+  getCreatorOperator?: (wallet: string, hintBlock?: number | null) => Promise<CreatorOperatorResponse>;
+  getOperatorById?: (idOrAlias: string) => Promise<OperatorGroup | null>;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   now?: () => number;
@@ -328,6 +330,8 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         watch24Status: deps.watch24Status,
         watch24StoppedToken: deps.watch24StoppedToken,
         radarBackfillStatus: deps.radarBackfillStatus,
+        getCreatorOperator: deps.getCreatorOperator,
+        getOperatorById: deps.getOperatorById,
         queueInfo: deps.queueInfo,
         tierOf: deps.tierOf,
         htmlTemplate,

@@ -186,4 +186,55 @@ CREATE TABLE IF NOT EXISTS radar_launches (
 );
 CREATE INDEX IF NOT EXISTS radar_launches_order ON radar_launches(created_block DESC, token DESC);
 CREATE INDEX IF NOT EXISTS radar_launches_created_at ON radar_launches(created_at DESC);
+CREATE INDEX IF NOT EXISTS radar_launches_creator ON radar_launches(creator);
+
+CREATE TABLE IF NOT EXISTS wallet_first_funders (
+  wallet TEXT PRIMARY KEY,
+  funder TEXT,
+  tx_hash TEXT,
+  block BIGINT,
+  block_ts BIGINT,
+  value_wei TEXT,
+  value_hype DOUBLE PRECISION,
+  funder_bal_before_wei TEXT,
+  funder_pct_moved DOUBLE PRECISION,
+  funder_nonce_now INTEGER,
+  funder_is_contract BOOLEAN,
+  funder_launch_count INTEGER,
+  funder_launch_count_at BIGINT,
+  status TEXT NOT NULL,
+  read_at BIGINT NOT NULL
+);
+ALTER TABLE wallet_first_funders ADD COLUMN IF NOT EXISTS funder_launch_count INTEGER;
+ALTER TABLE wallet_first_funders ADD COLUMN IF NOT EXISTS funder_launch_count_at BIGINT;
+CREATE INDEX IF NOT EXISTS wallet_first_funders_funder ON wallet_first_funders(funder) WHERE funder IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS operator_links (
+  link_key TEXT PRIMARY KEY,
+  from_wallet TEXT NOT NULL,
+  to_wallet TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  tx_hash TEXT NOT NULL,
+  block BIGINT NOT NULL,
+  block_ts BIGINT,
+  value_hype DOUBLE PRECISION,
+  pct_moved DOUBLE PRECISION,
+  second_signal TEXT,
+  created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS operator_links_from ON operator_links(from_wallet);
+CREATE INDEX IF NOT EXISTS operator_links_to ON operator_links(to_wallet);
+
+CREATE TABLE IF NOT EXISTS operator_groups (
+  operator_id TEXT PRIMARY KEY,
+  anchor_wallet TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operator_id_aliases (
+  alias_id TEXT PRIMARY KEY,
+  canonical_id TEXT NOT NULL,
+  merged_at BIGINT NOT NULL
+);
 `;
