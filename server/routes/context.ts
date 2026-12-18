@@ -1,4 +1,5 @@
 import type { FirstBuyersResponse, ScanReport, Tier, TokenInfo } from '../../src/lib/types';
+import type { RadarBackfillStatus } from '../../src/live/radarFilter';
 import type { SingleSellQuoteResult } from '../../src/chain/quote';
 import { isAddress, normalise } from '../../src/lib/address';
 import type { AiClient } from '../ai';
@@ -30,6 +31,7 @@ export interface RouteCtx {
   rpcLatencyMs?: () => number | null;
   watch24Status?: () => Watch24Status | null;
   watch24StoppedToken?: (address: string) => { reason: string; field: string | null; code: string; stoppedAt: number } | null;
+  radarBackfillStatus?: () => RadarBackfillStatus | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   htmlTemplate: () => string;

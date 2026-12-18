@@ -13,18 +13,35 @@ async function headInfo(): Promise<{ head: number; ts: number }> {
   return { head, ts: parseInt(b.timestamp, 16) };
 }
 
-async function launcherEvents(lp: 'montra' | 'eleos', from: number, to: number): Promise<Omit<Launch, 'timestamp'>[]> {
+interface RawLaunch extends Omit<Launch, 'timestamp'> {
+  rawTs?: number | null;
+}
+
+function parseLogTs(l: Pick<RpcLog, 'blockTimestamp'>): number | null {
+  if (!l.blockTimestamp) return null;
+  const n = parseInt(l.blockTimestamp, 16);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+}
+
+async function launcherEvents(lp: 'montra' | 'eleos', from: number, to: number): Promise<RawLaunch[]> {
   const L = LAUNCHPADS[lp];
   const { logs } = await getLogs({ address: L.launcher, topics: [L.launchTopic], fromBlock: from, toBlock: to });
   const ti = L.tokenIn && 'topic' in L.tokenIn ? L.tokenIn.topic : 1, ci = 'topic' in L.creatorIn ? L.creatorIn.topic : 2;
-  return logs.map((l) => ({ token: fromWord(l.topics[ti]), creator: fromWord(l.topics[ci]), launchpad: lp, block: parseInt(l.blockNumber, 16) }));
+  return logs.map((l) => ({
+    token: fromWord(l.topics[ti]),
+    creator: fromWord(l.topics[ci]),
+    launchpad: lp,
+    block: parseInt(l.blockNumber, 16),
+    rawTs: parseLogTs(l),
+  }));
 }
 
-async function ascendLaunches(from: number, to: number, strict = false): Promise<Omit<Launch, 'timestamp'>[]> {
+async function ascendLaunches(from: number, to: number, strict = false): Promise<RawLaunch[]> {
   const L = LAUNCHPADS.ascend;
   const { logs } = await getLogs({ address: L.poolManager, topics: [INITIALIZE_TOPIC], fromBlock: from, toBlock: to });
-  const mine = logs.filter((l) => launchpadOfInit(l) === 'ascend').slice(-ASCEND_MAX).reverse();
-  const out: Omit<Launch, 'timestamp'>[] = [];
+  const matched = logs.filter((l) => launchpadOfInit(l) === 'ascend');
+  const mine = (strict ? matched : matched.slice(-ASCEND_MAX)).reverse();
+  const out: RawLaunch[] = [];
   for (const l of mine) {
     let rc: { from?: string; logs?: RpcLog[] } | null = null;
     try {
@@ -35,7 +52,15 @@ async function ascendLaunches(from: number, to: number, strict = false): Promise
     }
     const mint = rc?.logs?.find((x) => x.topics[0] === TRANSFER_TOPIC && x.topics[1] === ZERO_TOPIC && x.topics.length === 3);
     const token = mint ? mint.address.toLowerCase() : null;
-    if (token) out.push({ token, creator: (rc?.from ?? '').toLowerCase(), launchpad: 'ascend', block: parseInt(l.blockNumber, 16) });
+    if (token) {
+      out.push({
+        token,
+        creator: (rc?.from ?? '').toLowerCase(),
+        launchpad: 'ascend',
+        block: parseInt(l.blockNumber, 16),
+        rawTs: parseLogTs(l),
+      });
+    }
   }
   return out;
 }
@@ -49,26 +74,37 @@ export async function recentLaunches(sinceBlocks = 600): Promise<Launch[]> {
 export { headInfo };
 
 /**
- * Launches between two blocks (inclusive), newest first; timestamps interpolated from real block timestamps
- * at both ends of the range (never relying on a fixed block time constant — 4.1).
+ * Launches between two blocks (inclusive), newest first; prefers exact on-chain log blockTimestamp
+ * when present, otherwise interpolates from real block timestamps at both ends of the range (4.1).
  * strict: a launchpad that fails makes the whole call fail, so the engine retries the same range instead of losing it.
  */
 export async function launchesInRange(from: number, to: number, head: number, headTs: number, opts: { strict?: boolean } = {}): Promise<Launch[]> {
   const soft = <T,>(p: Promise<T[]>) => (opts.strict ? p : p.catch(() => [] as T[]));
-  const fromTsP = to > from + 10 ? blockTimestamp(from).catch(() => null) : Promise.resolve(null);
-  const [parts, fromTs] = await Promise.all([
-    Promise.all([soft(launcherEvents('montra', from, to)), soft(launcherEvents('eleos', from, to)), soft(ascendLaunches(from, to, !!opts.strict))]),
-    fromTsP,
+  const parts = await Promise.all([
+    soft(launcherEvents('montra', from, to)),
+    soft(launcherEvents('eleos', from, to)),
+    soft(ascendLaunches(from, to, !!opts.strict)),
   ]);
-  const toTsP = fromTs !== null && to < head - 50 ? blockTimestamp(to).catch(() => headTs) : Promise.resolve(headTs);
-  const toTs = await toTsP;
+  const flat = parts.flat();
+  const needsInterp = flat.some((l) => l.rawTs === null || l.rawTs === undefined);
+  let fromTs: number | null = null;
+  let toTs = headTs;
   const endBlock = to < head - 50 ? to : head;
-  return parts.flat()
-    .map((l) => ({
+  if (needsInterp && to > from + 10) {
+    fromTs = await blockTimestamp(from).catch(() => null);
+    if (fromTs !== null && to < head - 50) {
+      toTs = await blockTimestamp(to).catch(() => headTs);
+    }
+  }
+  return flat
+    .map(({ rawTs, ...l }) => ({
       ...l,
-      timestamp: fromTs !== null && toTs > fromTs
-        ? Math.floor(interpolateBlockTs(l.block, from, fromTs, endBlock, toTs))
-        : Math.floor(headTs - (head - l.block) * BLOCK_TIME_S),
+      timestamp:
+        rawTs !== null && rawTs !== undefined
+          ? rawTs
+          : fromTs !== null && toTs > fromTs
+            ? Math.floor(interpolateBlockTs(l.block, from, fromTs, endBlock, toTs))
+            : Math.floor(headTs - (head - l.block) * BLOCK_TIME_S),
     }))
     .sort((a, b) => b.block - a.block);
 }

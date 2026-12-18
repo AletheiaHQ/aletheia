@@ -11,7 +11,7 @@ export class RpcError extends Error {
 }
 
 export type RpcPriority = 'watcher' | 'user' | 'auto' | 'watch24';
-export interface RpcPriorityRef { priority: RpcPriority }
+export interface RpcPriorityRef { priority: RpcPriority; paced?: boolean }
 
 /**
  * Settings. The browser uses the public RPC with at most 4 requests in flight (it answers HTTP 429 when hit too hard).
@@ -26,7 +26,9 @@ export const rpcConfig: {
   retries: number;
   slotWaitMs: number;
   autoPromoteMs: number;
-} = { url: RPC_URL, callUrl: null, maxInFlight: 4, retryBaseMs: 400, retries: 5, slotWaitMs: 15_000, autoPromoteMs: 5_000 };
+  minCallGapMs: number;
+  logsGapMs: number;
+} = { url: RPC_URL, callUrl: null, maxInFlight: 4, retryBaseMs: 400, retries: 5, slotWaitMs: 15_000, autoPromoteMs: 5_000, minCallGapMs: 0, logsGapMs: 0 };
 
 let inFlight = 0;
 let priorityGetter: (() => RpcPriorityRef | undefined) | null = null;
@@ -43,10 +45,19 @@ interface Waiter {
 const queue: Waiter[] = [];
 const recentLatencies: number[] = [];
 let totalRpcCalls = 0;
+let totalRpc429s = 0;
+let cooldownUntil = 0;
+let bgCooldownUntil = 0;
+let nextCallAt = 0;
+let nextLogsAt = 0;
 const callsByPriority: Record<RpcPriority, number> = { watcher: 0, user: 0, auto: 0, watch24: 0 };
 
 export function rpcCallCount(): number {
   return totalRpcCalls;
+}
+
+export function rpc429Count(): number {
+  return totalRpc429s;
 }
 
 export function rpcCallCountsByPriority(): Record<RpcPriority, number> {
@@ -138,25 +149,73 @@ const retryable = (e: unknown) => e instanceof RpcError && (e.code === 'network'
 export async function rpc<T>(method: string, params: unknown[], opts: { timeoutMs?: number; signal?: AbortSignal; retries?: number; slotWaitMs?: number } = {}): Promise<T> {
   const retries = opts.retries ?? rpcConfig.retries;
   for (let attempt = 0; ; attempt++) {
-    const release = await slot(opts.slotWaitMs ?? rpcConfig.slotWaitMs, opts.signal);
     // first try on the keyed endpoint (if any, and not for logs); every retry goes to the public one
     const keyed = attempt === 0 && !!rpcConfig.callUrl && method !== 'eth_getLogs';
-    const t0 = Date.now();
-    totalRpcCalls++;
-    const prio: RpcPriority = priorityGetter?.()?.priority ?? 'user';
-    callsByPriority[prio]++;
+    const prioRef = priorityGetter?.();
+    const prio: RpcPriority = prioRef?.priority ?? 'user';
+    // C3.8.1: Never pace visitor scans (`user`), `watcher`, or routine/urgent live auto scans.
+    // Pace ONLY `watch24` (backfill + watch24) and sweeper-started auto scans (`paced: true`), BEFORE acquiring an RPC slot so paced callers never hold slots while sleeping.
+    const paced = prio === 'watch24' || Boolean(prioRef?.paced);
+    if (!keyed) {
+      if (paced && (rpcConfig.minCallGapMs > 0 || (method === 'eth_getLogs' && rpcConfig.logsGapMs > 0) || bgCooldownUntil > Date.now())) {
+        const nowMs = Date.now();
+        let sendAt = Math.max(nowMs, cooldownUntil, bgCooldownUntil);
+        if (rpcConfig.minCallGapMs > 0) {
+          sendAt = Math.max(sendAt, nextCallAt);
+          nextCallAt = sendAt + rpcConfig.minCallGapMs;
+        }
+        if (method === 'eth_getLogs' && rpcConfig.logsGapMs > 0) {
+          sendAt = Math.max(sendAt, nextLogsAt);
+          nextLogsAt = sendAt + rpcConfig.logsGapMs;
+          if (rpcConfig.minCallGapMs > 0 && nextCallAt < sendAt + rpcConfig.minCallGapMs) {
+            nextCallAt = sendAt + rpcConfig.minCallGapMs;
+          }
+        }
+        const waitMs = sendAt - nowMs;
+        if (waitMs > 0) {
+          if (opts.signal?.aborted) throw new RpcError(`${method} timed out`, 'timeout');
+          await sleep(waitMs);
+          if (opts.signal?.aborted) throw new RpcError(`${method} timed out`, 'timeout');
+        }
+      } else if (cooldownUntil > Date.now()) {
+        // Real HTTP 429 Retry-After cooldown backs everybody off cleanly (with small jitter so callers don't stampede)
+        if (opts.signal?.aborted) throw new RpcError(`${method} timed out`, 'timeout');
+        const rem = cooldownUntil - Date.now();
+        if (rem > 0) await sleep(rem);
+        if (opts.signal?.aborted) throw new RpcError(`${method} timed out`, 'timeout');
+      }
+    }
+    const release = await slot(opts.slotWaitMs ?? rpcConfig.slotWaitMs, opts.signal);
+    let was429 = false;
     try {
+      // Brief shared 429 backoff with small stagger so queued callers don't stampede into a 429 window
+      if (!keyed && cooldownUntil > Date.now()) {
+        if (opts.signal?.aborted) throw new RpcError(`${method} timed out`, 'timeout');
+        const rem = cooldownUntil - Date.now();
+        if (rem > 0) await sleep(rem + (rpcConfig.retryBaseMs < 50 ? 0 : Math.floor(Math.random() * 120)));
+        if (opts.signal?.aborted) throw new RpcError(`${method} timed out`, 'timeout');
+      }
+      const t0 = Date.now();
+      totalRpcCalls++;
+      const curPrio: RpcPriority = priorityGetter?.()?.priority ?? prio;
+      callsByPriority[curPrio]++;
       const out = await rpcOnce<T>(keyed ? rpcConfig.callUrl! : rpcConfig.url, method, params, opts);
       recordLatency(Date.now() - t0);
       return out;
     } catch (e) {
+      was429 = e instanceof RpcError && e.code === 'http' && /HTTP 429/.test(e.message);
       // a keyed endpoint failing for any reason but a real revert: try the public one straight away
       if (keyed && !(e instanceof RpcError && /revert/i.test(e.message)) && !opts.signal?.aborted) continue;
       if (attempt >= retries || !retryable(e) || opts.signal?.aborted) throw e;
     } finally {
       release();
     }
-    await sleep(Math.min(6000, rpcConfig.retryBaseMs * 2 ** attempt) + Math.random() * rpcConfig.retryBaseMs * .6);
+    // Avoid double-sleeping when Retry-After cooldownUntil already covers the backoff window
+    if (was429 && cooldownUntil > Date.now()) {
+      await sleep(Math.max(0, cooldownUntil - Date.now()) + Math.random() * Math.min(200, rpcConfig.retryBaseMs));
+    } else {
+      await sleep(Math.min(6000, rpcConfig.retryBaseMs * 2 ** attempt) + Math.random() * rpcConfig.retryBaseMs * .6);
+    }
   }
 }
 
@@ -191,7 +250,20 @@ async function rpcOnce<T>(url: string, method: string, params: unknown[], opts: 
       if (ctrl.signal.aborted) throw new RpcError(`${method} timed out`, 'timeout');
       throw new RpcError(`${method} failed: ${(e as Error).message}`, 'network');
     }
-    if (!res.ok) throw new RpcError(`${method} HTTP ${res.status}`, 'http');
+    if (!res.ok) {
+      if (res.status === 429) {
+        totalRpc429s++;
+        const raRaw = res.headers.get('retry-after');
+        const raSec = raRaw ? Number(raRaw) : NaN;
+        const raMs = Number.isFinite(raSec) && raSec > 0 ? Math.ceil(raSec * 1000) : 1_000;
+        const sharedMs = rpcConfig.retryBaseMs < 50 ? rpcConfig.retryBaseMs : Math.min(350, raMs);
+        const bgMs = rpcConfig.retryBaseMs < 50 ? rpcConfig.retryBaseMs : Math.min(5_000, Math.max(2_500, raMs * 2));
+        const nowMs = Date.now();
+        cooldownUntil = Math.max(cooldownUntil, nowMs + sharedMs);
+        bgCooldownUntil = Math.max(bgCooldownUntil, nowMs + bgMs);
+      }
+      throw new RpcError(`${method} HTTP ${res.status}`, 'http');
+    }
     let body: { result?: T; error?: { code: number; message: string; data?: unknown } };
     try {
       body = (await res.json()) as { result?: T; error?: { code: number; message: string; data?: unknown } };

@@ -16,6 +16,7 @@ import {
   matchesRadarFilter,
   parseRadarFilters,
   serializeRadarFilters,
+  type RadarBackfillStatus,
   type RadarFilters,
   type RadarLaunchItem,
 } from '../live/radarFilter';
@@ -82,6 +83,7 @@ export function LiveRadar() {
   const [hiddenFarmsCount, setHiddenFarmsCount] = useState<number>(0);
   const [missingDataCount, setMissingDataCount] = useState<number>(0);
   const [serverIgnored, setServerIgnored] = useState<string[]>([]);
+  const [backfill, setBackfill] = useState<RadarBackfillStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -164,6 +166,7 @@ export function LiveRadar() {
       setHiddenFarmsCount(res.hiddenFarmsCount ?? 0);
       setMissingDataCount(res.missingDataCount ?? 0);
       setServerIgnored(res.ignoredFilters ?? []);
+      setBackfill(res.backfill ?? null);
       setUpdatedAt(Date.now());
       for (const l of res.launches) knownByTokenRef.current.set(l.token.toLowerCase(), l);
     },
@@ -185,19 +188,21 @@ export function LiveRadar() {
   }, [filterKey, fetchFirstPage]);
 
   // Periodic background health & count refresh (never shifts rows while reader holds pointer/focus/scroll)
+  const backfillActive = Boolean(backfill?.active);
   useEffect(() => {
     const tickId = window.setInterval(() => {
       if (!document.hidden) setNowMs(Date.now());
     }, 5_000);
+    const pollMs = backfillActive ? 4_000 : 30_000;
     const pollId = window.setInterval(() => {
       if (document.hidden || isReaderHolding()) return;
       void fetchFirstPage();
-    }, 30_000);
+    }, pollMs);
     return () => {
       window.clearInterval(tickId);
       window.clearInterval(pollId);
     };
-  }, [fetchFirstPage, isReaderHolding]);
+  }, [fetchFirstPage, isReaderHolding, backfillActive]);
 
   // Live WS subscription using the EXACT SAME `matchesRadarFilter` function as the server!
   useEffect(() => {
@@ -539,6 +544,14 @@ export function LiveRadar() {
               />
             </label>
           </div>
+
+          {backfill?.active && (
+            <p className="rad-backfill" role="status" aria-live="polite">
+              {backfill.total > 0
+                ? `Loading the last 24 h… ${backfill.done} of ${backfill.total}`
+                : 'Loading the last 24 h…'}
+            </p>
+          )}
 
           {ignoredList.length > 0 && (
             <p className="tl-warn rad-notice" role="status">

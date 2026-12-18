@@ -213,6 +213,7 @@ export interface CreatorFarmTracker {
   count24h(creator: string, nowSec?: number): number;
   isFarm(creator: string, nowSec?: number): boolean;
   record(creator: string, tsSec: number, nowSec?: number): number;
+  mergeHourCounts?(rows: CreatorHourRow[]): void;
 }
 
 /** R3: Rolling 24h creator farm tracker that hydrates hourly rows and drops each pre-restart hour as it leaves the 24h window. */
@@ -270,6 +271,15 @@ export function createCreatorFarmTracker(
       if (live.size > 50_000) live.clear();
       if (kept.length) live.set(c, kept);
       return hydratedCount(c, nowSec) + kept.length;
+    },
+    mergeHourCounts(rows: CreatorHourRow[]) {
+      for (const row of rows) {
+        if (row.n <= 0) continue;
+        const c = row.creator.toLowerCase();
+        let m = hydrated.get(c);
+        if (!m) { m = new Map(); hydrated.set(c, m); }
+        m.set(row.hour, Math.max(m.get(row.hour) ?? 0, row.n));
+      }
     },
   };
 }

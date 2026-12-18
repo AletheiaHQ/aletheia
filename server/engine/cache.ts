@@ -86,13 +86,13 @@ interface QueuedJob {
   key: string;
   lane: 'user' | 'auto';
   urgent: boolean;
-  prioBox: { priority: 'user' | 'auto' };
+  prioBox: { priority: 'user' | 'auto'; paced?: boolean };
   start: () => void;
   evict: () => void;
 }
 
 export function createScanQueue(
-  run: (address: string, lane: 'user' | 'auto', prioBox: { priority: 'user' | 'auto' }) => Promise<ScanReport>,
+  run: (address: string, lane: 'user' | 'auto', prioBox: { priority: 'user' | 'auto'; paced?: boolean }) => Promise<ScanReport>,
   {
     concurrency = 3,
     userConcurrency,
@@ -110,7 +110,7 @@ export function createScanQueue(
   } = {},
 ) {
   const lanes: { user: QueuedJob[]; auto: QueuedJob[] } = { user: [], auto: [] };
-  const inflight = new Map<string, { promise: Promise<ScanReport>; job: QueuedJob | null; prioBox: { priority: 'user' | 'auto' } }>();
+  const inflight = new Map<string, { promise: Promise<ScanReport>; job: QueuedJob | null; prioBox: { priority: 'user' | 'auto'; paced?: boolean } }>();
   const splitLanes = userConcurrency !== undefined || autoConcurrency !== undefined;
   const maxRunUser = userConcurrency ?? concurrency;
   const maxRunAuto = autoConcurrency ?? concurrency;
@@ -158,14 +158,16 @@ export function createScanQueue(
   };
 
   return {
-    request(address: string, lane: 'user' | 'auto', opts?: { urgent?: boolean }): Promise<ScanReport> | null {
+    request(address: string, lane: 'user' | 'auto', opts?: { urgent?: boolean; paced?: boolean }): Promise<ScanReport> | null {
       const k = address.toLowerCase();
       const urgent = lane === 'auto' && Boolean(opts?.urgent);
+      const paced = lane === 'auto' && Boolean(opts?.paced) && !urgent;
       const busy = inflight.get(k);
       if (busy) {
-        // H1: Promote both queued and already-running auto jobs to user RPC priority when a visitor asks for the same token
+        // H1 + C3.8.1: Promote both queued and already-running auto jobs to unpaced user RPC priority when a visitor asks for the same token
         if (lane === 'user') {
           busy.prioBox.priority = 'user';
+          busy.prioBox.paced = false;
           if (busy.job && busy.job.lane === 'auto' && lanes.user.length < maxUser) {
             const idx = lanes.auto.indexOf(busy.job);
             if (idx >= 0) {
@@ -175,13 +177,16 @@ export function createScanQueue(
               pump();
             }
           }
-        } else if (urgent && busy.job && busy.job.lane === 'auto' && !busy.job.urgent) {
-          // C3.0b: Promote an already-queued routine auto scan to urgent front of auto lane without duplicating
-          const idx = lanes.auto.indexOf(busy.job);
-          if (idx >= 0) {
-            lanes.auto.splice(idx, 1);
-            busy.job.urgent = true;
-            insertAutoJob(busy.job);
+        } else {
+          if (!paced) busy.prioBox.paced = false;
+          if (urgent && busy.job && busy.job.lane === 'auto' && !busy.job.urgent) {
+            // C3.0b: Promote an already-queued routine auto scan to urgent front of auto lane without duplicating
+            const idx = lanes.auto.indexOf(busy.job);
+            if (idx >= 0) {
+              lanes.auto.splice(idx, 1);
+              busy.job.urgent = true;
+              insertAutoJob(busy.job);
+            }
           }
         }
         return busy.promise;
@@ -196,7 +201,7 @@ export function createScanQueue(
         victim.evict();
       }
 
-      const prioBox: { priority: 'user' | 'auto' } = { priority: lane };
+      const prioBox: { priority: 'user' | 'auto'; paced?: boolean } = paced ? { priority: lane, paced: true } : { priority: lane };
       let job!: QueuedJob;
       const promise = new Promise<ScanReport>((resolve, reject) => {
         job = {

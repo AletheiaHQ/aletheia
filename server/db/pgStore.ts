@@ -162,6 +162,24 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         return null;
       }
     },
+    async getReportSnapshotsByTokens(addresses, scoreVersion) {
+      const out = new Map<string, ScanReport>();
+      const uniq = [...new Set(addresses.map((a) => a.toLowerCase()))];
+      if (!uniq.length) return out;
+      const cutoff = Date.now() - REPORT_SNAPSHOT_TTL_MS;
+      const r = await pool.query<{ address: string; report_json: string }>(
+        'SELECT address, report_json FROM report_snapshots WHERE address = ANY($1) AND score_version = $2 AND updated_at >= $3',
+        [uniq, scoreVersion, cutoff],
+      );
+      for (const row of r.rows) {
+        try {
+          const parsed = JSON.parse(row.report_json) as ScanReport;
+          if (!parsed?.token || !isReportComplete(parsed) || (parsed.scoreVersion ?? null) !== scoreVersion) continue;
+          out.set(row.address.toLowerCase(), parsed);
+        } catch { /* ignore */ }
+      }
+      return out;
+    },
     async ping() {
       try { await pool.query('SELECT 1'); return true; } catch { return false; }
     },
@@ -841,49 +859,59 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
     async upsertRadarLaunches(items) {
       if (!items.length) return;
       const nowSec = Math.floor(Date.now() / 1000);
-      for (const it of items) {
-        const forcedJson = it.forcedHighs && it.forcedHighs.length ? JSON.stringify(it.forcedHighs) : null;
-        await pool.query(
-          `INSERT INTO radar_launches (
-             token, symbol, launchpad, creator, created_block, created_at,
-             creator_launches_24h, launch_farm, scanned, score, band, forced_json,
-             liquidity_usd, quote_liquidity_usd, creator_holding_pct, top10_pct, first_block_buy_pct, updated_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-           ON CONFLICT (token) DO UPDATE SET
-             symbol = CASE WHEN radar_launches.symbol = '' OR radar_launches.symbol LIKE '0x%…%' THEN EXCLUDED.symbol ELSE radar_launches.symbol END,
-             creator_launches_24h = GREATEST(radar_launches.creator_launches_24h, EXCLUDED.creator_launches_24h),
-             launch_farm = radar_launches.launch_farm OR EXCLUDED.launch_farm,
-             scanned = radar_launches.scanned OR EXCLUDED.scanned,
-             score = COALESCE(EXCLUDED.score, radar_launches.score),
-             band = COALESCE(EXCLUDED.band, radar_launches.band),
-             forced_json = COALESCE(EXCLUDED.forced_json, radar_launches.forced_json),
-             liquidity_usd = COALESCE(EXCLUDED.liquidity_usd, radar_launches.liquidity_usd),
-             quote_liquidity_usd = COALESCE(EXCLUDED.quote_liquidity_usd, radar_launches.quote_liquidity_usd),
-             creator_holding_pct = COALESCE(EXCLUDED.creator_holding_pct, radar_launches.creator_holding_pct),
-             top10_pct = COALESCE(EXCLUDED.top10_pct, radar_launches.top10_pct),
-             first_block_buy_pct = COALESCE(EXCLUDED.first_block_buy_pct, radar_launches.first_block_buy_pct),
-             updated_at = EXCLUDED.updated_at`,
-          [
-            it.token.toLowerCase(),
-            cleanText(it.symbol || short(it.token)),
-            it.launchpad,
-            it.creator.toLowerCase(),
-            Math.trunc(it.block),
-            Math.floor(it.timestamp),
-            Math.max(1, Math.trunc(it.creatorLaunches24h ?? 1)),
-            Boolean(it.launchFarm),
-            Boolean(it.scanned),
-            it.score ?? null,
-            it.band ?? null,
-            forcedJson,
-            it.liquidityUsd ?? null,
-            it.quoteLiquidityUsd ?? null,
-            it.creatorHoldingPct ?? null,
-            it.top10Pct ?? null,
-            it.firstBlockBuyPct ?? null,
-            nowSec,
-          ],
-        );
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const it of items) {
+          const forcedJson = it.forcedHighs && it.forcedHighs.length ? JSON.stringify(it.forcedHighs) : null;
+          await client.query(
+            `INSERT INTO radar_launches (
+               token, symbol, launchpad, creator, created_block, created_at,
+               creator_launches_24h, launch_farm, scanned, score, band, forced_json,
+               liquidity_usd, quote_liquidity_usd, creator_holding_pct, top10_pct, first_block_buy_pct, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+             ON CONFLICT (token) DO UPDATE SET
+               symbol = CASE WHEN radar_launches.symbol = '' OR radar_launches.symbol LIKE '0x%…%' THEN EXCLUDED.symbol ELSE radar_launches.symbol END,
+               creator_launches_24h = GREATEST(radar_launches.creator_launches_24h, EXCLUDED.creator_launches_24h),
+               launch_farm = radar_launches.launch_farm OR EXCLUDED.launch_farm,
+               scanned = radar_launches.scanned OR EXCLUDED.scanned,
+               score = COALESCE(EXCLUDED.score, radar_launches.score),
+               band = COALESCE(EXCLUDED.band, radar_launches.band),
+               forced_json = COALESCE(EXCLUDED.forced_json, radar_launches.forced_json),
+               liquidity_usd = COALESCE(EXCLUDED.liquidity_usd, radar_launches.liquidity_usd),
+               quote_liquidity_usd = COALESCE(EXCLUDED.quote_liquidity_usd, radar_launches.quote_liquidity_usd),
+               creator_holding_pct = COALESCE(EXCLUDED.creator_holding_pct, radar_launches.creator_holding_pct),
+               top10_pct = COALESCE(EXCLUDED.top10_pct, radar_launches.top10_pct),
+               first_block_buy_pct = COALESCE(EXCLUDED.first_block_buy_pct, radar_launches.first_block_buy_pct),
+               updated_at = EXCLUDED.updated_at`,
+            [
+              it.token.toLowerCase(),
+              cleanText(it.symbol || short(it.token)),
+              it.launchpad,
+              it.creator.toLowerCase(),
+              Math.trunc(it.block),
+              Math.floor(it.timestamp),
+              Math.max(1, Math.trunc(it.creatorLaunches24h ?? 1)),
+              Boolean(it.launchFarm),
+              Boolean(it.scanned),
+              it.score ?? null,
+              it.band ?? null,
+              forcedJson,
+              it.liquidityUsd ?? null,
+              it.quoteLiquidityUsd ?? null,
+              it.creatorHoldingPct ?? null,
+              it.top10Pct ?? null,
+              it.firstBlockBuyPct ?? null,
+              nowSec,
+            ],
+          );
+        }
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw e;
+      } finally {
+        client.release();
       }
     },
     async updateRadarLaunchFromReport(token, report) {
@@ -929,6 +957,42 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
          WHERE creator = $1 AND created_at >= $5`,
         [creator.toLowerCase(), Math.max(1, Math.trunc(count24h)), Boolean(isFarm), Math.floor(nowSec), Math.floor(nowSec) - 86_400],
       );
+    },
+    async recomputeRadarFarms(threshold, nowSec = Math.floor(Date.now() / 1000)) {
+      const ts = Math.floor(nowSec);
+      const since24h = ts - 86_400;
+      await pool.query(
+        `WITH counts AS (
+           SELECT creator, COUNT(*)::int AS cnt
+           FROM radar_launches
+           WHERE created_at >= $1 AND creator <> ''
+           GROUP BY creator
+         )
+         UPDATE radar_launches r
+         SET creator_launches_24h = c.cnt,
+             launch_farm = (c.cnt >= $2),
+             updated_at = $3
+         FROM counts c
+         WHERE r.creator = c.creator AND r.created_at >= $1`,
+        [since24h, Math.max(1, Math.trunc(threshold)), ts],
+      );
+    },
+    async listUnscoredNonFarmLaunches({ minAgeSec, maxAgeSec, limit, nowSec = Math.floor(Date.now() / 1000) }) {
+      const ts = Math.floor(nowSec);
+      const maxCreatedAt = ts - Math.max(0, Math.floor(minAgeSec));
+      const minCreatedAt = ts - Math.max(1, Math.floor(maxAgeSec));
+      const r = await pool.query<{ token: string }>(
+        `SELECT token
+         FROM radar_launches
+         WHERE scanned = FALSE
+           AND launch_farm = FALSE
+           AND created_at <= $1
+           AND created_at >= $2
+         ORDER BY created_block DESC, token DESC
+         LIMIT $3`,
+        [maxCreatedAt, minCreatedAt, Math.max(1, Math.trunc(limit))],
+      );
+      return r.rows.map((x) => x.token);
     },
     async queryRadarLaunches({ filters, limit, before, nowSec = Math.floor(Date.now() / 1000) }) {
       const since24h = Math.floor(nowSec) - 86_400;

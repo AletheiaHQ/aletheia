@@ -41,6 +41,12 @@ export interface RadarCursor {
   token: string;
 }
 
+export interface RadarBackfillStatus {
+  active: boolean;
+  done: number;
+  total: number;
+}
+
 export interface RadarQueryResponse {
   launches: RadarLaunchItem[];
   freshness: { head: number; indexed: number; ts: number } | null;
@@ -49,6 +55,7 @@ export interface RadarQueryResponse {
   hiddenFarmsCount: number;
   missingDataCount: number;
   ignoredFilters: string[];
+  backfill?: RadarBackfillStatus | null;
 }
 
 export const DEFAULT_RADAR_FILTERS: RadarFilters = {

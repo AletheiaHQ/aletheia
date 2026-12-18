@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rpcConfig, rpcStats, rpcLatencyMs, rpcCallCount, ethCall } from '../src/chain/rpc';
+import { rpcConfig, rpcStats, rpcLatencyMs, rpcCallCount, rpc429Count, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
 import { scanToken, SERVER_SCAN_TIMEOUT_MS, retryIncompleteChecks, refreshExitOnReport, decodeString, type ResolveLiveFn } from '../src/scan/scanToken';
 import { readFirstBuyers, refreshFirstBuyerStatuses } from '../src/scan/firstBuyers';
@@ -21,6 +21,7 @@ import { createAiClient } from './ai';
 import { createReportCache, createScanQueue, createPartialRetryScheduler, createFeedAutoScanRequester, isReportComplete } from './engine/cache';
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
+import { createRadarBackfill, createUnscoredNonFarmSweeper } from './engine/radarBackfill';
 import {
   createWatch24,
   createForcedRescoreScheduler,
@@ -57,6 +58,10 @@ async function main() {
   rpcConfig.url = config.rpcUrl;
   rpcConfig.callUrl = config.rpcCallUrl;
   rpcConfig.maxInFlight = config.rpcCallUrl ? 8 : 5;
+  // C3.8.1: Applied ONLY to `watch24` priority (backfill + watch24) and sweeper-started auto scans (`paced: true`);
+  // visitor scans (`user`), `watcher`, and live launch auto scans are NEVER paced.
+  rpcConfig.minCallGapMs = config.rpcCallUrl ? 0 : 280;
+  rpcConfig.logsGapMs = config.rpcCallUrl ? 0 : 420;
   rpcConfig.slotWaitMs = 20_000;
 
   const dbConfigured = config.databaseUrl.length > 0;
@@ -110,6 +115,8 @@ async function main() {
   let srv!: ReturnType<typeof createUnifiedServer>;
   let watcher: ReturnType<typeof startWatcher> | null = null;
   let watch24: Watch24 | null = null;
+  let radarBackfill: ReturnType<typeof createRadarBackfill> | null = null;
+  let unscoredSweeper: ReturnType<typeof createUnscoredNonFarmSweeper> | null = null;
 
   const resolveLive: ResolveLiveFn = async (address) => {
     const k = address.toLowerCase();
@@ -302,6 +309,7 @@ async function main() {
     rpcLatencyMs: () => rpcLatencyMs(),
     watch24Status: () => watch24?.status() ?? null,
     watch24StoppedToken: (a) => watch24?.stoppedToken(a) ?? null,
+    radarBackfillStatus: () => radarBackfill?.status() ?? null,
     queueInfo: () => queue.waiting,
     tierOf,
   });
@@ -429,10 +437,14 @@ async function main() {
 
   // Warm RAM launch cache on restart so Home ticker & /live radar aren't empty when last_block is near head
   if (lastBlockState !== null) {
-    void warmLaunchCache({ cache, lookback: 6000, symbolOf })
-      .then((warmed) => {
+    void warmLaunchCache({ cache, lookback: 6000, symbolOf, resolveSymbols })
+      .then(async (warmed) => {
         if (!warmed.length) return;
         const nowSec = Math.floor(Date.now() / 1000);
+        const toks = warmed.filter((l) => !isOwnToken(l.token, config)).map((l) => l.token.toLowerCase());
+        const storedSnaps = store.getReportSnapshotsByTokens
+          ? await store.getReportSnapshotsByTokens(toks, CURRENT_SCORE_VERSION).catch(() => new Map<string, ScanReport>())
+          : new Map<string, ScanReport>();
         for (const l of warmed) {
           if (l.creator) {
             const n24 = farmTracker.count24h(l.creator, nowSec);
@@ -453,13 +465,61 @@ async function main() {
         if (store.upsertRadarLaunches) {
           const radarRows = warmed
             .filter((l) => !isOwnToken(l.token, config))
-            .map((l) => launchView(l, cache.last(l.token)));
+            .map((l) => launchView(l, cache.last(l.token) ?? storedSnaps.get(l.token.toLowerCase())));
           if (radarRows.length) void store.upsertRadarLaunches(radarRows).catch(() => {});
+        }
+        // C3.8 #4: Queue any warmed non-farm launches from the last hour that have no stored score yet
+        if (config.autoScan) {
+          const cutoffSec = nowSec - 3600;
+          for (const l of warmed) {
+            const k = l.token.toLowerCase();
+            if (isOwnToken(k, config) || l.launchFarm || l.timestamp < cutoffSec) continue;
+            if (!cache.last(k) && !storedSnaps.has(k)) {
+              queue.request(k, 'auto')?.catch(() => {});
+            }
+          }
         }
         log('cache_warmed', { launches: warmed.length });
       })
       .catch(() => {});
   }
+
+  // Stage 2 C3.8: Fill `radar_launches` for the entire last 24 h in 8,000-block chunks at lowest RPC priority (idempotent across restarts)
+  radarBackfill = createRadarBackfill({
+    store,
+    cache,
+    farmThreshold: FARM_THRESHOLD_24H,
+    isOwnToken: (a) => isOwnToken(a, config),
+    shouldYield: () => queue.isUserActive(),
+    shouldSlow: () => queue.waiting.running > 0 || queue.waiting.auto > 0,
+    resolveSymbols,
+    onComplete: ({ creatorHours }) => {
+      if (creatorHours.length) farmTracker.mergeHourCounts?.(creatorHours);
+    },
+    log,
+  });
+  radarBackfill.start();
+
+  // Stage 2 C3.8 #4: Idle-only sweeper catches missed non-farm launches (> 1 min old) so >= 95% older than 5 min have a score without raising 429s
+  unscoredSweeper = createUnscoredNonFarmSweeper({
+    store,
+    isIdle: () =>
+      config.autoScan &&
+      queue.waiting.user === 0 &&
+      queue.waiting.auto === 0 &&
+      queue.waiting.running === 0 &&
+      !(radarBackfill?.status().active),
+    isOwnToken: (a) => isOwnToken(a, config),
+    requestAuto: (a) => queue.request(a, 'auto', { paced: true }),
+    get429Count: rpc429Count,
+    cooldown429Ms: 12_000,
+    intervalMs: 4_000,
+    batchSize: 1,
+    minAgeSec: 60,
+    maxAgeSec: 86_400,
+    log,
+  });
+  unscoredSweeper.start();
 
   watcher = startWatcher({
     initialLastBlock: lastBlockState,
@@ -557,9 +617,9 @@ async function main() {
       if (added.length) log('launches', { n: added.length, totalBatch: rows.length, newest: added[0].token });
       if (config.autoScan) {
         // Catch-up guard (7.0 step 0 #5): only auto-scan launches from the last hour;
-        // B22: throttle repeat auto-scans from already-flagged launch farms so legitimate tokens & user scans stay fast
+        // B22 + C3.8 #4: queue all recent non-farm launches (bounded queue protects load) while throttling launch farms
         const cutoffSec = meta.ts - 3600;
-        const recentNonFarm = added.filter((x) => x.timestamp >= cutoffSec && !x.launchFarm).slice(0, 8);
+        const recentNonFarm = added.filter((x) => x.timestamp >= cutoffSec && !x.launchFarm);
         const recentFarm = added.filter((x) => x.timestamp >= cutoffSec && x.launchFarm).slice(0, 1);
         for (const l of [...recentNonFarm, ...recentFarm]) {
           if (!isOwnToken(l.token, config)) queue.request(l.token, 'auto')?.catch(() => {});
@@ -606,6 +666,8 @@ async function main() {
     log('shutting_down');
     watcher?.stop();
     watch24?.stop();
+    radarBackfill?.stop();
+    unscoredSweeper?.stop();
     forcedRescore.stop();
     partialRetry.stop();
     clearInterval(rpcLogTimer);

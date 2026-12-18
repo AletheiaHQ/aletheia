@@ -10,6 +10,7 @@ export interface WarmOpts {
   head?: () => Promise<{ head: number; ts: number }>;
   range?: (from: number, to: number, head: number, ts: number) => Promise<Launch[]>;
   symbolOf: (token: string) => Promise<string>;
+  resolveSymbols?: (tokens: string[]) => Promise<Map<string, string>>;
 }
 
 /** Populates RAM launch cache on restart without writing Pulse counters (prevents blank ticker/radar and double-counting). */
@@ -19,7 +20,13 @@ export async function warmLaunchCache(o: WarmOpts): Promise<LaunchRow[]> {
     const from = Math.max(0, h.head - (o.lookback ?? 6000));
     const rows = await (o.range ?? ((a, b, hd, ts) => launchesInRange(a, b, hd, ts, { strict: false })))(from, h.head, h.head, h.ts);
     const recent = rows.slice(0, 30);
-    const withSym: LaunchRow[] = await Promise.all(recent.map(async (l) => ({ ...l, symbol: await o.symbolOf(l.token) })));
+    let withSym: LaunchRow[];
+    if (o.resolveSymbols && recent.length) {
+      const symMap = await o.resolveSymbols(recent.map((l) => l.token)).catch(() => new Map<string, string>());
+      withSym = recent.map((l) => ({ ...l, symbol: symMap.get(l.token.toLowerCase()) ?? l.token.slice(0, 6) + '…' + l.token.slice(-4) }));
+    } else {
+      withSym = await Promise.all(recent.map(async (l) => ({ ...l, symbol: await o.symbolOf(l.token) })));
+    }
     return o.cache.addLaunches(withSym);
   });
 }

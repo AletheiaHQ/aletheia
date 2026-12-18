@@ -144,6 +144,18 @@ export function createMemoryStore(): AppStore {
       }
       return isReportComplete(hit.report) ? hit.report : null;
     },
+    async getReportSnapshotsByTokens(addresses, scoreVersion) {
+      const out = new Map<string, ScanReport>();
+      const nowMs = Date.now();
+      for (const raw of addresses) {
+        const k = raw.toLowerCase();
+        const hit = reportSnapshots.get(k);
+        if (!hit || hit.scoreVersion !== scoreVersion) continue;
+        if (nowMs - hit.updatedAt > REPORT_SNAPSHOT_TTL_MS) continue;
+        if (isReportComplete(hit.report)) out.set(k, hit.report);
+      }
+      return out;
+    },
     async ping() { return true; },
 
     async getState(k) { return state.get(k) ?? null; },
@@ -476,6 +488,34 @@ export function createMemoryStore(): AppStore {
           });
         }
       }
+    },
+    async recomputeRadarFarms(threshold, nowSec = Math.floor(Date.now() / 1000)) {
+      const since24h = Math.floor(nowSec) - 86_400;
+      const counts = new Map<string, number>();
+      for (const row of radarLaunches.values()) {
+        if (row.timestamp >= since24h && row.creator) {
+          counts.set(row.creator, (counts.get(row.creator) ?? 0) + 1);
+        }
+      }
+      for (const [k, row] of radarLaunches) {
+        if (row.timestamp >= since24h && row.creator) {
+          const cnt = counts.get(row.creator) ?? 1;
+          radarLaunches.set(k, {
+            ...row,
+            creatorLaunches24h: cnt,
+            launchFarm: cnt >= threshold,
+          });
+        }
+      }
+    },
+    async listUnscoredNonFarmLaunches({ minAgeSec, maxAgeSec, limit, nowSec = Math.floor(Date.now() / 1000) }) {
+      const maxCreatedAt = Math.floor(nowSec) - Math.max(0, Math.floor(minAgeSec));
+      const minCreatedAt = Math.floor(nowSec) - Math.max(1, Math.floor(maxAgeSec));
+      return [...radarLaunches.values()]
+        .filter((r) => !r.scanned && !r.launchFarm && r.timestamp <= maxCreatedAt && r.timestamp >= minCreatedAt)
+        .sort((a, b) => b.block - a.block || (b.token > a.token ? 1 : b.token < a.token ? -1 : 0))
+        .slice(0, limit)
+        .map((r) => r.token);
     },
     async queryRadarLaunches({ filters, limit, before, nowSec = Math.floor(Date.now() / 1000) }) {
       const since24h = Math.floor(nowSec) - 86_400;

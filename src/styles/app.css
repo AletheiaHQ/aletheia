@@ -360,6 +360,7 @@ a.clr:hover{background:#ffffff06}
 .rad-f select,.rad-f input{width:100%;min-width:0;height:34px;padding:0 9px;border-radius:8px;border:1px solid var(--line2);background:#0d0d0f;color:var(--ink);font:400 12.5px var(--mono)}
 .rad-f select:focus-visible,.rad-f input:focus-visible{outline:2px solid var(--ink);outline-offset:1px;border-color:#6bb8ff66}
 .rad-notice{margin:10px 0 0}
+.rad-backfill{margin:10px 0 0;padding:8px 11px;border:1px solid #6bb8ff44;border-radius:8px;background:#6bb8ff12;font:500 12px var(--mono);color:var(--ink)}
 .rad-missing{margin:10px 0 0;font:400 12px var(--mono);color:var(--dim)}
 .rad-list{max-height:540px;overflow-y:auto;overflow-x:hidden;margin-top:12px;overscroll-behavior:contain}
 .rad-row{display:grid!important;grid-template-columns:1fr!important;gap:4px!important;text-decoration:none}

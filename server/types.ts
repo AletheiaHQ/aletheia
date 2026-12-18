@@ -115,6 +115,7 @@ export interface AppStore {
   /** A5: Last complete report snapshot of a visitor-scanned token (current scoreVersion only, max 5,000 rows, 30 days). */
   putReportSnapshot?(address: string, scoreVersion: number, report: ScanReport, at: number): Promise<void>;
   getReportSnapshot?(address: string, scoreVersion: number): Promise<ScanReport | null>;
+  getReportSnapshotsByTokens?(addresses: string[], scoreVersion: number): Promise<Map<string, ScanReport>>;
   ping(): Promise<boolean>;
 
   // Pulse
@@ -179,6 +180,10 @@ export interface AppStore {
   upsertRadarLaunches?(items: RadarLaunchItem[]): Promise<void>;
   updateRadarLaunchFromReport?(token: string, report: ScanReport): Promise<void>;
   markCreatorFarmInRadar?(creator: string, count24h: number, isFarm: boolean, nowSec?: number): Promise<void>;
+  /** Stage 2 C3.8: Recomputes creator_launches_24h & launch_farm across all rows in the 24 h window. */
+  recomputeRadarFarms?(threshold: number, nowSec?: number): Promise<void>;
+  /** Stage 2 C3.8: Lists newest unscored non-farm launches within [minAgeSec..maxAgeSec]. */
+  listUnscoredNonFarmLaunches?(opts: { minAgeSec: number; maxAgeSec: number; limit: number; nowSec?: number }): Promise<string[]>;
   queryRadarLaunches?(opts: {
     filters: RadarFilters;
     limit: number;

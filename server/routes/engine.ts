@@ -1,5 +1,5 @@
 import { BLOCK_TIME_S } from '../../src/chain/launchpads';
-import { rpcCallCount, rpcCallCountsByPriority, ethCall } from '../../src/chain/rpc';
+import { rpcCallCount, rpcCallCountsByPriority, rpc429Count, ethCall } from '../../src/chain/rpc';
 import { isAddress, normalise, short } from '../../src/lib/address';
 import type { FirstBuyersResponse, RugFeedItem, RugFeedResponse, ScanReport, TokenEventsResponse, TokenInfo, TokenTimelineStatus, WatchedEventsResponse } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION, EXIT } from '../../src/scan/config';
@@ -215,6 +215,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       lastTickAgeSec: tickAge,
       rpcLatencyMs: ctx.rpcLatencyMs ? ctx.rpcLatencyMs() : null,
       rpcCalls: rpcCallCount(),
+      rpc429s: rpc429Count(),
       rpcCallsByPriority: rpcCallCountsByPriority(),
       ...(w24 ? { watch24: w24 } : {}),
       ...ctx.cache.size,
@@ -498,6 +499,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       if (!before) ignored.push(`before=${rawBefore}`);
     }
     const nowSec = Math.floor(now() / 1000);
+    const backfill = ctx.radarBackfillStatus ? ctx.radarBackfillStatus() : null;
 
     if (ctx.store.queryRadarLaunches) {
       try {
@@ -520,6 +522,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
             hiddenFarmsCount: dbRes.hiddenFarmsCount,
             missingDataCount: dbRes.missingDataCount,
             ignoredFilters: ignored,
+            ...(backfill ? { backfill } : {}),
           };
           return json(body, 200, { 'cache-control': 'public, max-age=2' });
         }
@@ -556,6 +559,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       hiddenFarmsCount,
       missingDataCount,
       ignoredFilters: ignored,
+      ...(backfill ? { backfill } : {}),
     };
     return json(body, 200, { 'cache-control': 'public, max-age=2' });
   }
