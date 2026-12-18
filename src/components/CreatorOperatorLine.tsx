@@ -1,10 +1,16 @@
-// Stage 3 Part D1: Non-blocking creator funding-chain evidence line (arrives after report, never delays scan).
+// Stage 3 Part D1 / D1.2: Non-blocking creator funding-chain evidence line (arrives after report, never delays scan).
 // Evidence-only (no points, no weight, score version stays 3). Every number opens its on-chain proof.
+// Full sentence exposed via aria-label for screen readers alongside per-button labels.
 import { useEffect, useState } from 'react';
 import type { CreatorOperatorResponse } from '../lib/types';
 import { api } from '../api/client';
 import { short } from '../lib/address';
-import { formatWalletAge } from '../scan/operators';
+import {
+  classifyOperatorGroupStructure,
+  formatCreatorOperatorLine,
+  formatWalletAge,
+  isTraceStopTruncated,
+} from '../scan/operators';
 import { OperatorCard } from './OperatorCard';
 
 const EXPLORER_ADDR = (a: string) => `https://elysium.kinetiq.xyz/address/${a}`;
@@ -31,10 +37,16 @@ export function CreatorOperatorLine({ creator, createdBlock }: CreatorOperatorLi
 
     const load = async (attempt: number) => {
       const res = await api.creatorOperator(creator, createdBlock, ctrl.signal);
-      if (!alive || !res) return;
+      if (!alive) return;
+      if (!res) {
+        if (attempt < 2) timer = setTimeout(() => void load(attempt + 1), 3_000);
+        return;
+      }
       setData(res);
       if (res.fundingStatus === 'pending' && attempt < 4) {
         timer = setTimeout(() => void load(attempt + 1), 4_000);
+      } else if (res.traceInProgress && attempt < 10) {
+        timer = setTimeout(() => void load(attempt + 1), 8_000);
       }
     };
     void load(0);
@@ -56,15 +68,21 @@ export function CreatorOperatorLine({ creator, createdBlock }: CreatorOperatorLi
 
   const toggle = (p: Exclude<ProofPanel, null>) => setOpenProof((cur) => (cur === p ? null : p));
   const ageLabel = formatWalletAge(data.walletAgeMinutes);
+  const fullSentence = formatCreatorOperatorLine(data) ?? data.summaryLine ?? undefined;
 
   if (!data.operator) {
     return (
       <div className="op-wrap">
-        <p className="op-line">
+        <p className="op-line" data-testid="creator-operator-line" aria-label={fullSentence}>
           {ageLabel ? (
             <>
               This wallet is{' '}
-              <button type="button" className="op-num" onClick={() => toggle('age')}>
+              <button
+                type="button"
+                className="op-num"
+                aria-label={ageLabel}
+                onClick={() => toggle('age')}
+              >
                 {ageLabel}
               </button>{' '}
               old.{' '}
@@ -104,35 +122,126 @@ export function CreatorOperatorLine({ creator, createdBlock }: CreatorOperatorLi
   }
 
   const op = data.operator;
-  const k = Math.max(1, data.chainCreatorCount);
+  const struct = classifyOperatorGroupStructure(op);
+  const kind = data.groupKind ?? struct.groupKind;
   const t = op.totalTokens;
   const died = op.deadTokens + op.emptiedTokens;
+  const tokLabel = `${t} ${t === 1 ? 'token' : 'tokens'}`;
+  const diedLabel = `${died} died`;
+
+  const renderAge = ageLabel ? (
+    <>
+      This wallet is{' '}
+      <button
+        type="button"
+        className="op-num"
+        aria-label={ageLabel}
+        onClick={() => toggle('age')}
+      >
+        {ageLabel}
+      </button>{' '}
+      old.{' '}
+    </>
+  ) : (
+    'Wallet age not read. '
+  );
+
+  const renderTokensAndDied = (
+    <>
+      <button
+        type="button"
+        className="op-num"
+        aria-label={tokLabel}
+        onClick={() => toggle('tokens')}
+      >
+        {tokLabel}
+      </button>
+      ,{' '}
+      <button
+        type="button"
+        className="op-num"
+        aria-label={diedLabel}
+        onClick={() => toggle('dead')}
+      >
+        {diedLabel}
+      </button>
+      .
+    </>
+  );
+
+  const tracing = Boolean(data.traceInProgress);
+  const stopReason = data.traceStopReason ?? op.traceStopReason ?? null;
+  const truncated = !tracing && Boolean(data.traceTruncated ?? op.traceTruncated ?? isTraceStopTruncated(stopReason));
+  const showPlus = tracing || truncated;
+
+  let bodySentence: JSX.Element;
+  if (kind === 'shared_funder') {
+    const others = Math.max(1, data.sharedFunderOtherCount ?? struct.sharedFunderOtherCount);
+    const othersLabel = `${others} other creator ${others === 1 ? 'wallet' : 'wallets'}`;
+    bodySentence = (
+      <>
+        It was funded by the same wallet, within a minute, as{' '}
+        <button
+          type="button"
+          className="op-num"
+          aria-label={othersLabel}
+          onClick={() => toggle('chain')}
+        >
+          {othersLabel}
+        </button>
+        . Together they launched {renderTokensAndDied}
+        {tracing && ' Still tracing.'}
+      </>
+    );
+  } else {
+    const mcCount = Math.max(
+      1,
+      kind === 'mixed'
+        ? (data.moneyChainCreatorCount ?? struct.moneyChainCreatorCount)
+        : (data.chainCreatorCount || data.moneyChainCreatorCount || struct.moneyChainCreatorCount),
+    );
+    const mcLabel = showPlus
+      ? `${mcCount}+ creator wallets`
+      : `${mcCount} creator ${mcCount === 1 ? 'wallet' : 'wallets'}`;
+    const more = Math.max(1, data.sharedFunderOtherCount ?? struct.sharedFunderOtherCount);
+    const moreLabel = `${more} more ${more === 1 ? 'wallet' : 'wallets'}`;
+
+    bodySentence = (
+      <>
+        Its HYPE came through{' '}
+        <button
+          type="button"
+          className="op-num"
+          aria-label={mcLabel}
+          onClick={() => toggle('chain')}
+        >
+          {mcLabel}
+        </button>{' '}
+        that launched {renderTokensAndDied}
+        {kind === 'mixed' && (
+          <>
+            {' '}
+            <button
+              type="button"
+              className="op-num"
+              aria-label={moreLabel}
+              onClick={() => toggle('chain')}
+            >
+              {moreLabel}
+            </button>{' '}
+            {more === 1 ? 'was' : 'were'} funded the same way.
+          </>
+        )}
+        {tracing && ' Still tracing.'}
+      </>
+    );
+  }
 
   return (
     <div className="op-wrap">
-      <p className="op-line" data-testid="creator-operator-line">
-        {ageLabel ? (
-          <>
-            This wallet is{' '}
-            <button type="button" className="op-num" onClick={() => toggle('age')}>
-              {ageLabel}
-            </button>{' '}
-            old.{' '}
-          </>
-        ) : null}
-        Its HYPE came through{' '}
-        <button type="button" className="op-num" onClick={() => toggle('chain')}>
-          {k} creator {k === 1 ? 'wallet' : 'wallets'}
-        </button>{' '}
-        that launched{' '}
-        <button type="button" className="op-num" onClick={() => toggle('tokens')}>
-          {t} {t === 1 ? 'token' : 'tokens'}
-        </button>
-        ,{' '}
-        <button type="button" className="op-num" onClick={() => toggle('dead')}>
-          {died} died
-        </button>
-        .
+      <p className="op-line" data-testid="creator-operator-line" aria-label={fullSentence}>
+        {renderAge}
+        {bodySentence}
       </p>
 
       {openProof === 'age' && data.firstFunder && (

@@ -1,4 +1,4 @@
-import type { FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, OperatorGroup, OperatorLink, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
+import type { FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
 import { evaluateRadarFilter, extractReportRadarMetrics, type RadarCursor, type RadarLaunchItem } from '../../src/live/radarFilter';
@@ -47,6 +47,8 @@ export function createMemoryStore(): AppStore {
   const operatorLinks = new Map<string, OperatorLink>();
   const operatorGroups = new Map<string, OperatorGroup>();
   const operatorAliases = new Map<string, string>();
+  const operatorTraceJobs = new Map<string, OperatorTraceJob>();
+  const operatorCreatorLaunches = new Map<string, CreatorLaunchInfo>();
 
   const trimSnapshots = (nowMs: number, keepVersion?: number) => {
     const cutoff = nowMs - REPORT_SNAPSHOT_TTL_MS;
@@ -623,27 +625,88 @@ export function createMemoryStore(): AppStore {
           if (drop >= 95) emptiedSet.add(ev.token.toLowerCase());
         }
       }
-      const out: CreatorLaunchInfo[] = [];
+      const byToken = new Map<string, CreatorLaunchInfo>();
+      for (const opL of operatorCreatorLaunches.values()) {
+        if (!opL.creator) continue;
+        if (filter && !filter.has(opL.creator.toLowerCase())) continue;
+        const tok = opL.token.toLowerCase();
+        byToken.set(tok, {
+          ...opL,
+          token: tok,
+          creator: opL.creator.toLowerCase(),
+          hasDiedEvent: Boolean(opL.hasDiedEvent || diedSet.has(tok)),
+          hasEmptiedEvent: Boolean(opL.hasEmptiedEvent || emptiedSet.has(tok)),
+        });
+      }
       for (const r of radarLaunches.values()) {
         if (!r.creator) continue;
         if (filter && !filter.has(r.creator.toLowerCase())) continue;
         const tok = r.token.toLowerCase();
-        out.push({
+        const prev = byToken.get(tok);
+        byToken.set(tok, {
           token: tok,
-          symbol: r.symbol,
+          symbol: r.symbol || prev?.symbol || short(tok),
           launchpad: r.launchpad,
           creator: r.creator.toLowerCase(),
           block: r.block,
           timestamp: r.timestamp,
           score: r.score,
           band: r.band,
-          liquidityUsd: r.liquidityUsd,
-          quoteLiquidityUsd: r.quoteLiquidityUsd,
-          hasDiedEvent: diedSet.has(tok),
-          hasEmptiedEvent: emptiedSet.has(tok),
+          liquidityUsd: r.liquidityUsd ?? prev?.liquidityUsd ?? null,
+          quoteLiquidityUsd: r.quoteLiquidityUsd ?? prev?.quoteLiquidityUsd ?? null,
+          hasDiedEvent: Boolean(diedSet.has(tok) || prev?.hasDiedEvent),
+          hasEmptiedEvent: Boolean(emptiedSet.has(tok) || prev?.hasEmptiedEvent),
         });
       }
-      return out;
+      return [...byToken.values()];
+    },
+    async upsertOperatorTraceJob(job) {
+      const k = job.rootWallet.toLowerCase();
+      const prev = operatorTraceJobs.get(k);
+      operatorTraceJobs.set(k, {
+        ...job,
+        rootWallet: k,
+        nextWallet: job.nextWallet.toLowerCase(),
+        createdAt: prev?.createdAt ?? job.createdAt ?? job.updatedAt,
+      });
+    },
+    async listRunningOperatorTraceJobs() {
+      return [...operatorTraceJobs.values()]
+        .filter((j) => j.status === 'running' || j.status === 'queued')
+        .sort((a, b) => {
+          const sa = a.status === 'running' ? 0 : 1;
+          const sb = b.status === 'running' ? 0 : 1;
+          if (sa !== sb) return sa - sb;
+          const ca = a.createdAt ?? a.updatedAt;
+          const cb = b.createdAt ?? b.updatedAt;
+          if (ca !== cb) return ca - cb;
+          return a.rootWallet.localeCompare(b.rootWallet);
+        })
+        .map((j) => ({ ...j }));
+    },
+    async listAllOperatorTraceJobs() {
+      return [...operatorTraceJobs.values()].map((j) => ({ ...j }));
+    },
+    async getOperatorTraceJob(rootWallet) {
+      const hit = operatorTraceJobs.get(rootWallet.toLowerCase());
+      return hit ? { ...hit } : null;
+    },
+    async upsertOperatorCreatorLaunches(launches) {
+      for (const l of launches) {
+        const tok = l.token.toLowerCase();
+        const prev = operatorCreatorLaunches.get(tok);
+        operatorCreatorLaunches.set(tok, {
+          ...prev,
+          ...l,
+          token: tok,
+          creator: l.creator.toLowerCase(),
+          symbol: l.symbol || prev?.symbol || short(tok),
+          liquidityUsd: l.liquidityUsd ?? prev?.liquidityUsd ?? null,
+          quoteLiquidityUsd: l.quoteLiquidityUsd ?? prev?.quoteLiquidityUsd ?? null,
+          hasDiedEvent: Boolean(l.hasDiedEvent || prev?.hasDiedEvent),
+          hasEmptiedEvent: Boolean(l.hasEmptiedEvent || prev?.hasEmptiedEvent),
+        });
+      }
     },
 
     async prune(nowMs) {

@@ -351,6 +351,24 @@ export interface OperatorGroup {
   aliveTokens: number;
   unknownTokens: number;
   updatedAt: number;
+  /** Stored stop reason once a background deep trace completes (e.g. `max_hops_200`, `non_creator_funder`). */
+  traceStopReason?: string | null;
+  /** True when the trace stopped at a cap/incomplete reason rather than a complete chain end. */
+  traceTruncated?: boolean;
+}
+
+export type OperatorGroupKind = 'money_chain' | 'shared_funder' | 'mixed';
+
+export interface OperatorTraceJob {
+  rootWallet: string;
+  nextWallet: string;
+  hintBlock: number | null;
+  hopsDone: number;
+  maxHops: number;
+  status: 'queued' | 'running' | 'done';
+  stopReason: string | null;
+  createdAt?: number;
+  updatedAt: number;
 }
 
 export interface CreatorOperatorResponse {
@@ -362,4 +380,16 @@ export interface CreatorOperatorResponse {
   chainCreatorCount: number;
   summaryLine: string | null;
   excludedFunderReason: string | null;
+  /** True while the background deep chain trace (up to 200 hops) is queued or running for this operator. */
+  traceInProgress?: boolean;
+  /** True when a completed deep trace hit a cap (e.g. `max_hops_200`) rather than a natural chain end. */
+  traceTruncated?: boolean;
+  /** Stored stop reason for a completed deep trace. */
+  traceStopReason?: string | null;
+  /** Structural link kind of the operator group (`money_chain` | `shared_funder` | `mixed`). */
+  groupKind?: OperatorGroupKind | null;
+  /** Number of creator wallets linked by money-chain sweeps. */
+  moneyChainCreatorCount?: number;
+  /** Number of other creator wallets linked via shared-funder transfers. */
+  sharedFunderOtherCount?: number;
 }

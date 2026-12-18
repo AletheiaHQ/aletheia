@@ -1,4 +1,4 @@
-import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launch, Launchpad, OperatorGroup, OperatorLink, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launch, Launchpad, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
 import type { RadarCursor, RadarFilters, RadarLaunchItem } from '../src/live/radarFilter';
 import type { CreatorLaunchInfo } from '../src/scan/operators';
 
@@ -211,6 +211,12 @@ export interface AppStore {
   listOperatorGroups?(): Promise<OperatorGroup[]>;
   listOperatorAliases?(): Promise<Map<string, string>>;
   listCreatorLaunchesForOperators?(creators?: string[]): Promise<CreatorLaunchInfo[]>;
+  // Stage 3 D1.2 / D1.3: Persistent resumable deep-trace progress & operator-discovered creator launches
+  upsertOperatorTraceJob?(job: OperatorTraceJob): Promise<void>;
+  listRunningOperatorTraceJobs?(): Promise<OperatorTraceJob[]>;
+  listAllOperatorTraceJobs?(): Promise<OperatorTraceJob[]>;
+  getOperatorTraceJob?(rootWallet: string): Promise<OperatorTraceJob | null>;
+  upsertOperatorCreatorLaunches?(launches: CreatorLaunchInfo[]): Promise<void>;
 
   // Maintenance
   prune(nowMs: number): Promise<void>;

@@ -537,12 +537,13 @@ async function main() {
   });
   unscoredSweeper.start();
 
-  // Stage 3 D1: Lowest-priority non-blocking operator engine (yields completely to visitor scans, never delays /v1/scan)
+  // Stage 3 D1 / D1.2: Lowest-priority non-blocking operator engine (yields completely to visitor scans, resumes deep traces on boot)
   operatorEngine = createOperatorEngine({
     store,
     shouldYield: () => queue.isUserActive(),
     log,
   });
+  operatorEngine.start();
 
   watcher = startWatcher({
     initialLastBlock: lastBlockState,

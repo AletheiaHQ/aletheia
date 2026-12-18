@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import type { OperatorGroup, OperatorTokenOutcome } from '../lib/types';
 import { short } from '../lib/address';
 import { usd } from '../scan/config';
+import { formatOperatorTraceStopNote, isTraceStopTruncated } from '../scan/operators';
 
 const EXPLORER_ADDR = (a: string) => `https://elysium.kinetiq.xyz/address/${a}`;
 const EXPLORER_TX = (tx: string) => `https://elysium.kinetiq.xyz/tx/${tx}`;
@@ -26,9 +27,25 @@ export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }
   const [showAllTokens, setShowAllTokens] = useState(false);
 
   const deadList = operator.tokens.filter((t) => t.outcome === 'dead' || t.outcome === 'emptied');
+  const diedTotal = operator.deadTokens + operator.emptiedTokens;
   const shownTokens = tab === 'dead' ? deadList : operator.tokens;
   const visibleTokens = showAllTokens ? shownTokens : shownTokens.slice(0, 12);
   const hl = highlightWallet?.toLowerCase() ?? null;
+  const stopNote = formatOperatorTraceStopNote(operator.traceStopReason, operator.wallets.length);
+  const isTruncated = Boolean(operator.traceTruncated ?? isTraceStopTruncated(operator.traceStopReason));
+  const plus = isTruncated ? '+' : '';
+  const allTokensLabel =
+    operator.tokens.length < operator.totalTokens
+      ? operator.tokens.length > 0
+        ? `All tokens (${operator.totalTokens}, latest ${operator.tokens.length} shown)`
+        : `All tokens (${operator.totalTokens}, 0 shown)`
+      : `All tokens (${operator.totalTokens})`;
+  const diedTabLabel =
+    deadList.length < diedTotal
+      ? deadList.length > 0
+        ? `Died (${diedTotal}, latest ${deadList.length} shown)`
+        : `Died (${diedTotal}, 0 shown)`
+      : `Died (${diedTotal})`;
 
   return (
     <div className="op-card" data-testid="operator-card">
@@ -38,15 +55,19 @@ export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }
           <span className="op-sub">Linked by funding transfers</span>
         </div>
         <div className="op-stats">
-          <span>{operator.wallets.length} wallets</span>
+          <span>{operator.wallets.length}{plus} wallets</span>
           <span>{operator.totalTokens} tokens</span>
-          <span>{operator.deadTokens + operator.emptiedTokens} died</span>
+          <span>{diedTotal} died</span>
           <span>{operator.aliveTokens} alive</span>
         </div>
       </div>
 
       {operator.aliases.length > 0 && (
         <p className="op-alias">Previous IDs kept valid: {operator.aliases.join(', ')}</p>
+      )}
+
+      {stopNote && (
+        <p className="op-trace-stop" data-testid="operator-trace-stop">{stopNote}</p>
       )}
 
       <div className="op-tabs" role="tablist" aria-label="Operator evidence views">
@@ -57,7 +78,7 @@ export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }
           className={'op-tab' + (tab === 'chain' ? ' on' : '')}
           onClick={() => setTab('chain')}
         >
-          Funding chain ({operator.links.length})
+          Funding chain ({operator.links.length}{plus})
         </button>
         <button
           type="button"
@@ -66,7 +87,7 @@ export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }
           className={'op-tab' + (tab === 'tokens' ? ' on' : '')}
           onClick={() => setTab('tokens')}
         >
-          All tokens ({operator.totalTokens})
+          {allTokensLabel}
         </button>
         <button
           type="button"
@@ -75,7 +96,7 @@ export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }
           className={'op-tab' + (tab === 'dead' ? ' on' : '')}
           onClick={() => setTab('dead')}
         >
-          Died ({deadList.length})
+          {diedTabLabel}
         </button>
       </div>
 

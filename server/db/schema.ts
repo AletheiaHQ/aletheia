@@ -237,4 +237,33 @@ CREATE TABLE IF NOT EXISTS operator_id_aliases (
   canonical_id TEXT NOT NULL,
   merged_at BIGINT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS operator_trace_jobs (
+  root_wallet TEXT PRIMARY KEY,
+  next_wallet TEXT NOT NULL,
+  hint_block BIGINT,
+  hops_done INTEGER NOT NULL DEFAULT 0,
+  max_hops INTEGER NOT NULL DEFAULT 200,
+  status TEXT NOT NULL DEFAULT 'queued',
+  stop_reason TEXT,
+  created_at BIGINT,
+  updated_at BIGINT NOT NULL
+);
+ALTER TABLE operator_trace_jobs ADD COLUMN IF NOT EXISTS created_at BIGINT;
+CREATE INDEX IF NOT EXISTS operator_trace_jobs_status ON operator_trace_jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS operator_creator_launches (
+  token TEXT PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  launchpad TEXT NOT NULL,
+  creator TEXT NOT NULL,
+  block BIGINT NOT NULL,
+  timestamp BIGINT NOT NULL,
+  liquidity_usd DOUBLE PRECISION,
+  quote_liquidity_usd DOUBLE PRECISION,
+  has_died BOOLEAN NOT NULL DEFAULT FALSE,
+  has_emptied BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS operator_creator_launches_creator ON operator_creator_launches(creator);
 `;

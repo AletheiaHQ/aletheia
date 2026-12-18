@@ -5,6 +5,7 @@ import type {
   FirstFunderRecord,
   Launchpad,
   OperatorGroup,
+  OperatorGroupKind,
   OperatorLink,
   OperatorTokenOutcome,
   OperatorTokenSummary,
@@ -16,7 +17,7 @@ import { fromWord, pad32 } from '../lib/address';
 import { V4_POSITION_MANAGER } from './otherPools';
 import { CREATOR } from './config';
 
-/** Thresholds matching D1-operators-draft.md */
+/** Stage 3 D1 / D1.1 / D1.2 / D1.3 operator linking and tracing thresholds */
 export const OPERATOR_RULES = {
   /** Minimum % of funder's pre-tx balance moved to create a strong money-chain link. */
   moneyChainMinPct: 80,
@@ -32,6 +33,12 @@ export const OPERATOR_RULES = {
   unrelatedRecipientWarn: 10,
   /** Maximum refresh frequency (sec) for a candidate funder's all-time on-chain launch count (1 day). */
   launchCountRefreshSec: 86_400,
+  /** Initial fast hops returned on first lookup before deep background continuation takes over. */
+  initialAutoHops: 12,
+  /** Maximum total hops for deep background chain tracing (resumable across restarts). */
+  maxDeepTraceHops: 200,
+  /** Maximum RPC calls per minute budget for background deep tracing (~1 call/sec). */
+  deepTraceMaxRpcPerMin: 60,
 } as const;
 
 /** Infrastructure contracts (launchers, hooks, pool managers, routers, bridges, predeploys) that NEVER form operator links. */
@@ -180,8 +187,21 @@ export interface FindFirstFunderOpts {
   getLaunchCountFn?: (addr: string) => Promise<number | null>;
   /** Optional current epoch seconds provider. */
   nowSec?: () => number;
-  /** Optional cooperative yield hook called before every RPC step so background lookups never compete with visitor scans. */
-  beforeStep?: () => Promise<void>;
+  /** Optional cooperative yield/rate-limit hook called before every RPC step (`calls` = expected RPC calls). */
+  beforeStep?: (calls?: number) => Promise<void>;
+}
+
+export interface AllTimeLaunchEntry {
+  token: string;
+  launchpad: 'montra' | 'eleos';
+  creator: string;
+  block: number;
+  timestamp: number;
+}
+
+export interface AllTimeLaunchesResult {
+  count: number;
+  launches: AllTimeLaunchEntry[];
 }
 
 const ASCEND_CACHE_TTL_SEC = 600;
@@ -189,7 +209,7 @@ const ASCEND_MAX_LOGS = 5_000;
 const ASCEND_DEADLINE_MS = 4_000;
 
 let ascendCreatorCountsCache: { at: number; counts: Map<string, number> } | null = null;
-const funderLaunchCountCache = new Map<string, { count: number; readAt: number }>();
+const funderLaunchCountCache = new Map<string, { count: number; launches: AllTimeLaunchEntry[]; readAt: number }>();
 
 export function clearOperatorCaches(): void {
   ascendCreatorCountsCache = null;
@@ -197,37 +217,54 @@ export function clearOperatorCaches(): void {
 }
 
 /**
- * Reads a candidate funder's all-time launch count across Montra, Eleos, and Ascend using the same
+ * Reads a wallet's all-time launch count & Montra/Eleos launch entries using the exact same
  * on-chain launch-event reader as the Creator check (Montra/Eleos topic 2; Ascend dataWord 0).
- * Cached per funder for at most once-a-day refresh (`OPERATOR_RULES.launchCountRefreshSec`).
+ * Cached per wallet for at most once-a-day refresh (`OPERATOR_RULES.launchCountRefreshSec`).
  */
-export async function readFunderAllTimeLaunchCount(
+export async function readFunderAllTimeLaunches(
   funder: string,
-  opts: { beforeStep?: () => Promise<void>; nowSec?: () => number; forceRefresh?: boolean } = {},
-): Promise<number | null> {
+  opts: { beforeStep?: (calls?: number) => Promise<void>; nowSec?: () => number; forceRefresh?: boolean; headBlock?: number } = {},
+): Promise<AllTimeLaunchesResult | null> {
   const w = funder.toLowerCase();
   const nowS = Math.floor((opts.nowSec ?? (() => Math.floor(Date.now() / 1000)))());
 
   if (!opts.forceRefresh) {
     const cached = funderLaunchCountCache.get(w);
     if (cached && nowS - cached.readAt < OPERATOR_RULES.launchCountRefreshSec) {
-      return cached.count;
+      return { count: cached.count, launches: cached.launches };
     }
   }
 
-  if (opts.beforeStep) await opts.beforeStep();
+  if (opts.beforeStep) await opts.beforeStep(2);
 
-  const readTopicPad = async (pad: 'montra' | 'eleos'): Promise<number> => {
+  const toBlk: number | 'latest' = opts.headBlock && opts.headBlock > 0 ? Math.trunc(opts.headBlock) : 'latest';
+  const readTopicPad = async (pad: 'montra' | 'eleos'): Promise<AllTimeLaunchEntry[]> => {
     const lp = LAUNCHPADS[pad];
     const topicIdx = 'topic' in lp.creatorIn ? lp.creatorIn.topic : 2;
+    const tokIdx = lp.tokenIn ? lp.tokenIn.topic : 1;
     const topics: (string | null)[] = [lp.launchTopic];
     for (let i = 1; i < topicIdx; i++) topics.push(null);
     topics.push(pad32(w));
     const { logs } = await getLogs(
-      { address: lp.launcher, topics, fromBlock: 0, toBlock: 'latest' },
+      { address: lp.launcher, topics, fromBlock: 0, toBlock: toBlk },
       { chunk: FULL_RANGE },
     );
-    return logs.filter((l) => l.address.toLowerCase() === lp.launcher).length;
+    const out: AllTimeLaunchEntry[] = [];
+    const seen = new Set<string>();
+    for (const l of logs) {
+      if (l.address.toLowerCase() !== lp.launcher || l.topics.length <= tokIdx) continue;
+      const token = fromWord(l.topics[tokIdx]).toLowerCase();
+      if (seen.has(token)) continue;
+      seen.add(token);
+      out.push({
+        token,
+        launchpad: pad,
+        creator: w,
+        block: parseInt(l.blockNumber, 16),
+        timestamp: l.blockTimestamp ? parseInt(l.blockTimestamp, 16) : 0,
+      });
+    }
+    return out;
   };
 
   const readAscend = async (): Promise<number> => {
@@ -250,27 +287,43 @@ export async function readFunderAllTimeLaunchCount(
     return counts.get(w) ?? 0;
   };
 
-  const [mRes, eRes, aRes] = await Promise.allSettled([
+  const [mRes, eRes] = await Promise.allSettled([
     readTopicPad('montra'),
     readTopicPad('eleos'),
-    readAscend(),
   ]);
 
   const montraOk = mRes.status === 'fulfilled';
   const eleosOk = eRes.status === 'fulfilled';
-  const ascendOk = aRes.status === 'fulfilled';
-  const total =
-    (montraOk ? mRes.value : 0) +
-    (eleosOk ? eRes.value : 0) +
-    (ascendOk ? aRes.value : 0);
+  const launches: AllTimeLaunchEntry[] = [
+    ...(montraOk ? mRes.value : []),
+    ...(eleosOk ? eRes.value : []),
+  ];
+
+  // Skip an uncached full-range Ascend scan when Montra/Eleos already confirmed this wallet is a creator
+  let ascendCount = 0;
+  if (ascendCreatorCountsCache && nowS - ascendCreatorCountsCache.at < ASCEND_CACHE_TTL_SEC) {
+    ascendCount = ascendCreatorCountsCache.counts.get(w) ?? 0;
+  } else if (launches.length === 0) {
+    ascendCount = await readAscend().catch(() => 0);
+  }
+  const total = launches.length + ascendCount;
 
   // If both primary topic-indexed launchpads failed, treat as unreadable (null) rather than falsely caching 0
   if (!montraOk && !eleosOk) return null;
   if ((!montraOk || !eleosOk) && total === 0) return null;
 
   if (funderLaunchCountCache.size > 10_000) funderLaunchCountCache.clear();
-  funderLaunchCountCache.set(w, { count: total, readAt: nowS });
-  return total;
+  funderLaunchCountCache.set(w, { count: total, launches, readAt: nowS });
+  return { count: total, launches };
+}
+
+/** Convenience count-only wrapper over `readFunderAllTimeLaunches` (same 24 h cache, zero extra RPC calls). */
+export async function readFunderAllTimeLaunchCount(
+  funder: string,
+  opts: { beforeStep?: (calls?: number) => Promise<void>; nowSec?: () => number; forceRefresh?: boolean; headBlock?: number } = {},
+): Promise<number | null> {
+  const res = await readFunderAllTimeLaunches(funder, opts);
+  return res ? res.count : null;
 }
 
 /**
@@ -284,8 +337,8 @@ export async function findFirstFunder(wallet: string, opts: FindFirstFunderOpts 
   const readCode = opts.getCodeFn ?? getCode;
   const readAt = Math.floor((opts.nowSec ?? (() => Math.floor(Date.now() / 1000)))());
 
-  const stepYield = async () => {
-    if (opts.beforeStep) await opts.beforeStep();
+  const stepYield = async (calls = 1) => {
+    if (opts.beforeStep) await opts.beforeStep(calls);
   };
 
   try {
@@ -297,19 +350,54 @@ export async function findFirstFunder(wallet: string, opts: FindFirstFunderOpts 
           ? Math.trunc(opts.headBlock)
           : await blockNumber();
 
-    const touched = async (b: number): Promise<boolean> => {
+    const hasBal = async (b: number): Promise<boolean> => {
       await stepYield();
-      const [balHex, nonceHex] = await Promise.all([
-        call<string>('eth_getBalance', [w, hex(b)]),
-        call<string>('eth_getTransactionCount', [w, hex(b)]),
-      ]);
-      return BigInt(balHex || '0x0') > 0n || parseInt(nonceHex || '0x0', 16) > 0;
+      const balHex = await call<string>('eth_getBalance', [w, hex(b)]);
+      return BigInt(balHex || '0x0') > 0n;
     };
 
+    const hasNonce = async (b: number): Promise<boolean> => {
+      await stepYield();
+      const nonceHex = await call<string>('eth_getTransactionCount', [w, hex(b)]);
+      return parseInt(nonceHex || '0x0', 16) > 0;
+    };
+
+    const touchedFull = async (b: number): Promise<boolean> => {
+      if (await hasBal(b)) return true;
+      return hasNonce(b);
+    };
+
+    // Fast path when bal(hi) > 0: binary search strictly on eth_getBalance (1 RPC call/step),
+    // then verify nonce(firstBalBlock - 1) === 0 ONCE. Because EVM nonce is monotonically non-decreasing,
+    // nonce(firstBalBlock - 1) === 0 proves nonce(b) === 0 for all b < firstBalBlock with zero extra calls.
+    // If the wallet was ever emptied to exact 0 wei and refunded later (nonce > 0 before firstBalBlock),
+    // we seamlessly continue backwards with full (bal > 0 || nonce > 0) search.
+    let hiHasBal = await hasBal(hi);
+    let hiTouched = hiHasBal || (await hasNonce(hi));
+
     // If hintBlock itself isn't touched yet (e.g. slightly early hint), widen to head
-    if (!(await touched(hi))) {
+    if (!hiTouched) {
       const head = opts.headBlock ?? (await blockNumber());
-      if (head <= hi || !(await touched(head))) {
+      if (head <= hi) {
+        return {
+          wallet: w,
+          funder: null,
+          txHash: null,
+          block: null,
+          blockTs: null,
+          valueWei: null,
+          valueHype: null,
+          funderBalBeforeWei: null,
+          funderPctMoved: null,
+          funderNonceNow: null,
+          funderIsContract: null,
+          status: 'not_direct',
+          readAt,
+        };
+      }
+      hiHasBal = await hasBal(head);
+      hiTouched = hiHasBal || (await hasNonce(head));
+      if (!hiTouched) {
         return {
           wallet: w,
           funder: null,
@@ -329,21 +417,34 @@ export async function findFirstFunder(wallet: string, opts: FindFirstFunderOpts 
       hi = head;
     }
 
-    // Step backwards exponentially from hi (2,000 -> 6,000 -> 18,000 -> ...) so recent fresh wallets bracket in 1-2 hops
-    let step = 2_000;
-    let lo = 0;
-    for (;;) {
-      lo = Math.max(0, hi - step);
-      if (lo === 0 || !(await touched(lo))) break;
-      hi = lo;
-      step *= 3;
-    }
+    const searchFrom = async (startHi: number, probe: (b: number) => Promise<boolean>): Promise<number> => {
+      let curHi = startHi;
+      let step = 4_096;
+      let lo = 0;
+      for (;;) {
+        lo = Math.max(0, curHi - step);
+        if (lo === 0 || !(await probe(lo))) break;
+        curHi = lo;
+        step *= 4;
+      }
+      while (curHi - lo > 1) {
+        const mid = Math.floor((lo + curHi) / 2);
+        if (await probe(mid)) curHi = mid;
+        else lo = mid;
+      }
+      return curHi;
+    };
 
-    // Binary search exact first touched block hi (lo untouched, hi touched)
-    while (hi - lo > 1) {
-      const mid = Math.floor((lo + hi) / 2);
-      if (await touched(mid)) hi = mid;
-      else lo = mid;
+    if (hiHasBal) {
+      const firstBalBlock = await searchFrom(hi, hasBal);
+      if (firstBalBlock > 0 && (await hasNonce(firstBalBlock - 1))) {
+        // Rare case: wallet had earlier activity, drained to 0 wei, then received funds again at firstBalBlock
+        hi = await searchFrom(firstBalBlock - 1, touchedFull);
+      } else {
+        hi = firstBalBlock;
+      }
+    } else {
+      hi = await searchFrom(hi, touchedFull);
     }
 
     await stepYield();
@@ -393,7 +494,7 @@ export async function findFirstFunder(wallet: string, opts: FindFirstFunderOpts 
     const valueHype = Math.round((Number(valueWei) / 1e18) * 1e6) / 1e6;
 
     // Read funder's balance right BEFORE this block (hi - 1), current nonce, and contract code in parallel
-    await stepYield();
+    await stepYield(3);
     const prevBlock = Math.max(0, hi - 1);
     const [balBeforeHex, nonceNowHex, funderCode] = await Promise.all([
       call<string>('eth_getBalance', [funder, hex(prevBlock)]).catch(() => null),
@@ -589,7 +690,7 @@ const normalizeSymbol = (s: string): string =>
   s.toLowerCase().replace(/[^a-z0-9]/g, '').trim();
 
 /**
- * Pure deterministic operator linking & grouping engine implementing all D1-operators-draft.md rules:
+ * Pure deterministic operator linking & grouping engine implementing Stage 3 D1 rules:
  * 1. Money chain: A first-funded B, both A & B are creators, A not excluded, >=80% of A's balance moved -> strong link.
  * 2. Shared first funder: non-excluded funder F first-funded creators B1 & B2 AND they share a second signal
  *    (same minute + similar amount, same normalized symbol >=3 chars, or shared sell recipient) -> link.
@@ -937,11 +1038,136 @@ export function formatWalletAge(ageMinutes: number | null | undefined): string |
 }
 
 /**
- * Formats the exact factual evidence line for the Creator check row (no points, no weight, score version stays 3).
- * Matches Letter 65, D1-operators-draft.md & Letter 75 D1.1:
- * "This wallet is 8 hours old. Its HYPE came through K creator wallets that launched T tokens, D died."
+ * Classifies an OperatorGroup's link structure for exact factual copy (D1.2):
+ * - `money_chain`: linked only by money-chain sweeps (>=80% transfers).
+ * - `shared_funder`: linked only by shared-funder transfers (with a second signal).
+ * - `mixed`: contains both money-chain sweeps and shared-funder transfers.
  */
-export function formatCreatorOperatorLine(resp: Pick<CreatorOperatorResponse, 'walletAgeMinutes' | 'fundingStatus' | 'operator' | 'chainCreatorCount'>): string | null {
+export function classifyOperatorGroupStructure(
+  operator: Pick<OperatorGroup, 'wallets' | 'links'>,
+): {
+  groupKind: OperatorGroupKind;
+  moneyChainCreatorCount: number;
+  sharedFunderOtherCount: number;
+} {
+  const moneyWallets = new Set<string>();
+  const sharedWallets = new Set<string>();
+  let hasMoney = false;
+  let hasShared = false;
+  for (const l of operator.links) {
+    if (l.rule === 'money_chain') {
+      hasMoney = true;
+      moneyWallets.add(l.fromWallet.toLowerCase());
+      moneyWallets.add(l.toWallet.toLowerCase());
+    } else if (l.rule === 'shared_funder') {
+      hasShared = true;
+      sharedWallets.add(l.fromWallet.toLowerCase());
+      sharedWallets.add(l.toWallet.toLowerCase());
+    }
+  }
+  if (hasMoney && hasShared) {
+    let extraShared = 0;
+    for (const w of operator.wallets) {
+      if (!moneyWallets.has(w.toLowerCase())) extraShared++;
+    }
+    if (extraShared === 0) {
+      // All wallets also participated in money-chain links; count distinct shared-funder peers
+      extraShared = Math.max(1, sharedWallets.size - 1);
+    }
+    return {
+      groupKind: 'mixed',
+      moneyChainCreatorCount: Math.max(1, moneyWallets.size),
+      sharedFunderOtherCount: extraShared,
+    };
+  }
+  if (hasShared) {
+    return {
+      groupKind: 'shared_funder',
+      moneyChainCreatorCount: 0,
+      sharedFunderOtherCount: Math.max(1, operator.wallets.length - 1),
+    };
+  }
+  return {
+    groupKind: 'money_chain',
+    moneyChainCreatorCount: Math.max(1, operator.wallets.length),
+    sharedFunderOtherCount: 0,
+  };
+}
+
+/**
+ * Returns true ONLY when a deep-trace stop reason proves the funding chain actually ended:
+ * 1. No direct funder (`chain_end:not_direct` / `no_funder`)
+ * 2. Earlier funder is not a creator (`non_creator_funder`)
+ * 3. Funding transfer was under 80% of funder balance (`pct_below_...`)
+ * 4. Excluded funder (infra / contract / busy non-creator wallet: `Excluded:...`)
+ * Any other stop reason (including `max_hops_200`) means the trace stopped before the chain ended.
+ */
+export function isCompleteChainEndStopReason(stopReason: string | null | undefined): boolean {
+  if (!stopReason) return false;
+  const r = stopReason.trim();
+  if (r === 'chain_end:not_direct' || r === 'no_funder') return true;
+  if (r === 'non_creator_funder') return true;
+  if (/^pct_below_\d+/.test(r)) return true;
+  if (r.startsWith('Excluded:')) return true;
+  return false;
+}
+
+/** True when a stored stop reason indicates the trace stopped early (e.g. `max_hops_200`) and the chain continues. */
+export function isTraceStopTruncated(stopReason: string | null | undefined): boolean {
+  return Boolean(stopReason && !isCompleteChainEndStopReason(stopReason));
+}
+
+/** Formats a factual OperatorCard notice explaining why a completed deep trace stopped. */
+export function formatOperatorTraceStopNote(stopReason: string | null | undefined, walletCount: number): string | null {
+  if (!stopReason) return null;
+  const r = stopReason.trim();
+  if (isTraceStopTruncated(r)) {
+    if (/^max_hops_\d+$/.test(r)) {
+      return `Trace stopped at ${walletCount} wallets; the chain continues.`;
+    }
+    return `Trace stopped at ${walletCount} wallets (${r}); the chain continues.`;
+  }
+  if (r === 'chain_end:not_direct' || r === 'no_funder') {
+    return 'Trace reached chain end: first funding was not a direct transfer.';
+  }
+  if (r === 'non_creator_funder') {
+    return 'Trace reached chain end: earlier funder has not launched tokens.';
+  }
+  if (/^pct_below_\d+/.test(r)) {
+    return 'Trace reached chain end: funding transfer was under 80% of funder balance.';
+  }
+  if (r.startsWith('Excluded:')) {
+    const clean = r.replace(/^Excluded:\s*/i, '').replace(/\.$/, '');
+    return `Trace stopped at excluded funder (${clean}).`;
+  }
+  return null;
+}
+
+/**
+ * Formats the exact factual evidence line for the Creator check row (no points, no weight, score version stays 3).
+ * Stage 3 D1 / D1.1 / D1.2 / D1.3 factual copy:
+ * - money_chain: "This wallet is 9 hours old. Its HYPE came through N creator wallets that launched T tokens, D died."
+ *   - While tracing: "Its HYPE came through N+ creator wallets that launched T tokens, D died. Still tracing."
+ *   - Stopped at cap (e.g. 200 hops): "Its HYPE came through N+ creator wallets that launched T tokens, D died." (keeps "+", drops "Still tracing.")
+ * - shared_funder: "This wallet is 9 days old. It was funded by the same wallet, within a minute, as N other creator wallets. Together they launched T tokens, D died."
+ * - mixed: money-chain sentence + "M more wallets were funded the same way."
+ * - All variants append " Still tracing." while background tracing is queued or running.
+ */
+export function formatCreatorOperatorLine(
+  resp: Pick<
+    CreatorOperatorResponse,
+    | 'walletAgeMinutes'
+    | 'fundingStatus'
+    | 'operator'
+    | 'chainCreatorCount'
+    | 'traceInProgress'
+    | 'traceTruncated'
+    | 'traceStopReason'
+    | 'groupKind'
+    | 'moneyChainCreatorCount'
+    | 'sharedFunderOtherCount'
+  >,
+): string | null {
   if (resp.fundingStatus === 'pending') return null;
   if (resp.fundingStatus === 'not_read') return 'Funding not read.';
   const ageText = formatWalletAge(resp.walletAgeMinutes);
@@ -952,8 +1178,36 @@ export function formatCreatorOperatorLine(resp: Pick<CreatorOperatorResponse, 'w
     }
     return `${agePhrase} No funding links to other creator wallets were found.`;
   }
-  const k = Math.max(1, resp.chainCreatorCount);
+  const struct = classifyOperatorGroupStructure(resp.operator);
+  const kind = resp.groupKind ?? struct.groupKind;
   const t = resp.operator.totalTokens;
   const died = resp.operator.deadTokens + resp.operator.emptiedTokens;
-  return `${agePhrase} Its HYPE came through ${k} creator ${k === 1 ? 'wallet' : 'wallets'} that launched ${t} ${t === 1 ? 'token' : 'tokens'}, ${died} died.`;
+  const tokPhrase = `${t} ${t === 1 ? 'token' : 'tokens'}`;
+  const tracing = Boolean(resp.traceInProgress);
+  const stopReason = resp.traceStopReason ?? resp.operator.traceStopReason ?? null;
+  const truncated = !tracing && Boolean(resp.traceTruncated ?? resp.operator.traceTruncated ?? isTraceStopTruncated(stopReason));
+  const showPlus = tracing || truncated;
+  const trailing = tracing ? ' Still tracing.' : '';
+
+  if (kind === 'shared_funder') {
+    const others = Math.max(1, resp.sharedFunderOtherCount ?? struct.sharedFunderOtherCount);
+    return `${agePhrase} It was funded by the same wallet, within a minute, as ${others} other creator ${others === 1 ? 'wallet' : 'wallets'}. Together they launched ${tokPhrase}, ${died} died.${trailing}`;
+  }
+
+  const mcCount = Math.max(
+    1,
+    kind === 'mixed'
+      ? (resp.moneyChainCreatorCount ?? struct.moneyChainCreatorCount)
+      : (resp.chainCreatorCount || resp.moneyChainCreatorCount || struct.moneyChainCreatorCount),
+  );
+  const mcWalletPhrase = showPlus
+    ? `${mcCount}+ creator wallets`
+    : `${mcCount} creator ${mcCount === 1 ? 'wallet' : 'wallets'}`;
+  const base = `${agePhrase} Its HYPE came through ${mcWalletPhrase} that launched ${tokPhrase}, ${died} died.`;
+
+  if (kind === 'mixed') {
+    const more = Math.max(1, resp.sharedFunderOtherCount ?? struct.sharedFunderOtherCount);
+    return `${base} ${more} more ${more === 1 ? 'wallet was' : 'wallets were'} funded the same way.${trailing}`;
+  }
+  return `${base}${trailing}`;
 }

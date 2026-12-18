@@ -1,34 +1,57 @@
-// Stage 3 Part D1: Lowest-priority background operator discovery engine.
-// Never blocks /v1/scan, yields completely to active visitor scans, persists first-funder results forever,
-// and keeps neutral Operator #XXXX IDs valid across group merges via aliases.
-import type { CreatorOperatorResponse, FirstFunderRecord, OperatorGroup } from '../../src/lib/types';
+// Stage 3 Part D1 / D1.1 / D1.2 / D1.3: Lowest-priority background operator discovery engine.
+// Never blocks /v1/scan, yields completely to active visitor scans (per-step + quiet window),
+// persists first-funder results forever, refreshes all-time launch counts at most once a day,
+// runs at most ONE resumable deep chain trace (up to 200 hops) at a time in oldest-first FIFO order
+// capped at ~60 RPC calls/min, stores stop reasons, and keeps neutral Operator #XXXX IDs valid via aliases.
+import type {
+  CreatorOperatorResponse,
+  FirstFunderRecord,
+  OperatorGroup,
+  OperatorTraceJob,
+} from '../../src/lib/types';
 import {
+  classifyOperatorGroupStructure,
   evaluateOperators,
   EXCLUDED_INFRA_ADDRESSES,
   excludedFunderReason,
   findFirstFunder,
   formatCreatorOperatorLine,
+  isTraceStopTruncated,
   OPERATOR_RULES,
-  readFunderAllTimeLaunchCount,
+  readFunderAllTimeLaunches,
+  type AllTimeLaunchEntry,
   type CreatorLaunchInfo,
   type FindFirstFunderOpts,
 } from '../../src/scan/operators';
+import { blockNumber, blockTimestamp } from '../../src/chain/rpc';
+import { multicall3 } from '../../src/chain/multicall';
+import { readCreatorTokenFates } from '../../src/chain/poolState';
+import { decodeString } from '../../src/scan/scanToken';
+import { short } from '../../src/lib/address';
 import type { AppStore } from '../types';
 import { runWithRpcPriority } from './rpcPriority';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, Math.max(0, ms)));
+const MAX_ENRICH_TOKENS_PER_WALLET = 50;
 
 export interface OperatorEngineOpts {
   store: AppStore;
   shouldYield?: () => boolean;
   isIdle?: () => boolean;
   maxQueue?: number;
+  /** Fast initial hop limit before handing off to persistent background deep tracing (default 12). */
   maxAutoHops?: number;
+  /** Maximum total hops for persistent resumable background deep tracing (default 200). */
+  maxDeepHops?: number;
+  /** Maximum RPC calls per minute budget for background deep tracing (default 60; 0 disables cap for fast unit tests). */
+  maxDeepRpcPerMin?: number;
   /** Quiet window (ms) to keep yielding after a visitor scan ends so consecutive visitor scans are never interrupted. */
   quietAfterUserMs?: number;
   findFunderFn?: (wallet: string, opts?: FindFirstFunderOpts) => Promise<FirstFunderRecord>;
   /** Optional custom all-time launch-count reader for tests (defaults to on-chain Montra/Eleos/Ascend reader). */
   getLaunchCountFn?: (funder: string) => Promise<number | null>;
+  /** Optional custom creator launch enricher for tests (defaults to on-chain Montra/Eleos + PoolManager.extsload). */
+  enrichLaunchesFn?: (wallet: string) => Promise<CreatorLaunchInfo[]>;
   log?: (event: string, extra?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -36,33 +59,76 @@ export interface OperatorEngineOpts {
 export function createOperatorEngine(opts: OperatorEngineOpts) {
   const shouldYield = opts.shouldYield ?? (() => false);
   const maxQueue = opts.maxQueue ?? 300;
-  const maxAutoHops = opts.maxAutoHops ?? 12;
+  const maxAutoHops = opts.maxAutoHops ?? OPERATOR_RULES.initialAutoHops;
+  const maxDeepHops = opts.maxDeepHops ?? OPERATOR_RULES.maxDeepTraceHops;
+  const maxDeepRpcPerMin = opts.maxDeepRpcPerMin ?? OPERATOR_RULES.deepTraceMaxRpcPerMin;
   const quietAfterUserMs = opts.quietAfterUserMs ?? 2_000;
   const findFunder = opts.findFunderFn ?? findFirstFunder;
+  const isMockMode = Boolean(opts.findFunderFn) && !opts.enrichLaunchesFn;
   const now = opts.now ?? Date.now;
 
   let stopped = false;
   let working = false;
+  let deepWorking = false;
   let lastBusyAt = 0;
-  const pendingQueue: Array<{ wallet: string; hintBlock: number | null; hopsLeft: number }> = [];
+  let nextDeepRpcAt = 0;
+  let activeDeepTraceRoot: string | null = null;
+  const deepRpcLogMs: number[] = [];
+  const pendingQueue: Array<{
+    wallet: string;
+    hintBlock: number | null;
+    hopsLeft: number;
+    rootWallet: string;
+    hopsDone: number;
+    isChainTrace: boolean;
+  }> = [];
   const queuedSet = new Set<string>();
   const inFlightSet = new Set<string>();
+  const inFlightTraceJobs = new Set<{ wallet: string; rootWallet: string }>();
   const retryAfterByWallet = new Map<string, number>();
   // D1.1: Daily per-funder cache of all-time on-chain launch count (refreshed at most once a day).
-  const funderLaunchCache = new Map<string, { count: number; readAt: number }>();
+  const funderLaunchCache = new Map<string, { count: number; launches?: AllTimeLaunchEntry[]; readAt: number }>();
+  const enrichedWallets = new Set<string>();
+  const pendingTraceJobs = new Map<string, OperatorTraceJob>();
+  const finishedTraceJobs = new Map<string, OperatorTraceJob>();
 
   let cachedGroups: OperatorGroup[] = [];
   let walletToGroup = new Map<string, OperatorGroup>();
   let aliasMap = new Map<string, string>();
   let groupsLoaded = false;
+  let cachedHead: { block: number; ts: number; atMs: number } | null = null;
+
+  function pruneDeepRpcLog(nowMs: number): void {
+    const cutoff = nowMs - 60_000;
+    while (deepRpcLogMs.length > 0 && deepRpcLogMs[0] < cutoff) {
+      deepRpcLogMs.shift();
+    }
+  }
+
+  function sortDeepJobsFifo(jobs: Iterable<OperatorTraceJob>): OperatorTraceJob[] {
+    return [...jobs].sort((a, b) => {
+      const sa = a.status === 'running' ? 0 : 1;
+      const sb = b.status === 'running' ? 0 : 1;
+      if (sa !== sb) return sa - sb;
+      const ca = a.createdAt ?? a.updatedAt;
+      const cb = b.createdAt ?? b.updatedAt;
+      if (ca !== cb) return ca - cb;
+      return a.rootWallet.localeCompare(b.rootWallet);
+    });
+  }
 
   async function ensureLoaded(): Promise<void> {
     if (groupsLoaded) return;
     groupsLoaded = true;
-    const [gs, als, existingFunders] = await Promise.all([
+    const [gs, als, existingFunders, allJobs] = await Promise.all([
       opts.store.listOperatorGroups ? opts.store.listOperatorGroups().catch(() => []) : Promise.resolve([]),
       opts.store.listOperatorAliases ? opts.store.listOperatorAliases().catch(() => new Map<string, string>()) : Promise.resolve(new Map<string, string>()),
       opts.store.listFirstFunders ? opts.store.listFirstFunders().catch(() => []) : Promise.resolve([]),
+      opts.store.listAllOperatorTraceJobs
+        ? opts.store.listAllOperatorTraceJobs().catch(() => [])
+        : opts.store.listRunningOperatorTraceJobs
+          ? opts.store.listRunningOperatorTraceJobs().catch(() => [])
+          : Promise.resolve([]),
     ]);
     cachedGroups = gs;
     aliasMap = als;
@@ -79,27 +145,24 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         }
       }
     }
-  }
-
-  async function resolveFunderLaunchCount(funder: string): Promise<number | null> {
-    const f = funder.toLowerCase();
-    const nowS = Math.floor(now() / 1000);
-    const cached = funderLaunchCache.get(f);
-    if (cached && nowS - cached.readAt < OPERATOR_RULES.launchCountRefreshSec) {
-      return cached.count;
+    let sawRunning = false;
+    for (const j of sortDeepJobsFifo(allJobs)) {
+      const k = j.rootWallet.toLowerCase();
+      if (j.status === 'done') {
+        finishedTraceJobs.set(k, { ...j, rootWallet: k, nextWallet: j.nextWallet.toLowerCase() });
+      } else {
+        // Guarantee at most ONE 'running' job even when upgrading from pre-D1.3 DB rows
+        const normalizedStatus: 'running' | 'queued' = j.status === 'running' && !sawRunning ? 'running' : 'queued';
+        if (normalizedStatus === 'running') sawRunning = true;
+        pendingTraceJobs.set(k, {
+          ...j,
+          rootWallet: k,
+          nextWallet: j.nextWallet.toLowerCase(),
+          status: normalizedStatus,
+          createdAt: j.createdAt ?? j.updatedAt,
+        });
+      }
     }
-    const count = opts.getLaunchCountFn
-      ? await opts.getLaunchCountFn(f).catch(() => null)
-      : await readFunderAllTimeLaunchCount(f, {
-          beforeStep: yieldIfBusy,
-          nowSec: () => Math.floor(now() / 1000),
-          forceRefresh: Boolean(cached),
-        }).catch(() => null);
-    if (count !== null) {
-      if (funderLaunchCache.size > 10_000) funderLaunchCache.clear();
-      funderLaunchCache.set(f, { count, readAt: nowS });
-    }
-    return count;
   }
 
   async function yieldIfBusy(): Promise<void> {
@@ -115,6 +178,211 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       }
       break;
     }
+  }
+
+  /**
+   * D1.3: Cooperative yield + ~60 calls/min leaky-bucket pacer for background deep tracing.
+   * Sleeps in <= 250 ms slices so active visitor scans or stop() always take precedence immediately.
+   */
+  async function paceDeepRpc(calls = 1): Promise<void> {
+    await yieldIfBusy();
+    if (stopped) return;
+    const weight = Math.max(1, Math.trunc(calls));
+    if (maxDeepRpcPerMin <= 0) {
+      const ts = now();
+      for (let i = 0; i < weight; i++) deepRpcLogMs.push(ts);
+      pruneDeepRpcLog(ts);
+      return;
+    }
+    const gapMs = Math.ceil(60_000 / maxDeepRpcPerMin);
+    while (!stopped) {
+      await yieldIfBusy();
+      if (stopped) return;
+      const waitMs = nextDeepRpcAt - now();
+      if (waitMs <= 0) break;
+      await sleep(Math.min(250, waitMs));
+    }
+    if (!stopped) {
+      const ts = now();
+      nextDeepRpcAt = Math.max(ts, nextDeepRpcAt) + gapMs * weight;
+      for (let i = 0; i < weight; i++) deepRpcLogMs.push(ts);
+      pruneDeepRpcLog(ts);
+    }
+  }
+
+  async function resolveFunderLaunchCount(
+    funder: string,
+    stepFn: (calls?: number) => Promise<void> = yieldIfBusy,
+  ): Promise<number | null> {
+    const f = funder.toLowerCase();
+    const nowS = Math.floor(now() / 1000);
+    const cached = funderLaunchCache.get(f);
+    if (cached && nowS - cached.readAt < OPERATOR_RULES.launchCountRefreshSec) {
+      return cached.count;
+    }
+    if (opts.getLaunchCountFn) {
+      const count = await opts.getLaunchCountFn(f).catch(() => null);
+      if (count !== null) {
+        if (funderLaunchCache.size > 10_000) funderLaunchCache.clear();
+        funderLaunchCache.set(f, { count, readAt: nowS });
+      }
+      return count;
+    }
+    const { block: headBlk } = await getHeadFresh(stepFn).catch(() => ({ block: 0 }));
+    const res = await readFunderAllTimeLaunches(f, {
+      beforeStep: stepFn,
+      nowSec: () => Math.floor(now() / 1000),
+      forceRefresh: Boolean(cached),
+      headBlock: headBlk || undefined,
+    }).catch(() => null);
+    if (res !== null) {
+      if (funderLaunchCache.size > 10_000) funderLaunchCache.clear();
+      funderLaunchCache.set(f, { count: res.count, launches: res.launches, readAt: nowS });
+      return res.count;
+    }
+    return null;
+  }
+
+  async function getHeadFresh(stepFn: (calls?: number) => Promise<void> = yieldIfBusy): Promise<{ block: number; ts: number }> {
+    if (cachedHead && now() - cachedHead.atMs < 30_000) {
+      return { block: cachedHead.block, ts: cachedHead.ts };
+    }
+    await stepFn(1);
+    const blk = await blockNumber();
+    await stepFn(1);
+    const ts = await blockTimestamp(blk).catch(() => Math.floor(now() / 1000));
+    cachedHead = { block: blk, ts, atMs: now() };
+    return { block: blk, ts };
+  }
+
+  /**
+   * D1.2 / D1.3: Discovers & stores a creator wallet's Montra/Eleos launches (with batched symbols & on-chain pool state)
+   * into `operator_creator_launches` so deep chains (> 48 h old or cold DB) report full token & death counts.
+   * Strictly runs at watch24 priority and yields/paces via `stepFn` before every RPC call.
+   */
+  async function enrichCreatorLaunches(
+    wallet: string,
+    stepFn: (calls?: number) => Promise<void> = yieldIfBusy,
+  ): Promise<void> {
+    const w = wallet.toLowerCase();
+    if (stopped || enrichedWallets.has(w)) return;
+    if (!opts.store.upsertOperatorCreatorLaunches) return;
+    if (isMockMode) {
+      enrichedWallets.add(w);
+      return;
+    }
+
+    if (opts.enrichLaunchesFn) {
+      const custom = await opts.enrichLaunchesFn(w).catch(() => []);
+      if (custom.length) {
+        await opts.store.upsertOperatorCreatorLaunches(custom).catch(() => {});
+      }
+      enrichedWallets.add(w);
+      return;
+    }
+
+    try {
+      await yieldIfBusy();
+      if (stopped) return;
+      const nowS = Math.floor(now() / 1000);
+      let entries = funderLaunchCache.get(w)?.launches;
+      if (!entries) {
+        const { block: headBlk } = await runWithRpcPriority('watch24', () => getHeadFresh(stepFn)).catch(() => ({ block: 0 }));
+        const res = await runWithRpcPriority('watch24', () =>
+          readFunderAllTimeLaunches(w, {
+            beforeStep: stepFn,
+            nowSec: () => Math.floor(now() / 1000),
+            headBlock: headBlk || undefined,
+          }),
+        );
+        if (!res) return;
+        funderLaunchCache.set(w, { count: res.count, launches: res.launches, readAt: nowS });
+        entries = res.launches;
+      }
+      if (!entries.length) {
+        enrichedWallets.add(w);
+        return;
+      }
+
+      // Skip tokens that already have measured liquidity/outcome stored in radar_launches or operator_creator_launches
+      const existing = opts.store.listCreatorLaunchesForOperators
+        ? await opts.store.listCreatorLaunchesForOperators([w]).catch(() => [])
+        : [];
+      const existingByTok = new Map(existing.map((x) => [x.token.toLowerCase(), x]));
+      const sorted = [...entries].sort((a, b) => b.block - a.block);
+      const missing = sorted
+        .filter((e) => {
+          const hit = existingByTok.get(e.token.toLowerCase());
+          return !hit || (hit.liquidityUsd === null && hit.quoteLiquidityUsd === null && !hit.hasDiedEvent && !hit.hasEmptiedEvent);
+        })
+        .slice(0, MAX_ENRICH_TOKENS_PER_WALLET);
+
+      if (!missing.length) {
+        enrichedWallets.add(w);
+        return;
+      }
+
+      await stepFn(1);
+      if (stopped) return;
+      const symRes = await runWithRpcPriority('watch24', () =>
+        multicall3(missing.map((m) => ({ target: m.token, callData: '0x95d89b41' }))),
+      ).catch(() => []);
+
+      const { block: headBlk, ts: headTs } = await runWithRpcPriority('watch24', () => getHeadFresh(stepFn));
+      await stepFn(2);
+      if (stopped) return;
+      const fates = await runWithRpcPriority('watch24', () =>
+        readCreatorTokenFates(
+          missing.map((m) => ({ token: m.token, launchpad: m.launchpad, block: m.block, timestamp: m.timestamp || undefined })),
+          headBlk,
+          headTs,
+          { budgetMs: 10_000, maxSwapChecks: 0 },
+        ),
+      ).catch(() => []);
+      const fateByTok = new Map(fates.map((f) => [f.token.toLowerCase(), f]));
+
+      const toStore: CreatorLaunchInfo[] = missing.map((m, idx) => {
+        const sym = symRes[idx]?.success ? decodeString(symRes[idx].returnData) : '';
+        const f = fateByTok.get(m.token.toLowerCase());
+        const twoSided = f?.twoSidedUsd ?? null;
+        const quoteUsd = f?.quoteUsd ?? null;
+        const isEmptied = (quoteUsd !== null && quoteUsd < 1) || (twoSided !== null && twoSided < 1);
+        const isDied = f?.outcome === 'died';
+        return {
+          token: m.token.toLowerCase(),
+          symbol: sym || existingByTok.get(m.token.toLowerCase())?.symbol || short(m.token),
+          launchpad: m.launchpad,
+          creator: w,
+          block: m.block,
+          timestamp: m.timestamp,
+          liquidityUsd: twoSided,
+          quoteLiquidityUsd: quoteUsd,
+          hasDiedEvent: isDied && !isEmptied,
+          hasEmptiedEvent: isEmptied,
+        };
+      });
+
+      if (toStore.length) {
+        await opts.store.upsertOperatorCreatorLaunches(toStore).catch(() => {});
+      }
+      enrichedWallets.add(w);
+    } catch {
+      // Non-fatal: will retry if wallet is revisited
+    }
+  }
+
+  function findFinishedTraceForGroup(group: OperatorGroup | null): OperatorTraceJob | null {
+    if (!group) return null;
+    const set = new Set(group.wallets.map((x) => x.toLowerCase()));
+    let best: OperatorTraceJob | null = null;
+    for (const job of finishedTraceJobs.values()) {
+      if (set.has(job.rootWallet) || set.has(job.nextWallet)) {
+        if (!best || job.updatedAt > best.updatedAt || job.hopsDone > best.hopsDone) {
+          best = job;
+        }
+      }
+    }
+    return best;
   }
 
   async function rebuildGroups(extraLaunches?: CreatorLaunchInfo[]): Promise<OperatorGroup[]> {
@@ -138,6 +406,17 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       nowSec: Math.floor(now() / 1000),
     });
 
+    // Attach stored trace stop reason / truncation status to settled groups so OperatorCard & API expose it cleanly
+    for (const g of evalRes.groups) {
+      if (!isTraceActiveFor(g.anchorWallet, g)) {
+        const doneJob = findFinishedTraceForGroup(g);
+        if (doneJob?.stopReason) {
+          g.traceStopReason = doneJob.stopReason;
+          g.traceTruncated = isTraceStopTruncated(doneJob.stopReason);
+        }
+      }
+    }
+
     cachedGroups = evalRes.groups;
     walletToGroup = evalRes.walletToGroup;
     aliasMap = evalRes.aliases;
@@ -151,7 +430,11 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     return evalRes.groups;
   }
 
-  async function readAndStoreFunder(wallet: string, hintBlock: number | null): Promise<FirstFunderRecord> {
+  async function readAndStoreFunder(
+    wallet: string,
+    hintBlock: number | null,
+    stepFn: (calls?: number) => Promise<void> = yieldIfBusy,
+  ): Promise<FirstFunderRecord> {
     const w = wallet.toLowerCase();
     const nowS = Math.floor(now() / 1000);
     const existing = opts.store.getFirstFunder ? await opts.store.getFirstFunder(w).catch(() => null) : null;
@@ -166,7 +449,7 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         const age = existing.funderLaunchCountAt ? nowS - existing.funderLaunchCountAt : Number.MAX_SAFE_INTEGER;
         if (existing.funderLaunchCount === null || existing.funderLaunchCount === undefined || age >= OPERATOR_RULES.launchCountRefreshSec) {
           await yieldIfBusy();
-          const count = await runWithRpcPriority('watch24', () => resolveFunderLaunchCount(existing.funder!));
+          const count = await runWithRpcPriority('watch24', () => resolveFunderLaunchCount(existing.funder!, stepFn));
           if (count !== null) {
             const updated: FirstFunderRecord = {
               ...existing,
@@ -187,13 +470,15 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       findFunder(w, {
         hintBlock,
         nowSec: () => Math.floor(now() / 1000),
-        beforeStep: yieldIfBusy,
-        getLaunchCountFn: resolveFunderLaunchCount,
+        beforeStep: stepFn,
+        getLaunchCountFn: (f) => resolveFunderLaunchCount(f, stepFn),
       }),
     );
     if (rec.funder && rec.funderLaunchCount !== null && rec.funderLaunchCount !== undefined) {
+      const prev = funderLaunchCache.get(rec.funder.toLowerCase());
       funderLaunchCache.set(rec.funder.toLowerCase(), {
         count: rec.funderLaunchCount,
+        launches: prev?.launches,
         readAt: rec.funderLaunchCountAt ?? nowS,
       });
     }
@@ -208,6 +493,212 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     return rec;
   }
 
+  async function saveTraceJob(job: OperatorTraceJob): Promise<void> {
+    const k = job.rootWallet.toLowerCase();
+    const prev = pendingTraceJobs.get(k) ?? finishedTraceJobs.get(k);
+    const normalized: OperatorTraceJob = {
+      ...job,
+      rootWallet: k,
+      nextWallet: job.nextWallet.toLowerCase(),
+      createdAt: prev?.createdAt ?? job.createdAt ?? job.updatedAt,
+    };
+    if (normalized.status === 'done') {
+      pendingTraceJobs.delete(k);
+      finishedTraceJobs.set(k, normalized);
+    } else {
+      finishedTraceJobs.delete(k);
+      pendingTraceJobs.set(k, normalized);
+    }
+    if (opts.store.upsertOperatorTraceJob) {
+      await opts.store.upsertOperatorTraceJob(normalized).catch(() => {});
+    }
+  }
+
+  async function startOrContinueDeepTrace(rootWallet: string, nextWallet: string, hintBlock: number | null, hopsDone: number): Promise<void> {
+    if (stopped || maxDeepHops <= hopsDone) return;
+    const root = rootWallet.toLowerCase();
+    const next = nextWallet.toLowerCase();
+    if (finishedTraceJobs.has(root) || pendingTraceJobs.has(root)) return;
+    const existing = opts.store.getOperatorTraceJob ? await opts.store.getOperatorTraceJob(root).catch(() => null) : null;
+    if (existing && existing.status === 'done') {
+      finishedTraceJobs.set(root, existing);
+      return;
+    }
+    // Deduplicate against another active/queued job already tracing the same chain/group
+    const grp = walletToGroup.get(root) ?? walletToGroup.get(next) ?? null;
+    const grpSet = grp ? new Set(grp.wallets.map((x) => x.toLowerCase())) : null;
+    for (const pj of pendingTraceJobs.values()) {
+      if (pj.nextWallet === next || (grpSet && (grpSet.has(pj.rootWallet) || grpSet.has(pj.nextWallet)))) {
+        return;
+      }
+    }
+    const nowS = Math.floor(now() / 1000);
+    const job: OperatorTraceJob = {
+      rootWallet: root,
+      nextWallet: next,
+      hintBlock,
+      hopsDone,
+      maxHops: maxDeepHops,
+      status: 'queued',
+      stopReason: null,
+      createdAt: existing?.createdAt ?? nowS,
+      updatedAt: nowS,
+    };
+    await saveTraceJob(job);
+    void pumpDeepTraces();
+  }
+
+  async function buildVisitedForRoot(rootWallet: string, stopAtWallet?: string): Promise<Set<string>> {
+    const root = rootWallet.toLowerCase();
+    const stopAt = stopAtWallet?.toLowerCase();
+    const visited = new Set<string>([root]);
+    if (stopAt && root === stopAt) return visited;
+    if (!opts.store.listFirstFunders) return visited;
+    const all = await opts.store.listFirstFunders().catch(() => []);
+    const byW = new Map(all.map((f) => [f.wallet.toLowerCase(), f]));
+    let cur = root;
+    for (let i = 0; i < maxDeepHops + 5; i++) {
+      if (stopAt && cur === stopAt) break;
+      const rec = byW.get(cur);
+      if (!rec?.funder) break;
+      const nxt = rec.funder.toLowerCase();
+      if (visited.has(nxt)) break;
+      visited.add(nxt);
+      cur = nxt;
+    }
+    return visited;
+  }
+
+  /**
+   * D1.2 / D1.3: Single-worker background deep-trace continuation loop (hops 13..200).
+   * - At most ONE deep trace runs at a time; others stay `queued` in oldest-first FIFO order.
+   * - Rate-capped to `maxDeepRpcPerMin` (~60 calls/min) and yields immediately to visitor scans.
+   * - Persists progress + stop reason after every hop so restarts resume cleanly without re-reading earlier hops.
+   */
+  async function pumpDeepTraces(): Promise<void> {
+    if (deepWorking || stopped) return;
+    deepWorking = true;
+    try {
+      await ensureLoaded();
+      while (!stopped && pendingTraceJobs.size > 0) {
+        const job = sortDeepJobsFifo(pendingTraceJobs.values())[0];
+        if (!job) break;
+        activeDeepTraceRoot = job.rootWallet;
+        if (job.status !== 'running') {
+          await saveTraceJob({ ...job, status: 'running', updatedAt: Math.floor(now() / 1000) });
+        }
+        const visited = await buildVisitedForRoot(job.rootWallet, job.nextWallet);
+        let cur = job.nextWallet.toLowerCase();
+        let hi = job.hintBlock;
+        let hopsDone = job.hopsDone;
+        let hopsSinceRebuild = 0;
+        let finishedJob = false;
+
+        try {
+          while (!stopped && hopsDone < job.maxHops) {
+            await yieldIfBusy();
+            if (stopped) break;
+            // Meter every deep-trace hop (even in mock tests where findFunderFn may not invoke beforeStep)
+            if (isMockMode) {
+              await paceDeepRpc(1);
+              if (stopped) break;
+            }
+
+            // Ensure current wallet's own launches are captured too
+            await enrichCreatorLaunches(cur, paceDeepRpc);
+            if (stopped) break;
+
+            const rec = await readAndStoreFunder(cur, hi, paceDeepRpc);
+            if (stopped) break;
+
+            visited.add(cur);
+            hopsDone++;
+            hopsSinceRebuild++;
+
+            let stopReason: string | null = null;
+            if (rec.status === 'not_read') {
+              // Transient RPC error: keep job running for retry after brief pause instead of permanently truncating
+              await sleep(2_000);
+              hopsDone--;
+              break;
+            }
+            if (rec.status !== 'found' || !rec.funder) {
+              stopReason = `chain_end:${rec.status}`;
+            } else {
+              const nxt = rec.funder.toLowerCase();
+              const knownCreators = opts.store.listCreatorLaunchesForOperators
+                ? await opts.store.listCreatorLaunchesForOperators([nxt]).catch(() => [])
+                : [];
+              const nextIsCreator = (rec.funderLaunchCount ?? 0) > 0 || knownCreators.length > 0;
+              const excl = excludedFunderReason(nxt, {
+                nonceNow: rec.funderNonceNow,
+                isCreator: nextIsCreator,
+                isContract: rec.funderIsContract,
+              });
+              if (excl) {
+                stopReason = excl;
+              } else if (visited.has(nxt)) {
+                stopReason = 'cycle';
+              } else if (!nextIsCreator) {
+                stopReason = 'non_creator_funder';
+              } else if (rec.funderPctMoved === null || rec.funderPctMoved < OPERATOR_RULES.moneyChainMinPct) {
+                stopReason = `pct_below_${OPERATOR_RULES.moneyChainMinPct}`;
+              } else {
+                // Also enrich the funder wallet's launches so even the final root wallet's tokens are counted
+                await enrichCreatorLaunches(nxt, paceDeepRpc);
+                cur = nxt;
+                hi = rec.block;
+              }
+            }
+
+            if (!stopReason && hopsDone >= job.maxHops) {
+              stopReason = `max_hops_${job.maxHops}`;
+            }
+
+            const updatedJob: OperatorTraceJob = {
+              rootWallet: job.rootWallet,
+              nextWallet: cur,
+              hintBlock: hi,
+              hopsDone,
+              maxHops: job.maxHops,
+              status: stopReason ? 'done' : 'running',
+              stopReason,
+              createdAt: job.createdAt,
+              updatedAt: Math.floor(now() / 1000),
+            };
+            await saveTraceJob(updatedJob);
+
+            if (stopReason || hopsSinceRebuild >= 3) {
+              hopsSinceRebuild = 0;
+              await rebuildGroups();
+            }
+
+            if (stopReason) {
+              finishedJob = true;
+              opts.log?.('operator_deep_trace_done', {
+                rootWallet: job.rootWallet,
+                hopsDone,
+                stopReason,
+                truncated: isTraceStopTruncated(stopReason),
+              });
+              break;
+            }
+            if (!stopped) await sleep(150);
+          }
+        } finally {
+          if (finishedJob || stopped) {
+            activeDeepTraceRoot = null;
+          }
+        }
+
+        if (stopped) break;
+      }
+    } finally {
+      activeDeepTraceRoot = null;
+      deepWorking = false;
+    }
+  }
+
   async function pump(): Promise<void> {
     if (working || stopped) return;
     working = true;
@@ -219,38 +710,49 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         const job = pendingQueue.shift()!;
         queuedSet.delete(job.wallet);
         inFlightSet.add(job.wallet);
+        const traceEntry = job.isChainTrace ? { wallet: job.wallet, rootWallet: job.rootWallet } : null;
+        if (traceEntry) inFlightTraceJobs.add(traceEntry);
         try {
+          await enrichCreatorLaunches(job.wallet);
           const rec = await readAndStoreFunder(job.wallet, job.hintBlock);
           // Follow strong money-chain hops backwards through creator funders automatically
           if (
+            job.isChainTrace &&
             rec.status === 'found' &&
             rec.funder &&
-            job.hopsLeft > 0 &&
             rec.funderPctMoved !== null &&
             rec.funderPctMoved >= OPERATOR_RULES.moneyChainMinPct
           ) {
             const nextWallet = rec.funder.toLowerCase();
             const knownCreators = opts.store.listCreatorLaunchesForOperators
-              ? await opts.store.listCreatorLaunchesForOperators().catch(() => [])
+              ? await opts.store.listCreatorLaunchesForOperators([nextWallet]).catch(() => [])
               : [];
-            const nextIsCreator =
-              (rec.funderLaunchCount ?? 0) > 0 ||
-              knownCreators.some((l) => l.creator.toLowerCase() === nextWallet);
+            const nextIsCreator = (rec.funderLaunchCount ?? 0) > 0 || knownCreators.length > 0;
             if (
+              nextIsCreator &&
               !excludedFunderReason(nextWallet, {
                 nonceNow: rec.funderNonceNow,
                 isCreator: nextIsCreator,
                 isContract: rec.funderIsContract,
               })
             ) {
-              const existingNext = opts.store.getFirstFunder ? await opts.store.getFirstFunder(nextWallet).catch(() => null) : null;
-              if (!existingNext && !queuedSet.has(nextWallet) && !inFlightSet.has(nextWallet) && pendingQueue.length < maxQueue) {
-                queuedSet.add(nextWallet);
-                pendingQueue.unshift({
-                  wallet: nextWallet,
-                  hintBlock: rec.block,
-                  hopsLeft: job.hopsLeft - 1,
-                });
+              await enrichCreatorLaunches(nextWallet);
+              if (job.hopsLeft > 0) {
+                const existingNext = opts.store.getFirstFunder ? await opts.store.getFirstFunder(nextWallet).catch(() => null) : null;
+                if (!existingNext && !queuedSet.has(nextWallet) && !inFlightSet.has(nextWallet) && pendingQueue.length < maxQueue) {
+                  queuedSet.add(nextWallet);
+                  pendingQueue.unshift({
+                    wallet: nextWallet,
+                    hintBlock: rec.block,
+                    hopsLeft: job.hopsLeft - 1,
+                    rootWallet: job.rootWallet,
+                    hopsDone: job.hopsDone + 1,
+                    isChainTrace: true,
+                  });
+                }
+              } else if (job.hopsDone + 1 < maxDeepHops) {
+                // Hand off cleanly from the 12-hop fast answer to persistent resumable background deep tracing (up to 200 hops)
+                await startOrContinueDeepTrace(job.rootWallet, nextWallet, rec.block, job.hopsDone + 1);
               }
             }
           }
@@ -261,6 +763,7 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
           opts.log?.('operator_lookup_error', { wallet: job.wallet, error: String((e as Error)?.message ?? e).slice(0, 140) });
         } finally {
           inFlightSet.delete(job.wallet);
+          if (traceEntry) inFlightTraceJobs.delete(traceEntry);
         }
         if (pendingQueue.length > 0 && !stopped) await sleep(200);
       }
@@ -269,7 +772,14 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     }
   }
 
-  function enqueue(wallet: string, hintBlock: number | null = null, hopsLeft = maxAutoHops): boolean {
+  function enqueue(
+    wallet: string,
+    hintBlock: number | null = null,
+    hopsLeft = maxAutoHops,
+    rootWallet?: string,
+    hopsDone = 0,
+    isChainTrace = true,
+  ): boolean {
     if (stopped) return false;
     const w = wallet.toLowerCase();
     const retryAt = retryAfterByWallet.get(w) ?? 0;
@@ -277,9 +787,34 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     if (queuedSet.has(w) || inFlightSet.has(w)) return false;
     if (pendingQueue.length >= maxQueue) return false;
     queuedSet.add(w);
-    pendingQueue.push({ wallet: w, hintBlock, hopsLeft });
+    pendingQueue.push({
+      wallet: w,
+      hintBlock,
+      hopsLeft,
+      rootWallet: (rootWallet ?? w).toLowerCase(),
+      hopsDone,
+      isChainTrace,
+    });
     void pump();
     return true;
+  }
+
+  function isTraceActiveFor(wallet: string, group: OperatorGroup | null): boolean {
+    const w = wallet.toLowerCase();
+    const groupSet = new Set<string>(group ? group.wallets.map((x) => x.toLowerCase()) : [w]);
+    groupSet.add(w);
+    for (const q of pendingQueue) {
+      if (q.isChainTrace && (groupSet.has(q.wallet) || groupSet.has(q.rootWallet))) return true;
+    }
+    for (const inf of inFlightTraceJobs) {
+      if (groupSet.has(inf.wallet) || groupSet.has(inf.rootWallet)) return true;
+    }
+    for (const job of pendingTraceJobs.values()) {
+      if ((job.status === 'running' || job.status === 'queued') && (groupSet.has(job.rootWallet) || groupSet.has(job.nextWallet))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function buildCreatorResponse(wallet: string, rec: FirstFunderRecord | null, pending: boolean): CreatorOperatorResponse {
@@ -296,7 +831,11 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         ? 'pending'
         : 'not_read';
 
-    // Count creator wallets in the operator chain (preferring upstream+self or total group wallets)
+    const struct = group ? classifyOperatorGroupStructure(group) : null;
+    const traceInProgress = group ? isTraceActiveFor(w, group) : false;
+    const doneJob = !traceInProgress ? findFinishedTraceForGroup(group) : null;
+    const traceStopReason = !traceInProgress ? (group?.traceStopReason ?? doneJob?.stopReason ?? null) : null;
+    const traceTruncated = !traceInProgress && Boolean(group?.traceTruncated ?? isTraceStopTruncated(traceStopReason));
     const chainCreatorCount = group ? group.wallets.length : 0;
     const funderIsCreator = Boolean(
       (rec?.funderLaunchCount ?? 0) > 0 ||
@@ -320,12 +859,27 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       chainCreatorCount,
       summaryLine: null,
       excludedFunderReason: exclReason,
+      traceInProgress,
+      traceTruncated,
+      traceStopReason,
+      groupKind: struct?.groupKind ?? null,
+      moneyChainCreatorCount: struct?.moneyChainCreatorCount ?? 0,
+      sharedFunderOtherCount: struct?.sharedFunderOtherCount ?? 0,
     };
     resp.summaryLine = formatCreatorOperatorLine(resp);
     return resp;
   }
 
   return {
+    /** Resumes any in-progress or queued deep chain traces persisted in DB before a restart. */
+    start() {
+      void ensureLoaded().then(() => {
+        if (!stopped && pendingTraceJobs.size > 0) {
+          void pumpDeepTraces();
+        }
+      });
+    },
+
     /** Non-blocking read: returns stored facts immediately, or queues lowest-priority background lookup and returns `pending`. */
     async getCreatorOperator(wallet: string, optsIn: { hintBlock?: number | null; enqueueIfMissing?: boolean } = {}): Promise<CreatorOperatorResponse> {
       await ensureLoaded();
@@ -343,13 +897,29 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
           const nowS = Math.floor(now() / 1000);
           const age = stored.funderLaunchCountAt ? nowS - stored.funderLaunchCountAt : Number.MAX_SAFE_INTEGER;
           if (stored.funderLaunchCount === null || stored.funderLaunchCount === undefined || age >= OPERATOR_RULES.launchCountRefreshSec) {
-            enqueue(w, stored.block, 0);
+            enqueue(w, stored.block, 0, w, 0, false);
+          }
+        }
+        // D1.2 / D1.3: If an existing money-chain group stopped at the old 12-hop limit (anchor wallet has no stored funder yet
+        // and no completed deep trace exists for this group), seamlessly continue it in the background up to 200 hops.
+        if (optsIn.enqueueIfMissing !== false) {
+          const group = walletToGroup.get(w);
+          if (group && !isTraceActiveFor(w, group) && !findFinishedTraceForGroup(group)) {
+            const struct = classifyOperatorGroupStructure(group);
+            if (struct.groupKind !== 'shared_funder' && group.links.length >= maxAutoHops && group.links.length < maxDeepHops) {
+              const anchor = group.anchorWallet.toLowerCase();
+              const anchorRec = opts.store.getFirstFunder ? await opts.store.getFirstFunder(anchor).catch(() => null) : null;
+              if (!anchorRec) {
+                const earliestBlk = group.links.length ? Math.min(...group.links.map((l) => l.block)) : null;
+                await startOrContinueDeepTrace(w, anchor, earliestBlk, group.links.length);
+              }
+            }
           }
         }
         return buildCreatorResponse(w, stored, false);
       }
       if (optsIn.enqueueIfMissing !== false) {
-        enqueue(w, optsIn.hintBlock ?? null);
+        enqueue(w, optsIn.hintBlock ?? null, maxAutoHops, w, 0, true);
       }
       const isPending = queuedSet.has(w) || inFlightSet.has(w);
       return buildCreatorResponse(w, stored, isPending);
@@ -362,6 +932,22 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         if (hit) return hit;
       }
       return null;
+    },
+
+    async getTraceJob(rootWallet: string): Promise<OperatorTraceJob | null> {
+      await ensureLoaded();
+      const k = rootWallet.toLowerCase();
+      const live = pendingTraceJobs.get(k) ?? finishedTraceJobs.get(k);
+      if (live) return { ...live };
+      return opts.store.getOperatorTraceJob ? await opts.store.getOperatorTraceJob(k).catch(() => null) : null;
+    },
+
+    async listTraceJobs(): Promise<OperatorTraceJob[]> {
+      await ensureLoaded();
+      return [
+        ...sortDeepJobsFifo(pendingTraceJobs.values()),
+        ...[...finishedTraceJobs.values()].sort((a, b) => (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt)),
+      ].map((j) => ({ ...j }));
     },
 
     /** Explicit backwards funding-chain trace (used for verification & operator deep-dives, strictly at watch24 priority). */
@@ -404,10 +990,21 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     enqueueCreator: enqueue,
     rebuildGroups,
     stats() {
+      pruneDeepRpcLog(now());
+      let runningCount = 0;
+      let queuedCount = 0;
+      for (const j of pendingTraceJobs.values()) {
+        if (j.status === 'running') runningCount++;
+        else if (j.status === 'queued') queuedCount++;
+      }
       return {
         queued: pendingQueue.length,
         inFlight: inFlightSet.size,
         groups: cachedGroups.length,
+        runningDeepTraces: runningCount,
+        queuedDeepTraces: queuedCount,
+        activeDeepTraceRoot,
+        deepTraceCallsLastMin: deepRpcLogMs.length,
       };
     },
     stop() {

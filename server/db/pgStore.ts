@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstFunderStatus, FirstScoreRecord, ForcedHigh, Launchpad, OperatorGroup, OperatorLink, OperatorLinkRule, RugFeedItem, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstFunderStatus, FirstScoreRecord, ForcedHigh, Launchpad, OperatorGroup, OperatorLink, OperatorLinkRule, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
 import { extractReportRadarMetrics, type RadarCursor, type RadarLaunchItem } from '../../src/live/radarFilter';
@@ -1359,6 +1359,12 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         score: number | null; band: Band | null; liquidity_usd: number | null; quote_liquidity_usd: number | null;
         has_died: boolean; has_emptied: boolean;
       };
+      type ORow = {
+        token: string; symbol: string; launchpad: Launchpad; creator: string;
+        block: string | number; timestamp: string | number;
+        liquidity_usd: number | null; quote_liquidity_usd: number | null;
+        has_died: boolean; has_emptied: boolean;
+      };
       const baseSql = `
         SELECT r.token, r.symbol, r.launchpad, r.creator, r.created_block, r.created_at,
                r.score, r.band, r.liquidity_usd, r.quote_liquidity_usd,
@@ -1366,23 +1372,198 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
                EXISTS (SELECT 1 FROM token_events e WHERE e.token = r.token AND e.type = 'liquidity_drop' AND COALESCE((e.data_json::jsonb->>'dropPct')::double precision, 0) >= 95) AS has_emptied
         FROM radar_launches r
         WHERE r.creator <> ''`;
-      const res = creators && creators.length
-        ? await pool.query<RRow>(`${baseSql} AND r.creator = ANY($1) ORDER BY r.created_block DESC`, [creators.map((c) => c.toLowerCase())])
-        : await pool.query<RRow>(`${baseSql} ORDER BY r.created_block DESC LIMIT 25000`);
-      return res.rows.map((x) => ({
-        token: x.token,
-        symbol: x.symbol,
-        launchpad: x.launchpad,
-        creator: x.creator,
-        block: Number(x.created_block),
-        timestamp: Number(x.created_at),
-        score: x.score !== null && x.score !== undefined ? Number(x.score) : null,
-        band: x.band ?? null,
-        liquidityUsd: x.liquidity_usd !== null && x.liquidity_usd !== undefined ? Number(x.liquidity_usd) : null,
-        quoteLiquidityUsd: x.quote_liquidity_usd !== null && x.quote_liquidity_usd !== undefined ? Number(x.quote_liquidity_usd) : null,
-        hasDiedEvent: Boolean(x.has_died),
-        hasEmptiedEvent: Boolean(x.has_emptied),
+      const normCreators = creators && creators.length ? creators.map((c) => c.toLowerCase()) : null;
+      const [radarRes, opRes] = await Promise.all([
+        normCreators
+          ? pool.query<RRow>(`${baseSql} AND r.creator = ANY($1) ORDER BY r.created_block DESC`, [normCreators])
+          : pool.query<RRow>(`${baseSql} ORDER BY r.created_block DESC LIMIT 25000`),
+        normCreators
+          ? pool.query<ORow>(
+              'SELECT token, symbol, launchpad, creator, block, timestamp, liquidity_usd, quote_liquidity_usd, has_died, has_emptied FROM operator_creator_launches WHERE creator = ANY($1) ORDER BY block DESC',
+              [normCreators],
+            )
+          : pool.query<ORow>(
+              'SELECT token, symbol, launchpad, creator, block, timestamp, liquidity_usd, quote_liquidity_usd, has_died, has_emptied FROM operator_creator_launches ORDER BY block DESC LIMIT 25000',
+            ),
+      ]);
+      const byToken = new Map<string, CreatorLaunchInfo>();
+      for (const x of opRes.rows) {
+        const tok = x.token.toLowerCase();
+        byToken.set(tok, {
+          token: tok,
+          symbol: x.symbol,
+          launchpad: x.launchpad,
+          creator: x.creator.toLowerCase(),
+          block: Number(x.block),
+          timestamp: Number(x.timestamp),
+          score: null,
+          band: null,
+          liquidityUsd: x.liquidity_usd !== null && x.liquidity_usd !== undefined ? Number(x.liquidity_usd) : null,
+          quoteLiquidityUsd: x.quote_liquidity_usd !== null && x.quote_liquidity_usd !== undefined ? Number(x.quote_liquidity_usd) : null,
+          hasDiedEvent: Boolean(x.has_died),
+          hasEmptiedEvent: Boolean(x.has_emptied),
+        });
+      }
+      for (const x of radarRes.rows) {
+        const tok = x.token.toLowerCase();
+        const prev = byToken.get(tok);
+        const rLiq = x.liquidity_usd !== null && x.liquidity_usd !== undefined ? Number(x.liquidity_usd) : null;
+        const rQuote = x.quote_liquidity_usd !== null && x.quote_liquidity_usd !== undefined ? Number(x.quote_liquidity_usd) : null;
+        byToken.set(tok, {
+          token: tok,
+          symbol: x.symbol || prev?.symbol || short(tok),
+          launchpad: x.launchpad,
+          creator: x.creator.toLowerCase(),
+          block: Number(x.created_block),
+          timestamp: Number(x.created_at),
+          score: x.score !== null && x.score !== undefined ? Number(x.score) : null,
+          band: x.band ?? null,
+          liquidityUsd: rLiq ?? prev?.liquidityUsd ?? null,
+          quoteLiquidityUsd: rQuote ?? prev?.quoteLiquidityUsd ?? null,
+          hasDiedEvent: Boolean(x.has_died || prev?.hasDiedEvent),
+          hasEmptiedEvent: Boolean(x.has_emptied || prev?.hasEmptiedEvent),
+        });
+      }
+      return [...byToken.values()];
+    },
+    async upsertOperatorTraceJob(job) {
+      const createdAt = Math.floor(job.createdAt ?? job.updatedAt);
+      await pool.query(
+        `INSERT INTO operator_trace_jobs
+          (root_wallet, next_wallet, hint_block, hops_done, max_hops, status, stop_reason, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT (root_wallet) DO UPDATE SET
+           next_wallet = EXCLUDED.next_wallet,
+           hint_block = EXCLUDED.hint_block,
+           hops_done = EXCLUDED.hops_done,
+           max_hops = EXCLUDED.max_hops,
+           status = EXCLUDED.status,
+           stop_reason = EXCLUDED.stop_reason,
+           created_at = COALESCE(operator_trace_jobs.created_at, EXCLUDED.created_at),
+           updated_at = EXCLUDED.updated_at`,
+        [
+          job.rootWallet.toLowerCase(),
+          job.nextWallet.toLowerCase(),
+          job.hintBlock !== null ? Math.trunc(job.hintBlock) : null,
+          Math.max(0, Math.trunc(job.hopsDone)),
+          Math.max(1, Math.trunc(job.maxHops)),
+          job.status,
+          job.stopReason ?? null,
+          createdAt,
+          Math.floor(job.updatedAt),
+        ],
+      );
+    },
+    async listRunningOperatorTraceJobs() {
+      type TRow = {
+        root_wallet: string; next_wallet: string; hint_block: string | number | null;
+        hops_done: number; max_hops: number; status: 'queued' | 'running' | 'done';
+        stop_reason: string | null; created_at: string | number | null; updated_at: string | number;
+      };
+      const r = await pool.query<TRow>(
+        `SELECT * FROM operator_trace_jobs
+         WHERE status IN ('running', 'queued')
+         ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END,
+                  COALESCE(created_at, updated_at) ASC,
+                  root_wallet ASC`,
+      );
+      return r.rows.map((x) => ({
+        rootWallet: x.root_wallet,
+        nextWallet: x.next_wallet,
+        hintBlock: x.hint_block !== null ? Number(x.hint_block) : null,
+        hopsDone: Number(x.hops_done),
+        maxHops: Number(x.max_hops),
+        status: x.status,
+        stopReason: x.stop_reason,
+        createdAt: x.created_at !== null && x.created_at !== undefined ? Number(x.created_at) : Number(x.updated_at),
+        updatedAt: Number(x.updated_at),
       }));
+    },
+    async listAllOperatorTraceJobs() {
+      type TRow = {
+        root_wallet: string; next_wallet: string; hint_block: string | number | null;
+        hops_done: number; max_hops: number; status: 'queued' | 'running' | 'done';
+        stop_reason: string | null; created_at: string | number | null; updated_at: string | number;
+      };
+      const r = await pool.query<TRow>(
+        'SELECT * FROM operator_trace_jobs ORDER BY COALESCE(created_at, updated_at) ASC, root_wallet ASC',
+      );
+      return r.rows.map((x) => ({
+        rootWallet: x.root_wallet,
+        nextWallet: x.next_wallet,
+        hintBlock: x.hint_block !== null ? Number(x.hint_block) : null,
+        hopsDone: Number(x.hops_done),
+        maxHops: Number(x.max_hops),
+        status: x.status,
+        stopReason: x.stop_reason,
+        createdAt: x.created_at !== null && x.created_at !== undefined ? Number(x.created_at) : Number(x.updated_at),
+        updatedAt: Number(x.updated_at),
+      }));
+    },
+    async getOperatorTraceJob(rootWallet) {
+      type TRow = {
+        root_wallet: string; next_wallet: string; hint_block: string | number | null;
+        hops_done: number; max_hops: number; status: 'queued' | 'running' | 'done';
+        stop_reason: string | null; created_at: string | number | null; updated_at: string | number;
+      };
+      const r = await pool.query<TRow>(
+        'SELECT * FROM operator_trace_jobs WHERE root_wallet = $1 LIMIT 1',
+        [rootWallet.toLowerCase()],
+      );
+      const x = r.rows[0];
+      if (!x) return null;
+      return {
+        rootWallet: x.root_wallet,
+        nextWallet: x.next_wallet,
+        hintBlock: x.hint_block !== null ? Number(x.hint_block) : null,
+        hopsDone: Number(x.hops_done),
+        maxHops: Number(x.max_hops),
+        status: x.status,
+        stopReason: x.stop_reason,
+        createdAt: x.created_at !== null && x.created_at !== undefined ? Number(x.created_at) : Number(x.updated_at),
+        updatedAt: Number(x.updated_at),
+      };
+    },
+    async upsertOperatorCreatorLaunches(launches) {
+      if (!launches.length) return;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const l of launches) {
+          await client.query(
+            `INSERT INTO operator_creator_launches
+              (token, symbol, launchpad, creator, block, timestamp, liquidity_usd, quote_liquidity_usd, has_died, has_emptied, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             ON CONFLICT (token) DO UPDATE SET
+               symbol = CASE WHEN operator_creator_launches.symbol = '' OR operator_creator_launches.symbol LIKE '0x%…%' THEN EXCLUDED.symbol ELSE operator_creator_launches.symbol END,
+               liquidity_usd = COALESCE(EXCLUDED.liquidity_usd, operator_creator_launches.liquidity_usd),
+               quote_liquidity_usd = COALESCE(EXCLUDED.quote_liquidity_usd, operator_creator_launches.quote_liquidity_usd),
+               has_died = operator_creator_launches.has_died OR EXCLUDED.has_died,
+               has_emptied = operator_creator_launches.has_emptied OR EXCLUDED.has_emptied,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              l.token.toLowerCase(),
+              cleanText(l.symbol || short(l.token)),
+              l.launchpad,
+              l.creator.toLowerCase(),
+              Math.trunc(l.block),
+              Math.floor(l.timestamp),
+              l.liquidityUsd ?? null,
+              l.quoteLiquidityUsd ?? null,
+              Boolean(l.hasDiedEvent),
+              Boolean(l.hasEmptiedEvent),
+              nowSec,
+            ],
+          );
+        }
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw e;
+      } finally {
+        client.release();
+      }
     },
 
     async prune(nowMs) {

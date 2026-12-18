@@ -394,6 +394,7 @@ a.clr:hover{background:#ffffff06}
 .op-sub{font:400 12px var(--sans);color:var(--dim)}
 .op-stats{display:flex;flex-wrap:wrap;gap:6px 10px;font:500 11.5px var(--mono);color:var(--dim)}
 .op-alias{margin:0;font:400 11.5px var(--mono);color:var(--faint)}
+.op-trace-stop{margin:0;padding:6px 9px;border:1px solid #f5b94244;border-radius:7px;background:#f5b94210;font:400 12px/1.45 var(--sans);color:var(--ink)}
 .op-tabs{display:flex;flex-wrap:wrap;gap:6px}
 .op-tab{padding:5px 10px;border-radius:999px;border:1px solid var(--line2);background:#ffffff06;color:var(--dim);font:500 11.5px var(--mono);cursor:pointer}
 .op-tab.on{border-color:#6bb8ff88;background:#6bb8ff1c;color:var(--ink)}
