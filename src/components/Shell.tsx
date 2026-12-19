@@ -175,6 +175,8 @@ export function Shell({ children }: { children: ReactNode }) {
       name = '';
     } else if (pathname.startsWith('/scan/')) {
       name = 'Report';
+    } else if (pathname === '/operators') {
+      name = 'Operators';
     } else if (pathname.startsWith('/operator/')) {
       const seg = pathname.slice('/operator/'.length);
       let decoded = '';

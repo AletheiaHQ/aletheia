@@ -32,6 +32,10 @@ const PAGE_META: Record<string, { title: string; desc: string }> = {
     title: 'Live Radar, Rug Feed & Elysium Pulse · Aletheia',
     desc: 'Real-time Elysium launch radar, live rug feed, 24-hour Pulse risk split, read-only wallet check, and device watchlist across Montra, Ascend and Eleos.',
   },
+  '/operators': {
+    title: 'Operators · Aletheia',
+    desc: 'Directory of funding-linked creator networks on Elysium, built from on-chain funding transfers across Montra, Ascend and Eleos.',
+  },
   '/intel': {
     title: 'Token Intel · Ask, Dossier, Holder Map & Compare · Aletheia',
     desc: 'Ask Aletheia about any Elysium token, inspect creator launch history, map top holders, or compare two tokens side by side.',
@@ -175,7 +179,7 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
 
   if (method === 'GET' && path === '/sitemap.xml') {
     const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
-    const pages = ['/', '/intel', '/live', '/docs'];
+    const pages = ['/', '/intel', '/live', '/operators', '/docs'];
     const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages.map((p) => `  <url><loc>${esc(origin + p)}</loc></url>`).join('\n')}\n</urlset>\n`;
     return new Response(xml, {
       status: 200,

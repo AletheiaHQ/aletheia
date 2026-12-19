@@ -1,5 +1,6 @@
 import { CREATOR, EXIT, HOLDERS, LIQUIDITY, LIVE, SCORE, RISKY_SELECTORS, usd } from '../scan/config';
 import { LAUNCHPADS } from '../chain/launchpads';
+import { OPERATOR_RULES } from '../scan/operators';
 
 const totalWeight = Object.values(SCORE.weights).reduce((a, b) => a + b, 0);
 const effPct = (x: number) => Math.round((x / totalWeight) * 100) + '%';
@@ -112,6 +113,12 @@ export function Methodology() {
             <p>Reads the first 70 distinct wallets that bought from the launch pool in chain order (stopping at 70 buyers or 24 hours after launch). Buyers are resolved from token transfers out of the pool manager in the swap transaction, or transaction sender when routed through a contract. Launchers, hooks, pool managers, burn addresses, and liquidity removals are excluded; the creator counts if the creator bought.</p>
             <p><b>Tags:</b> <b>creator</b> (token creator wallet); <b>sniper</b> (bought within the first 10 blocks after launch); <b>bundle</b> (3 or more distinct buyers in the same transaction); <b>from creator</b> (received the token straight from the creator via ERC-20 transfer — native HYPE funding links are not traced yet).</p>
             <p><b>Status now:</b> all buyer balances are read at one pinned block via Multicall3. <b>Hold (H)</b>: ≥ 90% of bought amount left. <b>Sold all (S)</b>: &lt; 1% left with proven sells (transfer into a pool manager in a swap transaction). <b>Sold part (P)</b>: 1%–90% left with proven sells. <b>Moved out (M)</b>: tokens left without a proven swap sale (never called &quot;sold&quot;; when both selling and moving happened, the larger one is named and both shares are shown). <b>Not read (?)</b>: balance or outflow history could not be read. Sniper and bundle shares appear in Holders evidence as facts without changing C3 weights or points.</p>
+          </div>
+          <div className="card in" id="operators">
+            <h3>Operators</h3>
+            <p>Wallets are grouped into a neutral operator ID (for example <code>Operator #B017</code>) only when on-chain native HYPE funding transfers join at least two wallets under one of two rules:</p>
+            <p><b>1. Money chain:</b> a wallet&apos;s first incoming HYPE transfer moves at least <b>{OPERATOR_RULES.moneyChainMinPct}%</b> of the sending wallet&apos;s pre-transfer balance. <b>2. Shared funder:</b> two creator wallets receive their first HYPE from the same non-contract wallet with at most <b>{OPERATOR_RULES.busyFunderMaxNonce}</b> transactions, backed by a second independent signal (funded within {OPERATOR_RULES.sameMinuteWindowSec} s and {Math.round(OPERATOR_RULES.sameAmountTolerance * 100)}% of the same amount, an identical token symbol, or a shared sell recipient).</p>
+            <p>Known bridges, routers, launchpad contracts, and busy non-creator wallets are excluded so unrelated users are never merged. Deep chain traces stop at a cap of {OPERATOR_RULES.maxDeepTraceHops} hops (shown with a <code>+</code> on the wallet count). An operator entry states on-chain funding links only. <a href="/operators" className="op-dir-inline-link">Browse all operators →</a></p>
           </div>
           <div className="card in">
             <h3>What it does not check yet</h3>

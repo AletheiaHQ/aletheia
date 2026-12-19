@@ -393,3 +393,62 @@ export interface CreatorOperatorResponse {
   /** Number of other creator wallets linked via shared-funder transfers. */
   sharedFunderOtherCount?: number;
 }
+
+// Stage 3 D5: Operators directory (/v1/operators & /operators)
+export type OperatorDirectorySort = 'active' | 'tokens' | 'wallets' | 'recent';
+export type OperatorTraceState = 'done' | 'still_tracing' | 'capped';
+
+export interface OperatorDirectoryRow {
+  id: string;
+  code: string;
+  wallets: number;
+  walletsDisplay: string;
+  walletsCapped: boolean;
+  tokens: number;
+  died: number;
+  alive: number;
+  unknown: number;
+  checked: number;
+  diedShare: number | null;
+  launchpads: Partial<Record<Launchpad, number>>;
+  firstLaunchAt: number | null;
+  lastLaunchAt: number | null;
+  launchesLast60m: number;
+  launchesLast24h: number;
+  linkRules: {
+    money_chain: number;
+    shared_funder: number;
+  };
+  traceState: OperatorTraceState;
+  traceStopReason: string | null;
+}
+
+export interface OperatorsDirectoryTotals {
+  operators: number;
+  wallets: number;
+  walletsHasCapped: boolean;
+  tokens: number;
+  died: number;
+  alive: number;
+  unknown: number;
+  checked: number;
+  activeLast60m: number;
+}
+
+export interface OperatorsDirectoryResponse {
+  sort: OperatorDirectorySort;
+  limit: number;
+  builtAtMs: number;
+  cached: boolean;
+  totals: OperatorsDirectoryTotals;
+  activeNow: OperatorDirectoryRow[];
+  operators: OperatorDirectoryRow[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface OperatorsDirectoryHealth {
+  rows: number;
+  builtAtMs: number | null;
+  buildMs: number | null;
+}

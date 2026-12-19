@@ -23,6 +23,14 @@ import { runWithRpcPriority } from '../engine/rpcPriority';
 import { firstScoreFromReport, WATCH_WINDOW_SEC } from '../engine/watch24';
 import type { OperatorHealthStats, RadarOperatorChipInfo } from '../engine/operators';
 import {
+  getOperatorsDirectoryHealth,
+  OPERATORS_DIRECTORY_DEFAULT_LIMIT,
+  OPERATORS_DIRECTORY_MAX_LIMIT,
+  parseOperatorDirectorySort,
+  queryOperatorsDirectory,
+  resetOperatorsDirectoryCache,
+} from '../engine/operatorDirectory';
+import {
   evaluateRadarFilter,
   extractReportRadarMetrics,
   formatRadarCursor,
@@ -101,6 +109,7 @@ export function resetScanDedup() {
   feedCache.clear();
   buyersMemCache.clear();
   buyersInFlight.clear();
+  resetOperatorsDirectoryCache();
 }
 
 function parseFeedCursor(raw: string): { eventAt: number; block: number; logIndex: number; eventKey?: string } | null {
@@ -254,6 +263,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       rpcPacingFactor: rpcPacingFactor(nowMs),
       ...(w24 ? { watch24: w24 } : {}),
       operators,
+      operatorsDirectory: getOperatorsDirectoryHealth(ctx.store),
       ...ctx.cache.size,
       queue: ctx.queueInfo(),
     }, ok ? 200 : 503);
@@ -767,6 +777,48 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       return json({ ...result, cached: false, balancesAgeSec: 0 }, 200, { 'cache-control': 'private, max-age=15' });
     } catch {
       return json({ error: 'unavailable' }, 503, { 'cache-control': 'no-store' });
+    }
+  }
+
+  // Stage 3 D5: Read-only Operators directory (operator store only, zero RPC calls, 60 s in-memory cache)
+  if (method === 'GET' && path === '/v1/operators') {
+    const sort = parseOperatorDirectorySort(url.searchParams.get('sort'));
+    if (!sort) return json({ error: 'invalid_sort' }, 400);
+
+    const rawLimit = url.searchParams.get('limit');
+    let limit = OPERATORS_DIRECTORY_DEFAULT_LIMIT;
+    if (rawLimit !== null && rawLimit.trim() !== '') {
+      if (!/^\d+$/.test(rawLimit.trim())) return json({ error: 'invalid_limit' }, 400);
+      const parsed = Number(rawLimit.trim());
+      if (!Number.isSafeInteger(parsed) || parsed < 1) return json({ error: 'invalid_limit' }, 400);
+      limit = Math.min(OPERATORS_DIRECTORY_MAX_LIMIT, parsed);
+    }
+
+    const rawCursor = url.searchParams.get('cursor');
+    let offset = 0;
+    if (rawCursor !== null && rawCursor.trim() !== '') {
+      if (!/^\d+$/.test(rawCursor.trim())) return json({ error: 'invalid_cursor' }, 400);
+      const parsed = Number(rawCursor.trim());
+      if (!Number.isSafeInteger(parsed) || parsed < 0) return json({ error: 'invalid_cursor' }, 400);
+      offset = parsed;
+    }
+
+    const ip = ctx.clientIp(req);
+    const nowMs = now();
+    const minute = Math.floor(nowMs / 60_000);
+    try {
+      if ((await ctx.store.hit('operators:' + ip, minute)) > OPERATOR_PER_MINUTE) {
+        return json({ error: 'rate_limited' }, 429, retryAfterHeader(nowMs));
+      }
+    } catch {
+      return json({ error: 'unavailable' }, 503);
+    }
+
+    try {
+      const body = await queryOperatorsDirectory(ctx.store, { sort, limit, offset, nowMs });
+      return json(body, 200, { 'cache-control': 'no-store' });
+    } catch {
+      return json({ error: 'unavailable' }, 503);
     }
   }
 

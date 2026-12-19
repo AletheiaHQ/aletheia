@@ -433,6 +433,9 @@ export function LiveRadar() {
                   ? `Hide launch farms${hiddenFarmsCount ? ` (${hiddenFarmsCount} hidden)` : ''}`
                   : `Showing launch farms (${hiddenFarmsCount})`}
               </button>
+              <Link to="/operators" className="btn ghost rad-op-dir-btn">
+                Operators →
+              </Link>
               {(activeCount > 0 || !filters.hideFarms) && (
                 <button
                   type="button"

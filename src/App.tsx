@@ -5,6 +5,7 @@ import LivePage from './pages/LivePage';
 import DocsPage from './pages/DocsPage';
 import ScanPage from './pages/ScanPage';
 import OperatorPage from './pages/OperatorPage';
+import OperatorsPage from './pages/OperatorsPage';
 import IntelPage from './pages/IntelPage';
 import HoldersPage from './pages/HoldersPage';
 
@@ -24,6 +25,7 @@ export function AppRoutes() {
         <Route path="/intel" element={<IntelPage />} />
         <Route path="/holders" element={<HoldersPage />} />
         <Route path="/scan/:address" element={<ScanPage />} />
+        <Route path="/operators" element={<OperatorsPage />} />
         <Route path="/operator/:id" element={<OperatorPage />} />
         <Route path="*" element={<NotFound />} />
       </Routes>

@@ -1,5 +1,5 @@
 // Browser client for the unified Aletheia server routes. Every call resolves safely; none throws.
-import type { CreatorOperatorResponse, FirstBuyersResponse, OperatorGroup, ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, WatchedEventsResponse } from '../lib/types';
+import type { CreatorOperatorResponse, FirstBuyersResponse, OperatorDirectorySort, OperatorGroup, OperatorsDirectoryResponse, ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, WatchedEventsResponse } from '../lib/types';
 import type { RadarQueryResponse } from '../live/radarFilter';
 export type AskReply = Reply & { left: number };
 export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy' | 'limit';
@@ -185,6 +185,18 @@ export const api = {
   operatorById: async (idOrAlias: string, signal?: AbortSignal): Promise<OperatorGroup | null> => {
     const res = await call<OperatorGroup>(`/v1/operator/${encodeURIComponent(idOrAlias)}`, { signal }, 10_000);
     if (!res || typeof res.id !== 'string') return null;
+    return res;
+  },
+  operatorsDirectory: async (
+    opts: { sort?: OperatorDirectorySort; limit?: number; cursor?: string | null; signal?: AbortSignal } = {},
+  ): Promise<OperatorsDirectoryResponse | null> => {
+    const qs = new URLSearchParams();
+    if (opts.sort) qs.set('sort', opts.sort);
+    if (opts.limit) qs.set('limit', String(opts.limit));
+    if (opts.cursor) qs.set('cursor', opts.cursor);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await call<OperatorsDirectoryResponse>(`/v1/operators${suffix}`, { signal: opts.signal }, 10_000);
+    if (!res || !Array.isArray(res.operators) || !res.totals) return null;
     return res;
   },
   rugFeed: async (limit = 30, before?: string | null, signal?: AbortSignal): Promise<RugFeedResponse | null> => {

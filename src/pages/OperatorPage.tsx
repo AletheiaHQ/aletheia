@@ -61,6 +61,9 @@ export default function OperatorPage() {
           <Link to="/live" className="btn ghost">
             ← Back to Live Radar
           </Link>
+          <Link to="/operators" className="btn ghost">
+            All operators
+          </Link>
         </div>
         {loading ? (
           <p className="rf-state" role="status">Loading {label}…</p>
