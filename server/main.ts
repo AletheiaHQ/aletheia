@@ -326,6 +326,7 @@ async function main() {
             excludedFunderReason: null,
           }),
     getOperatorById: (idOrAlias) => (operatorEngine ? operatorEngine.getOperatorById(idOrAlias) : Promise.resolve(null)),
+    operatorStats: () => operatorEngine?.healthStats() ?? null,
     queueInfo: () => queue.waiting,
     tierOf,
   });

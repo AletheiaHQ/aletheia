@@ -34,6 +34,15 @@ import { runWithRpcPriority } from './rpcPriority';
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, Math.max(0, ms)));
 const MAX_ENRICH_TOKENS_PER_WALLET = 50;
 
+export interface OperatorHealthStats {
+  runningDeepTraces: number;
+  queuedDeepTraces: number;
+  deepTraceCallsLastMin: number;
+  completedDeepTraces: number;
+  stopReasons: Record<string, number>;
+  oldestQueuedAgeSec: number | null;
+}
+
 export interface OperatorEngineOpts {
   store: AppStore;
   shouldYield?: () => boolean;
@@ -67,12 +76,15 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   const isMockMode = Boolean(opts.findFunderFn) && !opts.enrichLaunchesFn;
   const now = opts.now ?? Date.now;
 
+  let started = false;
   let stopped = false;
   let working = false;
   let deepWorking = false;
   let lastBusyAt = 0;
   let nextDeepRpcAt = 0;
   let activeDeepTraceRoot: string | null = null;
+  let completedDeepTraces = 0;
+  const stopReasonCounts: Record<string, number> = {};
   const deepRpcLogMs: number[] = [];
   const pendingQueue: Array<{
     wallet: string;
@@ -675,6 +687,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
 
             if (stopReason) {
               finishedJob = true;
+              completedDeepTraces++;
+              stopReasonCounts[stopReason] = (stopReasonCounts[stopReason] ?? 0) + 1;
               opts.log?.('operator_deep_trace_done', {
                 rootWallet: job.rootWallet,
                 hopsDone,
@@ -870,9 +884,39 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     return resp;
   }
 
+  function computeHealthStats(): OperatorHealthStats {
+    const nowMs = now();
+    pruneDeepRpcLog(nowMs);
+    let runningCount = 0;
+    let queuedCount = 0;
+    let oldestQueuedCreatedSec: number | null = null;
+    for (const j of pendingTraceJobs.values()) {
+      if (j.status === 'running') runningCount++;
+      else if (j.status === 'queued') {
+        queuedCount++;
+        const createdSec = j.createdAt ?? j.updatedAt;
+        if (oldestQueuedCreatedSec === null || createdSec < oldestQueuedCreatedSec) {
+          oldestQueuedCreatedSec = createdSec;
+        }
+      }
+    }
+    const nowSec = Math.floor(nowMs / 1000);
+    const oldestQueuedAgeSec =
+      oldestQueuedCreatedSec !== null ? Math.max(0, nowSec - oldestQueuedCreatedSec) : null;
+    return {
+      runningDeepTraces: runningCount,
+      queuedDeepTraces: queuedCount,
+      deepTraceCallsLastMin: deepRpcLogMs.length,
+      completedDeepTraces,
+      stopReasons: { ...stopReasonCounts },
+      oldestQueuedAgeSec,
+    };
+  }
+
   return {
     /** Resumes any in-progress or queued deep chain traces persisted in DB before a restart. */
     start() {
+      started = true;
       void ensureLoaded().then(() => {
         if (!stopped && pendingTraceJobs.size > 0) {
           void pumpDeepTraces();
@@ -989,22 +1033,24 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
 
     enqueueCreator: enqueue,
     rebuildGroups,
+    /** Read-only snapshot for /health; returns null when the engine is not started or has stopped. */
+    healthStats(): OperatorHealthStats | null {
+      if (!started || stopped) return null;
+      return computeHealthStats();
+    },
     stats() {
-      pruneDeepRpcLog(now());
-      let runningCount = 0;
-      let queuedCount = 0;
-      for (const j of pendingTraceJobs.values()) {
-        if (j.status === 'running') runningCount++;
-        else if (j.status === 'queued') queuedCount++;
-      }
+      const hs = computeHealthStats();
       return {
         queued: pendingQueue.length,
         inFlight: inFlightSet.size,
         groups: cachedGroups.length,
-        runningDeepTraces: runningCount,
-        queuedDeepTraces: queuedCount,
+        runningDeepTraces: hs.runningDeepTraces,
+        queuedDeepTraces: hs.queuedDeepTraces,
         activeDeepTraceRoot,
-        deepTraceCallsLastMin: deepRpcLogMs.length,
+        deepTraceCallsLastMin: hs.deepTraceCallsLastMin,
+        completedDeepTraces: hs.completedDeepTraces,
+        stopReasons: hs.stopReasons,
+        oldestQueuedAgeSec: hs.oldestQueuedAgeSec,
       };
     },
     stop() {

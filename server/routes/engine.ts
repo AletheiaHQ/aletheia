@@ -1,5 +1,5 @@
 import { BLOCK_TIME_S } from '../../src/chain/launchpads';
-import { rpcCallCount, rpcCallCountsByPriority, rpc429Count, ethCall } from '../../src/chain/rpc';
+import { rpcCallCount, rpcCallCountsByPriority, rpcCallsLast5Min, rpc429Count, rpc429sLast5Min, ethCall } from '../../src/chain/rpc';
 import { isAddress, normalise, short } from '../../src/lib/address';
 import type { FirstBuyersResponse, RugFeedItem, RugFeedResponse, ScanReport, TokenEventsResponse, TokenInfo, TokenTimelineStatus, WatchedEventsResponse } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION, EXIT } from '../../src/scan/config';
@@ -9,6 +9,7 @@ import { decodeString, refreshExitOnReport } from '../../src/scan/scanToken';
 import { isReportComplete } from '../engine/cache';
 import { runWithRpcPriority } from '../engine/rpcPriority';
 import { firstScoreFromReport, WATCH_WINDOW_SEC } from '../engine/watch24';
+import type { OperatorHealthStats } from '../engine/operators';
 import {
   evaluateRadarFilter,
   extractReportRadarMetrics,
@@ -197,6 +198,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
   const now = ctx.now ?? Date.now;
 
   if (method === 'GET' && path === '/health') {
+    const nowMs = now();
     const db = await ctx.store.ping().catch(() => false);
     const tickAge = ctx.lastTickAgeSec ? ctx.lastTickAgeSec() : null;
     const stale = tickAge !== null && tickAge > 120;
@@ -204,6 +206,14 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     const f = ctx.freshness();
     const w24 = ctx.watch24Status ? ctx.watch24Status() : null;
     const degraded = Boolean(w24?.degraded);
+    let operators: OperatorHealthStats | null = null;
+    if (ctx.operatorStats) {
+      try {
+        operators = ctx.operatorStats() ?? null;
+      } catch {
+        operators = null;
+      }
+    }
     return json({
       ok,
       degraded,
@@ -217,8 +227,11 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       rpcLatencyMs: ctx.rpcLatencyMs ? ctx.rpcLatencyMs() : null,
       rpcCalls: rpcCallCount(),
       rpc429s: rpc429Count(),
+      rpcCallsLast5Min: rpcCallsLast5Min(nowMs),
+      rpc429sLast5Min: rpc429sLast5Min(nowMs),
       rpcCallsByPriority: rpcCallCountsByPriority(),
       ...(w24 ? { watch24: w24 } : {}),
+      operators,
       ...ctx.cache.size,
       queue: ctx.queueInfo(),
     }, ok ? 200 : 503);

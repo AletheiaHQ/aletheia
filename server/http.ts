@@ -9,6 +9,7 @@ import type { SingleSellQuoteResult } from '../src/chain/quote';
 import type { AiClient } from './ai';
 import type { ReportCache } from './engine/cache';
 import type { Watch24Status } from './engine/watch24';
+import type { OperatorHealthStats } from './engine/operators';
 import { dispatchRoute, type RouteCtx } from './routes/context';
 import { renderNotFoundPage } from './routes/api';
 import { launchView } from './routes/engine';
@@ -64,6 +65,7 @@ export interface UnifiedServerDeps {
   radarBackfillStatus?: () => RadarBackfillStatus | null;
   getCreatorOperator?: (wallet: string, hintBlock?: number | null) => Promise<CreatorOperatorResponse>;
   getOperatorById?: (idOrAlias: string) => Promise<OperatorGroup | null>;
+  operatorStats?: () => OperatorHealthStats | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   now?: () => number;
@@ -332,6 +334,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         radarBackfillStatus: deps.radarBackfillStatus,
         getCreatorOperator: deps.getCreatorOperator,
         getOperatorById: deps.getOperatorById,
+        operatorStats: deps.operatorStats,
         queueInfo: deps.queueInfo,
         tierOf: deps.tierOf,
         htmlTemplate,

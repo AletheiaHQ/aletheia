@@ -122,6 +122,7 @@ describe('Stage 2 Part C1: 24h watcher, stored events, first_scores, timeline, A
     const watcher = createWatch24({
       store,
       autostart: false,
+      now: () => lastSwapTs * 1000,
       hypePriceUsd: async () => 62,
       head: async () => ({ head: lastSwapBlock, ts: lastSwapTs }),
       getLogs: async (filter: any) => {

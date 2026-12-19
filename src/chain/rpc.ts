@@ -51,6 +51,33 @@ let bgCooldownUntil = 0;
 let nextCallAt = 0;
 let nextLogsAt = 0;
 const callsByPriority: Record<RpcPriority, number> = { watcher: 0, user: 0, auto: 0, watch24: 0 };
+const RPC_WINDOW_SEC = 300;
+const rpcCallBucketSec = new Float64Array(RPC_WINDOW_SEC);
+const rpcCallBucketCnt = new Uint32Array(RPC_WINDOW_SEC);
+const rpc429BucketSec = new Float64Array(RPC_WINDOW_SEC);
+const rpc429BucketCnt = new Uint32Array(RPC_WINDOW_SEC);
+
+function bumpWindowBucket(secArr: Float64Array, cntArr: Uint32Array, nowMs: number): void {
+  const sec = Math.floor(nowMs / 1000);
+  const slot = ((sec % RPC_WINDOW_SEC) + RPC_WINDOW_SEC) % RPC_WINDOW_SEC;
+  if (secArr[slot] !== sec) {
+    secArr[slot] = sec;
+    cntArr[slot] = 1;
+  } else {
+    cntArr[slot]++;
+  }
+}
+
+function sumWindowBucket(secArr: Float64Array, cntArr: Uint32Array, nowMs: number): number {
+  const nowSec = Math.floor(nowMs / 1000);
+  const minSec = nowSec - RPC_WINDOW_SEC + 1;
+  let sum = 0;
+  for (let i = 0; i < RPC_WINDOW_SEC; i++) {
+    const s = secArr[i];
+    if (s >= minSec && s <= nowSec) sum += cntArr[i];
+  }
+  return sum;
+}
 
 export function rpcCallCount(): number {
   return totalRpcCalls;
@@ -58,6 +85,14 @@ export function rpcCallCount(): number {
 
 export function rpc429Count(): number {
   return totalRpc429s;
+}
+
+export function rpcCallsLast5Min(nowMs = Date.now()): number {
+  return sumWindowBucket(rpcCallBucketSec, rpcCallBucketCnt, nowMs);
+}
+
+export function rpc429sLast5Min(nowMs = Date.now()): number {
+  return sumWindowBucket(rpc429BucketSec, rpc429BucketCnt, nowMs);
 }
 
 export function rpcCallCountsByPriority(): Record<RpcPriority, number> {
@@ -197,6 +232,7 @@ export async function rpc<T>(method: string, params: unknown[], opts: { timeoutM
       }
       const t0 = Date.now();
       totalRpcCalls++;
+      bumpWindowBucket(rpcCallBucketSec, rpcCallBucketCnt, t0);
       const curPrio: RpcPriority = priorityGetter?.()?.priority ?? prio;
       callsByPriority[curPrio]++;
       const out = await rpcOnce<T>(keyed ? rpcConfig.callUrl! : rpcConfig.url, method, params, opts);
@@ -252,13 +288,14 @@ async function rpcOnce<T>(url: string, method: string, params: unknown[], opts: 
     }
     if (!res.ok) {
       if (res.status === 429) {
+        const nowMs = Date.now();
         totalRpc429s++;
+        bumpWindowBucket(rpc429BucketSec, rpc429BucketCnt, nowMs);
         const raRaw = res.headers.get('retry-after');
         const raSec = raRaw ? Number(raRaw) : NaN;
         const raMs = Number.isFinite(raSec) && raSec > 0 ? Math.ceil(raSec * 1000) : 1_000;
         const sharedMs = rpcConfig.retryBaseMs < 50 ? rpcConfig.retryBaseMs : Math.min(350, raMs);
         const bgMs = rpcConfig.retryBaseMs < 50 ? rpcConfig.retryBaseMs : Math.min(5_000, Math.max(2_500, raMs * 2));
-        const nowMs = Date.now();
         cooldownUntil = Math.max(cooldownUntil, nowMs + sharedMs);
         bgCooldownUntil = Math.max(bgCooldownUntil, nowMs + bgMs);
       }
