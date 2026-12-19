@@ -31,6 +31,12 @@ import {
   resetOperatorsDirectoryCache,
 } from '../engine/operatorDirectory';
 import {
+  getTrackRecordHealth,
+  parseTrackRecordWindow,
+  queryTrackRecord,
+  resetTrackRecordCache,
+} from '../engine/trackRecord';
+import {
   evaluateRadarFilter,
   extractReportRadarMetrics,
   formatRadarCursor,
@@ -50,6 +56,7 @@ export const FEED_PER_MINUTE = 60;
 export const WATCHED_EVENTS_PER_MINUTE = 30;
 export const BUYERS_PER_MINUTE = 20;
 export const OPERATOR_PER_MINUTE = 40;
+export const TRACK_RECORD_PER_MINUTE = 40;
 const BUYERS_CACHE_TTL_MS = 60_000;
 const BUYERS_CACHE_MAX = 500;
 const FEED_CACHE_TTL_MS = 3_000;
@@ -110,6 +117,7 @@ export function resetScanDedup() {
   buyersMemCache.clear();
   buyersInFlight.clear();
   resetOperatorsDirectoryCache();
+  resetTrackRecordCache();
 }
 
 function parseFeedCursor(raw: string): { eventAt: number; block: number; logIndex: number; eventKey?: string } | null {
@@ -264,6 +272,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       ...(w24 ? { watch24: w24 } : {}),
       operators,
       operatorsDirectory: getOperatorsDirectoryHealth(ctx.store),
+      trackRecord: getTrackRecordHealth(ctx.store),
       ...ctx.cache.size,
       queue: ctx.queueInfo(),
     }, ok ? 200 : 503);
@@ -817,6 +826,38 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     try {
       const body = await queryOperatorsDirectory(ctx.store, { sort, limit, offset, nowMs });
       return json(body, 200, { 'cache-control': 'no-store' });
+    } catch {
+      return json({ error: 'unavailable' }, 503);
+    }
+  }
+
+  // Stage 3 D6: Public Track record (DB read-only, zero RPC calls, 10-minute shared snapshot cache)
+  if (method === 'GET' && path === '/v1/track-record') {
+    const window = parseTrackRecordWindow(url.searchParams.get('window'));
+    if (!window) return json({ error: 'invalid_window' }, 400);
+
+    const ip = ctx.clientIp(req);
+    const nowMs = now();
+    const minute = Math.floor(nowMs / 60_000);
+    try {
+      if ((await ctx.store.hit('track-record:' + ip, minute)) > TRACK_RECORD_PER_MINUTE) {
+        return json({ error: 'rate_limited' }, 429, retryAfterHeader(nowMs));
+      }
+    } catch {
+      return json({ error: 'unavailable' }, 503);
+    }
+
+    try {
+      const ownAddr =
+        ctx.config.tokenAddress && isAddress(ctx.config.tokenAddress)
+          ? normalise(ctx.config.tokenAddress)
+          : null;
+      const body = await queryTrackRecord(ctx.store, {
+        window,
+        nowMs,
+        excludeToken: ownAddr,
+      });
+      return json(body, 200, { 'cache-control': 'public, max-age=60' });
     } catch {
       return json({ error: 'unavailable' }, 503);
     }

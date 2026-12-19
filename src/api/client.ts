@@ -1,5 +1,5 @@
 // Browser client for the unified Aletheia server routes. Every call resolves safely; none throws.
-import type { CreatorOperatorResponse, FirstBuyersResponse, OperatorDirectorySort, OperatorGroup, OperatorsDirectoryResponse, ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, WatchedEventsResponse } from '../lib/types';
+import type { CreatorOperatorResponse, FirstBuyersResponse, OperatorDirectorySort, OperatorGroup, OperatorsDirectoryResponse, ScanReport, Stats, PulseData, AskReply as Reply, RugFeedResponse, TokenEventsResponse, TrackRecordResponse, TrackRecordWindow, WatchedEventsResponse } from '../lib/types';
 import type { RadarQueryResponse } from '../live/radarFilter';
 export type AskReply = Reply & { left: number };
 export type AskResult = AskReply | { updated: true; report: ScanReport } | 'busy' | 'limit';
@@ -197,6 +197,14 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const res = await call<OperatorsDirectoryResponse>(`/v1/operators${suffix}`, { signal: opts.signal }, 10_000);
     if (!res || !Array.isArray(res.operators) || !res.totals) return null;
+    return res;
+  },
+  trackRecord: async (
+    opts: { window?: TrackRecordWindow; signal?: AbortSignal } = {},
+  ): Promise<TrackRecordResponse | null> => {
+    const suffix = opts.window ? `?window=${encodeURIComponent(opts.window)}` : '';
+    const res = await call<TrackRecordResponse>(`/v1/track-record${suffix}`, { signal: opts.signal }, 10_000);
+    if (!res || !res.overall || !Array.isArray(res.overall.rows)) return null;
     return res;
   },
   rugFeed: async (limit = 30, before?: string | null, signal?: AbortSignal): Promise<RugFeedResponse | null> => {

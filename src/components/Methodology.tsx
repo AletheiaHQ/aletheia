@@ -120,6 +120,13 @@ export function Methodology() {
             <p><b>1. Money chain:</b> a wallet&apos;s first incoming HYPE transfer moves at least <b>{OPERATOR_RULES.moneyChainMinPct}%</b> of the sending wallet&apos;s pre-transfer balance. <b>2. Shared funder:</b> two creator wallets receive their first HYPE from the same non-contract wallet with at most <b>{OPERATOR_RULES.busyFunderMaxNonce}</b> transactions, backed by a second independent signal (funded within {OPERATOR_RULES.sameMinuteWindowSec} s and {Math.round(OPERATOR_RULES.sameAmountTolerance * 100)}% of the same amount, an identical token symbol, or a shared sell recipient).</p>
             <p>Known bridges, routers, launchpad contracts, and busy non-creator wallets are excluded so unrelated users are never merged. Deep chain traces stop at a cap of {OPERATOR_RULES.maxDeepTraceHops} hops (shown with a <code>+</code> on the wallet count). An operator entry states on-chain funding links only. <a href="/operators" className="op-dir-inline-link">Browse all operators →</a></p>
           </div>
+          <div className="card in" id="track-record">
+            <h3>Track record outcome rule</h3>
+            <p>Only tokens first scored within <b>60 minutes</b> of launch count as predictions; tokens first scored more than an hour after launch are excluded from the tables and counted separately. Once a token&apos;s 24-hour window has ended and the 24 h watcher has processed past the end of that window, its outcome is decided once from stored on-chain records:</p>
+            <p><b>Died:</b> within 24 h of launch, liquidity was removed or fell below the emptied level used for operator fates, or the creator (or a wallet linked to the creator by on-chain funding transfers) sold more than 50% of what it received at launch.</p>
+            <p><b>Alive:</b> neither happened and the 24 h watcher covered the full 24 h without a gap.</p>
+            <p><b>Not checked:</b> the watcher recorded a gap, the launch time was unknown, or the token was never watched from launch. Not-checked tokens are counted and shown, never folded into alive. Percentages are shown only when at least 20 tokens are checked. <a href="/track-record" className="op-dir-inline-link">View public track record →</a></p>
+          </div>
           <div className="card in">
             <h3>What it does not check yet</h3>
             <p>The age of X accounts (the X API is not free). Funding links between wallets. Token-level ERC-20 transfer taxes on non-standard token contracts (noted as "token transfer tax not measured"). Tokens launched outside Montra, Ascend and Eleos get no creator history. Exit numbers are simulated at one block and never guaranteed.</p>

@@ -1,4 +1,4 @@
-import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launch, Launchpad, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launch, Launchpad, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TrackRecordMiss, TrackRecordOutcome, WatchGap } from '../src/lib/types';
 import type { RadarCursor, RadarFilters, RadarLaunchItem } from '../src/live/radarFilter';
 import type { CreatorLaunchInfo } from '../src/scan/operators';
 
@@ -92,6 +92,66 @@ export interface WatchedTokenRow {
   watchedFromLaunch: boolean;
   stateJson: string;
   updatedAt: number;
+}
+
+/** Stage 3 D6: Read-only input row assembled from stored tables for 24-hour track-record evaluation. */
+export interface TrackRecordSourceToken {
+  firstScore: FirstScoreRecord;
+  symbol: string;
+  launchpad: Launchpad | null;
+  creator: string | null;
+  createdBlock: number | null;
+  createdAt: number | null;
+  watchUntil: number | null;
+  watchedFromLaunch: boolean;
+  watchedStateJson: string | null;
+  radarLaunchFarm: boolean;
+  firstBuyers: FirstBuyersResponse | null;
+}
+
+export interface TokenOutcomeRow {
+  token: string;
+  symbol: string;
+  band: Band;
+  score: number;
+  scoreVersion: number;
+  launchpad: Launchpad | null;
+  launchFarm: boolean;
+  createdAt: number | null;
+  scoredAt: number;
+  outcome: TrackRecordOutcome;
+  reason: string;
+  decidedAt: number;
+}
+
+export interface TrackRecordBatchBundle {
+  tokens: TrackRecordSourceToken[];
+  eventsByToken: Map<string, TokenEvent[]>;
+  gaps: WatchGap[];
+  operatorGroups: OperatorGroup[];
+  readyPendingBeforeBatch: number;
+  waitingCount: number;
+}
+
+export interface TrackRecordAggregateRow {
+  band: Band;
+  launchpad: Launchpad | null;
+  launchFarm: boolean;
+  scoreVersion: number;
+  tokens: number;
+  died: number;
+  alive: number;
+  notChecked: number;
+}
+
+export interface TrackRecordAggregateBundle {
+  groups: TrackRecordAggregateRow[];
+  lowDied: TrackRecordMiss[];
+  highAlive: TrackRecordMiss[];
+  scoredLate: number;
+  decidedTotal: number;
+  backlog: number;
+  waiting: number;
 }
 
 export interface AppStore {
@@ -219,6 +279,25 @@ export interface AppStore {
   upsertOperatorCreatorLaunches?(launches: CreatorLaunchInfo[]): Promise<void>;
   /** Stage 3 D2: Lists tokens launched by `creators` whose first scan occurred at or after `sinceSec`. */
   listCreatorTokensFirstScannedSince?(creators: string[], sinceSec: number): Promise<Array<{ creator: string; token: string }>>;
+
+  /** Stage 3 D6.1 / D6.3: Loads up to `limit` (<= 500) READY undecided first-scored tokens with ONLY their events & overlapping block-range gaps. */
+  loadTrackRecordPendingBatch?(opts: {
+    cutoffSec: number;
+    nowSec: number;
+    watch24LastBlockTs: number | null;
+    limit: number;
+    excludeToken?: string | null;
+  }): Promise<TrackRecordBatchBundle>;
+  /** Stage 3 D6.1: Write-once insert of decided 24-hour outcomes into `token_outcomes` (ON CONFLICT DO NOTHING). */
+  insertTokenOutcomes?(rows: TokenOutcomeRow[]): Promise<number>;
+  /** Stage 3 D6.1 / D6.3: Aggregates `token_outcomes` in SQL GROUP BY (no row limit) + 2 LIMIT 20 misses queries + decided/backlog/waiting counts. */
+  queryTrackRecordAggregates?(opts: {
+    minScoredAt: number | null;
+    cutoffSec: number;
+    nowSec: number;
+    watch24LastBlockTs: number | null;
+    excludeToken?: string | null;
+  }): Promise<TrackRecordAggregateBundle>;
 
   // Maintenance
   prune(nowMs: number): Promise<void>;

@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
-import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstFunderStatus, FirstScoreRecord, ForcedHigh, Launchpad, OperatorGroup, OperatorLink, OperatorLinkRule, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TokenEventType, WatchGap } from '../../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstFunderStatus, FirstScoreRecord, ForcedHigh, Launchpad, OperatorGroup, OperatorLink, OperatorLinkRule, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TokenEventType, TrackRecordMiss, WatchGap } from '../../src/lib/types';
+import { BLOCK_TIME_S } from '../../src/chain/launchpads';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
 import { extractReportRadarMetrics, type RadarCursor, type RadarLaunchItem } from '../../src/live/radarFilter';
@@ -19,6 +20,11 @@ import {
   type PulseBatchResult,
   type PulseScan,
   type ScanRow,
+  type TokenOutcomeRow,
+  type TrackRecordAggregateBundle,
+  type TrackRecordAggregateRow,
+  type TrackRecordBatchBundle,
+  type TrackRecordSourceToken,
   type WatchedTokenRow,
 } from '../types';
 
@@ -1595,6 +1601,458 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         [low, Math.floor(sinceSec)],
       );
       return r.rows.map((x) => ({ creator: x.creator.toLowerCase(), token: x.token.toLowerCase() }));
+    },
+    async loadTrackRecordPendingBatch(opts): Promise<TrackRecordBatchBundle> {
+      const cut = Math.floor(opts.cutoffSec);
+      const nowSec = Math.floor(opts.nowSec);
+      const watchReadyLimit =
+        opts.watch24LastBlockTs !== null && Number.isFinite(opts.watch24LastBlockTs)
+          ? Math.floor(opts.watch24LastBlockTs) - 120
+          : null;
+      const cap = Math.max(1, Math.min(500, Math.trunc(opts.limit)));
+      const excl = opts.excludeToken ? opts.excludeToken.toLowerCase() : null;
+      const readySql = `(
+        fs.scored_at <= $1::bigint
+        AND (
+          (COALESCE(w.created_at, r.created_at, o.timestamp) IS NOT NULL
+            AND fs.scored_at - COALESCE(w.created_at, r.created_at, o.timestamp) > 3600)
+          OR w.token IS NULL
+          OR w.watched_from_launch IS NOT TRUE
+          OR w.watch_until IS NULL
+          OR w.state_json LIKE '%"gapStopped":{%'
+          OR w.state_json LIKE '%"dataStopped":{%'
+          OR (
+            w.watch_until <= $2::bigint
+            AND $3::bigint IS NOT NULL
+            AND w.watch_until <= $3::bigint
+          )
+        )
+      )`;
+      type FsRow = {
+        token: string;
+        scored_block: string | number | null;
+        scored_at: string | number;
+        score_version: number;
+        band: Band;
+        score: number;
+        checks_json: string;
+        forced_json: string;
+        symbol: string | null;
+        launchpad: string | null;
+        creator: string | null;
+        created_block: string | number | null;
+        created_at: string | number | null;
+        watch_until: string | number | null;
+        watched_from_launch: boolean;
+        state_json: string | null;
+        radar_launch_farm: boolean;
+        fb_data_json: string | null;
+      };
+      type EvRow = {
+        event_key: string;
+        token: string;
+        type: TokenEventType;
+        block: string | number;
+        tx_hash: string;
+        log_index: number;
+        event_at: string | number;
+        sentence: string;
+        data_json: string;
+      };
+      type GapRow = {
+        from_block: string | number;
+        to_block: string | number;
+        reason: string;
+        recorded_at: string | number;
+      };
+
+      const [cntRes, fsRes] = await Promise.all([
+        pool.query<{ backlog: number; waiting: number }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE ${readySql})::int AS backlog,
+             COUNT(*) FILTER (WHERE NOT ${readySql})::int AS waiting
+           FROM first_scores fs
+           LEFT JOIN watched_tokens w ON w.token = fs.token
+           LEFT JOIN radar_launches r ON r.token = fs.token
+           LEFT JOIN operator_creator_launches o ON o.token = fs.token
+           WHERE fs.band IN ('low', 'caution', 'high')
+             AND fs.score IS NOT NULL
+             AND ($4::text IS NULL OR fs.token <> $4)
+             AND NOT EXISTS (SELECT 1 FROM token_outcomes to_done WHERE to_done.token = fs.token)`,
+          [cut, nowSec, watchReadyLimit, excl],
+        ),
+        pool.query<FsRow>(
+          `SELECT
+             fs.token,
+             fs.block AS scored_block,
+             fs.scored_at,
+             fs.score_version,
+             fs.band,
+             fs.score,
+             fs.checks_json,
+             fs.forced_json,
+             COALESCE(
+               NULLIF(w.symbol, ''),
+               NULLIF(r.symbol, ''),
+               NULLIF(o.symbol, ''),
+               (SELECT s.symbol FROM scans s WHERE s.address = fs.token AND s.symbol IS NOT NULL AND s.symbol <> '' ORDER BY s.created_at ASC LIMIT 1)
+             ) AS symbol,
+             COALESCE(
+               w.launchpad,
+               r.launchpad,
+               o.launchpad,
+               (SELECT s.launchpad FROM scans s WHERE s.address = fs.token AND s.launchpad IS NOT NULL ORDER BY s.created_at ASC LIMIT 1)
+             ) AS launchpad,
+             COALESCE(w.creator, NULLIF(r.creator, ''), NULLIF(o.creator, '')) AS creator,
+             COALESCE(w.created_block, r.created_block, o.block) AS created_block,
+             COALESCE(w.created_at, r.created_at, o.timestamp) AS created_at,
+             w.watch_until,
+             COALESCE(w.watched_from_launch, FALSE) AS watched_from_launch,
+             w.state_json,
+             COALESCE(r.launch_farm, FALSE) AS radar_launch_farm,
+             fb.data_json AS fb_data_json
+           FROM first_scores fs
+           LEFT JOIN watched_tokens w ON w.token = fs.token
+           LEFT JOIN radar_launches r ON r.token = fs.token
+           LEFT JOIN operator_creator_launches o ON o.token = fs.token
+           LEFT JOIN token_first_buyers fb ON fb.token = fs.token
+           WHERE fs.band IN ('low', 'caution', 'high')
+             AND fs.score IS NOT NULL
+             AND ($4::text IS NULL OR fs.token <> $4)
+             AND NOT EXISTS (SELECT 1 FROM token_outcomes to_done WHERE to_done.token = fs.token)
+             AND ${readySql}
+           ORDER BY fs.scored_at ASC, fs.token ASC
+           LIMIT $5`,
+          [cut, nowSec, watchReadyLimit, excl, cap],
+        ),
+      ]);
+
+      const readyPendingBeforeBatch = Number(cntRes.rows[0]?.backlog ?? 0);
+      const waitingCount = Number(cntRes.rows[0]?.waiting ?? 0);
+      if (fsRes.rows.length === 0) {
+        return {
+          tokens: [],
+          eventsByToken: new Map(),
+          gaps: [],
+          operatorGroups: [],
+          readyPendingBeforeBatch,
+          waitingCount,
+        };
+      }
+
+      const tokens: TrackRecordSourceToken[] = fsRes.rows.map((x) => {
+        const tok = x.token.toLowerCase();
+        let checks: FirstScoreRecord['checks'] = [];
+        let forcedRules: FirstScoreRecord['forcedRules'] = [];
+        let fb: FirstBuyersResponse | null = null;
+        try { checks = JSON.parse(x.checks_json) as FirstScoreRecord['checks']; } catch { checks = []; }
+        try { forcedRules = JSON.parse(x.forced_json) as FirstScoreRecord['forcedRules']; } catch { forcedRules = []; }
+        if (x.fb_data_json) {
+          try { fb = JSON.parse(x.fb_data_json) as FirstBuyersResponse; } catch { fb = null; }
+        }
+        const lp: Launchpad | null =
+          x.launchpad === 'montra' || x.launchpad === 'ascend' || x.launchpad === 'eleos'
+            ? x.launchpad
+            : null;
+        return {
+          firstScore: {
+            token: tok,
+            block: x.scored_block !== null ? Number(x.scored_block) : null,
+            scoredAt: Number(x.scored_at),
+            scoreVersion: Number(x.score_version),
+            band: x.band,
+            score: Number(x.score),
+            checks,
+            forcedRules,
+          },
+          symbol: x.symbol || short(tok),
+          launchpad: lp,
+          creator: x.creator ? x.creator.toLowerCase() : null,
+          createdBlock: x.created_block !== null && x.created_block !== undefined ? Number(x.created_block) : null,
+          createdAt: x.created_at !== null && x.created_at !== undefined ? Number(x.created_at) : null,
+          watchUntil: x.watch_until !== null && x.watch_until !== undefined ? Number(x.watch_until) : null,
+          watchedFromLaunch: Boolean(x.watched_from_launch),
+          watchedStateJson: x.state_json ?? null,
+          radarLaunchFarm: Boolean(x.radar_launch_farm),
+          firstBuyers: fb,
+        };
+      });
+
+      const batchTokens = tokens.map((t) => t.firstScore.token);
+      let minStartBlock: number | null = null;
+      let maxEndBlock: number | null = null;
+      let minCreatedAt: number | null = null;
+      let maxWatchEndAt: number | null = null;
+      let hasCreator = false;
+      for (const t of tokens) {
+        if (t.creator) hasCreator = true;
+        const spanSec =
+          t.createdAt !== null && t.watchUntil !== null && t.watchUntil > t.createdAt
+            ? t.watchUntil - t.createdAt
+            : 86_400;
+        if (t.createdBlock !== null) {
+          const endBlk = t.createdBlock + Math.ceil(spanSec / BLOCK_TIME_S);
+          if (minStartBlock === null || t.createdBlock < minStartBlock) minStartBlock = t.createdBlock;
+          if (maxEndBlock === null || endBlk > maxEndBlock) maxEndBlock = endBlk;
+        } else if (t.createdAt !== null) {
+          const endAt = (t.watchUntil ?? t.createdAt + 86_400) + 3_600;
+          if (minCreatedAt === null || t.createdAt < minCreatedAt) minCreatedAt = t.createdAt;
+          if (maxWatchEndAt === null || endAt > maxWatchEndAt) maxWatchEndAt = endAt;
+        }
+      }
+
+      const [evRes, gapRes, grpRes] = await Promise.all([
+        pool.query<EvRow>(
+          `SELECT e.event_key, e.token, e.type, e.block, e.tx_hash, e.log_index, e.event_at, e.sentence, e.data_json
+           FROM token_events e
+           WHERE e.token = ANY($1::text[])
+             AND (
+               e.type IN ('died', 'liquidity_drop', 'creator_sell')
+               OR (e.type = 'top10_sell' AND e.data_json LIKE '%"seller":%')
+             )
+           ORDER BY e.event_at ASC, e.block ASC, e.log_index ASC`,
+          [batchTokens],
+        ),
+        minStartBlock !== null || minCreatedAt !== null
+          ? pool.query<GapRow>(
+              `SELECT from_block, to_block, reason, recorded_at
+               FROM watch24_gaps
+               WHERE ($1::bigint IS NOT NULL AND to_block >= $1 AND from_block <= $2)
+                  OR ($3::bigint IS NOT NULL AND recorded_at >= $3 AND recorded_at <= $4)
+               ORDER BY from_block ASC`,
+              [minStartBlock, maxEndBlock, minCreatedAt, maxWatchEndAt],
+            )
+          : Promise.resolve({ rows: [] as GapRow[] }),
+        hasCreator
+          ? pool.query<{ data_json: string }>('SELECT data_json FROM operator_groups ORDER BY updated_at DESC')
+          : Promise.resolve({ rows: [] as Array<{ data_json: string }> }),
+      ]);
+
+      const eventsByToken = new Map<string, TokenEvent[]>();
+      for (const x of evRes.rows) {
+        const tok = x.token.toLowerCase();
+        let data: Record<string, unknown> = {};
+        try { data = JSON.parse(x.data_json) as Record<string, unknown>; } catch { data = {}; }
+        const ev: TokenEvent = {
+          eventKey: x.event_key,
+          token: tok,
+          type: x.type,
+          block: Number(x.block),
+          txHash: x.tx_hash,
+          logIndex: Number(x.log_index),
+          eventAt: Number(x.event_at),
+          sentence: x.sentence,
+          data,
+        };
+        const arr = eventsByToken.get(tok);
+        if (arr) arr.push(ev);
+        else eventsByToken.set(tok, [ev]);
+      }
+
+      const gaps: WatchGap[] = gapRes.rows.map((x) => ({
+        fromBlock: Number(x.from_block),
+        toBlock: Number(x.to_block),
+        reason: x.reason,
+        recordedAt: Number(x.recorded_at),
+      }));
+
+      const operatorGroups: OperatorGroup[] = [];
+      for (const row of grpRes.rows) {
+        try { operatorGroups.push(JSON.parse(row.data_json) as OperatorGroup); } catch { /* ignore */ }
+      }
+
+      return { tokens, eventsByToken, gaps, operatorGroups, readyPendingBeforeBatch, waitingCount };
+    },
+    async insertTokenOutcomes(rows: TokenOutcomeRow[]): Promise<number> {
+      if (!rows.length) return 0;
+      let inserted = 0;
+      const chunkSize = 100;
+      for (let i = 0; i < rows.length; i += chunkSize) {
+        const slice = rows.slice(i, i + chunkSize);
+        const placeholders: string[] = [];
+        const params: unknown[] = [];
+        for (let j = 0; j < slice.length; j++) {
+          const r = slice[j];
+          const base = j * 12;
+          placeholders.push(
+            `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12})`,
+          );
+          params.push(
+            r.token.toLowerCase(),
+            cleanText(r.symbol),
+            r.band,
+            Math.trunc(r.score),
+            Math.trunc(r.scoreVersion),
+            r.launchpad ?? null,
+            Boolean(r.launchFarm),
+            r.createdAt !== null ? Math.floor(r.createdAt) : null,
+            Math.floor(r.scoredAt),
+            r.outcome,
+            cleanText(r.reason),
+            Math.floor(r.decidedAt),
+          );
+        }
+        const res = await pool.query<{ token: string }>(
+          `INSERT INTO token_outcomes
+             (token, symbol, band, score, score_version, launchpad, launch_farm, created_at, scored_at, outcome, reason, decided_at)
+           VALUES ${placeholders.join(',')}
+           ON CONFLICT (token) DO NOTHING
+           RETURNING token`,
+          params,
+        );
+        inserted += res.rows.length;
+      }
+      return inserted;
+    },
+    async queryTrackRecordAggregates(opts): Promise<TrackRecordAggregateBundle> {
+      const minAt = opts.minScoredAt !== null ? Math.floor(opts.minScoredAt) : null;
+      const cut = Math.floor(opts.cutoffSec);
+      const nowSec = Math.floor(opts.nowSec);
+      const watchReadyLimit =
+        opts.watch24LastBlockTs !== null && Number.isFinite(opts.watch24LastBlockTs)
+          ? Math.floor(opts.watch24LastBlockTs) - 120
+          : null;
+      const excl = opts.excludeToken ? opts.excludeToken.toLowerCase() : null;
+      const readySql = `(
+        fs.scored_at <= $1::bigint
+        AND (
+          (COALESCE(w.created_at, r.created_at, o.timestamp) IS NOT NULL
+            AND fs.scored_at - COALESCE(w.created_at, r.created_at, o.timestamp) > 3600)
+          OR w.token IS NULL
+          OR w.watched_from_launch IS NOT TRUE
+          OR w.watch_until IS NULL
+          OR w.state_json LIKE '%"gapStopped":{%'
+          OR w.state_json LIKE '%"dataStopped":{%'
+          OR (
+            w.watch_until <= $2::bigint
+            AND $3::bigint IS NOT NULL
+            AND w.watch_until <= $3::bigint
+          )
+        )
+      )`;
+      type GroupRow = {
+        band: Band;
+        launchpad: string | null;
+        launch_farm: boolean;
+        score_version: number;
+        tokens: number;
+        died: number;
+        alive: number;
+        not_checked: number;
+      };
+      type MissRow = {
+        token: string;
+        symbol: string;
+        launchpad: string | null;
+        score: number;
+        band: Band;
+        score_version: number;
+        scored_at: string | number;
+        reason: string;
+      };
+
+      const [grpRes, lowMissRes, highMissRes, lateRes, decRes, backRes] = await Promise.all([
+        pool.query<GroupRow>(
+          `SELECT
+             band,
+             launchpad,
+             launch_farm,
+             score_version,
+             COUNT(*)::int AS tokens,
+             COUNT(*) FILTER (WHERE outcome = 'died')::int AS died,
+             COUNT(*) FILTER (WHERE outcome = 'alive')::int AS alive,
+             COUNT(*) FILTER (WHERE outcome = 'not_checked')::int AS not_checked
+           FROM token_outcomes
+           WHERE outcome <> 'scored_late'
+             AND ($1::bigint IS NULL OR scored_at >= $1)
+             AND ($2::text IS NULL OR token <> $2)
+           GROUP BY band, launchpad, launch_farm, score_version`,
+          [minAt, excl],
+        ),
+        pool.query<MissRow>(
+          `SELECT token, symbol, launchpad, score, band, score_version, scored_at, reason
+           FROM token_outcomes
+           WHERE band = 'low'
+             AND outcome = 'died'
+             AND ($1::bigint IS NULL OR scored_at >= $1)
+             AND ($2::text IS NULL OR token <> $2)
+           ORDER BY decided_at DESC, scored_at DESC, token ASC
+           LIMIT 20`,
+          [minAt, excl],
+        ),
+        pool.query<MissRow>(
+          `SELECT token, symbol, launchpad, score, band, score_version, scored_at, reason
+           FROM token_outcomes
+           WHERE band = 'high'
+             AND outcome = 'alive'
+             AND ($1::bigint IS NULL OR scored_at >= $1)
+             AND ($2::text IS NULL OR token <> $2)
+           ORDER BY decided_at DESC, scored_at DESC, token ASC
+           LIMIT 20`,
+          [minAt, excl],
+        ),
+        pool.query<{ n: number }>(
+          `SELECT COUNT(*)::int AS n
+           FROM token_outcomes
+           WHERE outcome = 'scored_late'
+             AND ($1::bigint IS NULL OR scored_at >= $1)
+             AND ($2::text IS NULL OR token <> $2)`,
+          [minAt, excl],
+        ),
+        pool.query<{ n: number }>(
+          'SELECT COUNT(*)::int AS n FROM token_outcomes WHERE ($1::text IS NULL OR token <> $1)',
+          [excl],
+        ),
+        pool.query<{ backlog: number; waiting: number }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE ${readySql})::int AS backlog,
+             COUNT(*) FILTER (WHERE NOT ${readySql})::int AS waiting
+           FROM first_scores fs
+           LEFT JOIN watched_tokens w ON w.token = fs.token
+           LEFT JOIN radar_launches r ON r.token = fs.token
+           LEFT JOIN operator_creator_launches o ON o.token = fs.token
+           WHERE fs.band IN ('low', 'caution', 'high')
+             AND fs.score IS NOT NULL
+             AND ($4::text IS NULL OR fs.token <> $4)
+             AND NOT EXISTS (SELECT 1 FROM token_outcomes o_done WHERE o_done.token = fs.token)`,
+          [cut, nowSec, watchReadyLimit, excl],
+        ),
+      ]);
+
+      const normLp = (raw: string | null): Launchpad | null =>
+        raw === 'montra' || raw === 'ascend' || raw === 'eleos' ? raw : null;
+
+      const groups: TrackRecordAggregateRow[] = grpRes.rows.map((x) => ({
+        band: x.band,
+        launchpad: normLp(x.launchpad),
+        launchFarm: Boolean(x.launch_farm),
+        scoreVersion: Number(x.score_version),
+        tokens: Number(x.tokens),
+        died: Number(x.died),
+        alive: Number(x.alive),
+        notChecked: Number(x.not_checked),
+      }));
+
+      const toMiss = (x: MissRow): TrackRecordMiss => ({
+        token: x.token.toLowerCase(),
+        symbol: x.symbol,
+        launchpad: normLp(x.launchpad),
+        firstScore: Number(x.score),
+        band: x.band,
+        scoreVersion: Number(x.score_version),
+        scoredAt: Number(x.scored_at),
+        reason: x.reason,
+      });
+
+      return {
+        groups,
+        lowDied: lowMissRes.rows.map(toMiss),
+        highAlive: highMissRes.rows.map(toMiss),
+        scoredLate: Number(lateRes.rows[0]?.n ?? 0),
+        decidedTotal: Number(decRes.rows[0]?.n ?? 0),
+        backlog: Number(backRes.rows[0]?.backlog ?? 0),
+        waiting: Number(backRes.rows[0]?.waiting ?? 0),
+      };
     },
 
     async prune(nowMs) {

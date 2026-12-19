@@ -36,6 +36,10 @@ const PAGE_META: Record<string, { title: string; desc: string }> = {
     title: 'Operators · Aletheia',
     desc: 'Directory of funding-linked creator networks on Elysium, built from on-chain funding transfers across Montra, Ascend and Eleos.',
   },
+  '/track-record': {
+    title: 'Track record · Aletheia',
+    desc: "Every token's first score on Elysium, checked 24 hours later. Plain counts by band, launchpad, launch farm, and score version.",
+  },
   '/intel': {
     title: 'Token Intel · Ask, Dossier, Holder Map & Compare · Aletheia',
     desc: 'Ask Aletheia about any Elysium token, inspect creator launch history, map top holders, or compare two tokens side by side.',
@@ -179,7 +183,7 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
 
   if (method === 'GET' && path === '/sitemap.xml') {
     const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
-    const pages = ['/', '/intel', '/live', '/operators', '/docs'];
+    const pages = ['/', '/intel', '/live', '/operators', '/track-record', '/docs'];
     const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages.map((p) => `  <url><loc>${esc(origin + p)}</loc></url>`).join('\n')}\n</urlset>\n`;
     return new Response(xml, {
       status: 200,

@@ -266,4 +266,21 @@ CREATE TABLE IF NOT EXISTS operator_creator_launches (
   updated_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS operator_creator_launches_creator ON operator_creator_launches(creator);
+
+CREATE TABLE IF NOT EXISTS token_outcomes (
+  token TEXT PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  band TEXT NOT NULL,
+  score INTEGER NOT NULL,
+  score_version INTEGER NOT NULL,
+  launchpad TEXT,
+  launch_farm BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at BIGINT,
+  scored_at BIGINT NOT NULL,
+  outcome TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  decided_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS token_outcomes_scored_at ON token_outcomes(scored_at DESC);
+CREATE INDEX IF NOT EXISTS token_outcomes_misses ON token_outcomes(band, outcome, decided_at DESC, scored_at DESC);
 `;

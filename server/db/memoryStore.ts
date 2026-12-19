@@ -1,4 +1,5 @@
-import type { FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, WatchGap } from '../../src/lib/types';
+import type { FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launchpad, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TrackRecordMiss, WatchGap } from '../../src/lib/types';
+import { BLOCK_TIME_S } from '../../src/chain/launchpads';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
 import { evaluateRadarFilter, extractReportRadarMetrics, type RadarCursor, type RadarLaunchItem } from '../../src/live/radarFilter';
@@ -18,6 +19,11 @@ import {
   type PulseBatchResult,
   type PulseScan,
   type ScanRow,
+  type TokenOutcomeRow,
+  type TrackRecordAggregateBundle,
+  type TrackRecordAggregateRow,
+  type TrackRecordBatchBundle,
+  type TrackRecordSourceToken,
   type WatchedTokenRow,
 } from '../types';
 
@@ -49,6 +55,7 @@ export function createMemoryStore(): AppStore {
   const operatorAliases = new Map<string, string>();
   const operatorTraceJobs = new Map<string, OperatorTraceJob>();
   const operatorCreatorLaunches = new Map<string, CreatorLaunchInfo>();
+  const tokenOutcomes = new Map<string, TokenOutcomeRow>();
 
   const trimSnapshots = (nowMs: number, keepVersion?: number) => {
     const cutoff = nowMs - REPORT_SNAPSHOT_TTL_MS;
@@ -422,7 +429,7 @@ export function createMemoryStore(): AppStore {
     },
     async recordWatchGap(gap) {
       watchGaps.push({ ...gap });
-      if (watchGaps.length > 500) watchGaps.splice(0, watchGaps.length - 500);
+      if (watchGaps.length > 10_000) watchGaps.splice(0, watchGaps.length - 10_000);
     },
     async getWatchGaps(sinceBlock, limit = 50) {
       const filtered = sinceBlock !== undefined ? watchGaps.filter((g) => g.toBlock >= sinceBlock) : watchGaps;
@@ -747,6 +754,271 @@ export function createMemoryStore(): AppStore {
       }
       out.sort((a, b) => b.firstAt - a.firstAt || a.token.localeCompare(b.token));
       return out.slice(0, 100).map(({ creator, token }) => ({ creator, token }));
+    },
+
+    async loadTrackRecordPendingBatch(opts): Promise<TrackRecordBatchBundle> {
+      const cut = Math.floor(opts.cutoffSec);
+      const nowSec = Math.floor(opts.nowSec);
+      const watchReadyLimit =
+        opts.watch24LastBlockTs !== null && Number.isFinite(opts.watch24LastBlockTs)
+          ? Math.floor(opts.watch24LastBlockTs) - 120
+          : null;
+      const cap = Math.max(1, Math.min(500, Math.trunc(opts.limit)));
+      const excl = opts.excludeToken ? opts.excludeToken.toLowerCase() : null;
+
+      const isReady = (fs: FirstScoreRecord): boolean => {
+        if (fs.scoredAt > cut) return false;
+        const tok = fs.token.toLowerCase();
+        const w = watchedTokens.get(tok) ?? null;
+        const r = radarLaunches.get(tok) ?? null;
+        const o = operatorCreatorLaunches.get(tok) ?? null;
+        const createdAt = w?.createdAt ?? r?.timestamp ?? o?.timestamp ?? null;
+        if (createdAt !== null && fs.scoredAt - createdAt > 3_600) return true;
+        if (!w || !w.watchedFromLaunch || w.watchUntil === null) return true;
+        if (w.stateJson.includes('"gapStopped":{') || w.stateJson.includes('"dataStopped":{')) return true;
+        if (w.watchUntil > nowSec) return false;
+        return watchReadyLimit !== null && w.watchUntil <= watchReadyLimit;
+      };
+
+      const readyPending: FirstScoreRecord[] = [];
+      let waitingCount = 0;
+      for (const fs of firstScores.values()) {
+        const tok = fs.token.toLowerCase();
+        if (excl && tok === excl) continue;
+        if (tokenOutcomes.has(tok)) continue;
+        if (!((fs.band === 'low' || fs.band === 'caution' || fs.band === 'high') && fs.score !== null)) continue;
+        if (isReady(fs)) readyPending.push(fs);
+        else waitingCount++;
+      }
+      readyPending.sort((a, b) => a.scoredAt - b.scoredAt || a.token.localeCompare(b.token));
+
+      const readyPendingBeforeBatch = readyPending.length;
+      if (readyPendingBeforeBatch === 0) {
+        return {
+          tokens: [],
+          eventsByToken: new Map(),
+          gaps: [],
+          operatorGroups: [],
+          readyPendingBeforeBatch: 0,
+          waitingCount,
+        };
+      }
+
+      const slice = readyPending.slice(0, cap);
+      const batchSet = new Set(slice.map((fs) => fs.token.toLowerCase()));
+
+      const firstScanByToken = new Map<string, ScanRow>();
+      for (const s of scans) {
+        const tok = s.address.toLowerCase();
+        if (!batchSet.has(tok)) continue;
+        const prev = firstScanByToken.get(tok);
+        if (!prev || s.at < prev.at) firstScanByToken.set(tok, s);
+      }
+
+      let minStartBlock: number | null = null;
+      let maxEndBlock: number | null = null;
+      let minCreatedAt: number | null = null;
+      let maxWatchEndAt: number | null = null;
+      let hasCreator = false;
+
+      const tokens: TrackRecordSourceToken[] = slice.map((fs) => {
+        const tok = fs.token.toLowerCase();
+        const w = watchedTokens.get(tok) ?? null;
+        const r = radarLaunches.get(tok) ?? null;
+        const o = operatorCreatorLaunches.get(tok) ?? null;
+        const sc = firstScanByToken.get(tok) ?? null;
+        const fb = firstBuyers.get(tok)?.data ?? null;
+        const rawLp = w?.launchpad ?? r?.launchpad ?? o?.launchpad ?? sc?.launchpad ?? null;
+        const lp: Launchpad | null =
+          rawLp === 'montra' || rawLp === 'ascend' || rawLp === 'eleos' ? rawLp : null;
+        const creator = (w?.creator ?? (r?.creator || null) ?? (o?.creator || null))?.toLowerCase() ?? null;
+        const createdBlock = w?.createdBlock ?? r?.block ?? o?.block ?? null;
+        const createdAt = w?.createdAt ?? r?.timestamp ?? o?.timestamp ?? null;
+        const watchUntil = w?.watchUntil ?? null;
+
+        if (creator) hasCreator = true;
+        const spanSec =
+          createdAt !== null && watchUntil !== null && watchUntil > createdAt
+            ? watchUntil - createdAt
+            : 86_400;
+        if (createdBlock !== null) {
+          const endBlk = createdBlock + Math.ceil(spanSec / BLOCK_TIME_S);
+          if (minStartBlock === null || createdBlock < minStartBlock) minStartBlock = createdBlock;
+          if (maxEndBlock === null || endBlk > maxEndBlock) maxEndBlock = endBlk;
+        } else if (createdAt !== null) {
+          const endAt = (watchUntil ?? createdAt + 86_400) + 3_600;
+          if (minCreatedAt === null || createdAt < minCreatedAt) minCreatedAt = createdAt;
+          if (maxWatchEndAt === null || endAt > maxWatchEndAt) maxWatchEndAt = endAt;
+        }
+
+        return {
+          firstScore: {
+            ...fs,
+            token: tok,
+            checks: fs.checks.map((c) => ({ ...c })),
+            forcedRules: fs.forcedRules.map((f) => ({ ...f })),
+          },
+          symbol: w?.symbol || r?.symbol || o?.symbol || sc?.symbol || short(tok),
+          launchpad: lp,
+          creator,
+          createdBlock,
+          createdAt,
+          watchUntil,
+          watchedFromLaunch: Boolean(w?.watchedFromLaunch),
+          watchedStateJson: w?.stateJson ?? null,
+          radarLaunchFarm: Boolean(r?.launchFarm),
+          firstBuyers: fb,
+        };
+      });
+
+      const eventsByToken = new Map<string, TokenEvent[]>();
+      for (const ev of tokenEvents.values()) {
+        const tok = ev.token.toLowerCase();
+        if (!batchSet.has(tok)) continue;
+        const relevant =
+          ev.type === 'died' ||
+          ev.type === 'liquidity_drop' ||
+          ev.type === 'creator_sell' ||
+          (ev.type === 'top10_sell' && typeof ev.data?.seller === 'string' && ev.data.seller.length > 0);
+        if (!relevant) continue;
+        const arr = eventsByToken.get(tok);
+        if (arr) arr.push(ev);
+        else eventsByToken.set(tok, [ev]);
+      }
+      for (const arr of eventsByToken.values()) {
+        arr.sort((a, b) => a.eventAt - b.eventAt || a.block - b.block || a.logIndex - b.logIndex);
+      }
+
+      const gaps = watchGaps
+        .filter((g) => {
+          if (minStartBlock !== null && maxEndBlock !== null && g.toBlock >= minStartBlock && g.fromBlock <= maxEndBlock) {
+            return true;
+          }
+          if (minCreatedAt !== null && maxWatchEndAt !== null && g.recordedAt >= minCreatedAt && g.recordedAt <= maxWatchEndAt) {
+            return true;
+          }
+          return false;
+        })
+        .sort((a, b) => a.fromBlock - b.fromBlock);
+
+      const groups = hasCreator ? [...operatorGroups.values()] : [];
+
+      return { tokens, eventsByToken, gaps, operatorGroups: groups, readyPendingBeforeBatch, waitingCount };
+    },
+
+    async insertTokenOutcomes(rows: TokenOutcomeRow[]): Promise<number> {
+      let inserted = 0;
+      for (const r of rows) {
+        const tok = r.token.toLowerCase();
+        if (tokenOutcomes.has(tok)) continue;
+        tokenOutcomes.set(tok, { ...r, token: tok });
+        inserted++;
+      }
+      return inserted;
+    },
+
+    async queryTrackRecordAggregates(opts): Promise<TrackRecordAggregateBundle> {
+      const minAt = opts.minScoredAt !== null ? Math.floor(opts.minScoredAt) : null;
+      const cut = Math.floor(opts.cutoffSec);
+      const nowSec = Math.floor(opts.nowSec);
+      const watchReadyLimit =
+        opts.watch24LastBlockTs !== null && Number.isFinite(opts.watch24LastBlockTs)
+          ? Math.floor(opts.watch24LastBlockTs) - 120
+          : null;
+      const excl = opts.excludeToken ? opts.excludeToken.toLowerCase() : null;
+
+      const groupMap = new Map<string, TrackRecordAggregateRow>();
+      const lowDiedCandidates: TokenOutcomeRow[] = [];
+      const highAliveCandidates: TokenOutcomeRow[] = [];
+      let decidedTotal = 0;
+      let scoredLate = 0;
+
+      for (const r of tokenOutcomes.values()) {
+        if (excl && r.token === excl) continue;
+        decidedTotal++;
+        if (minAt !== null && r.scoredAt < minAt) continue;
+        if (r.outcome === 'scored_late') {
+          scoredLate++;
+          continue;
+        }
+
+        const key = `${r.band}|${r.launchpad ?? ''}|${r.launchFarm ? 1 : 0}|${r.scoreVersion}`;
+        let g = groupMap.get(key);
+        if (!g) {
+          g = {
+            band: r.band,
+            launchpad: r.launchpad,
+            launchFarm: r.launchFarm,
+            scoreVersion: r.scoreVersion,
+            tokens: 0,
+            died: 0,
+            alive: 0,
+            notChecked: 0,
+          };
+          groupMap.set(key, g);
+        }
+        g.tokens++;
+        if (r.outcome === 'died') g.died++;
+        else if (r.outcome === 'alive') g.alive++;
+        else g.notChecked++;
+
+        if (r.band === 'low' && r.outcome === 'died') lowDiedCandidates.push(r);
+        if (r.band === 'high' && r.outcome === 'alive') highAliveCandidates.push(r);
+      }
+
+      const sortMiss = (a: TokenOutcomeRow, b: TokenOutcomeRow) =>
+        b.decidedAt - a.decidedAt || b.scoredAt - a.scoredAt || a.token.localeCompare(b.token);
+
+      const toMiss = (r: TokenOutcomeRow): TrackRecordMiss => ({
+        token: r.token,
+        symbol: r.symbol,
+        launchpad: r.launchpad,
+        firstScore: r.score,
+        band: r.band,
+        scoreVersion: r.scoreVersion,
+        scoredAt: r.scoredAt,
+        reason: r.reason,
+      });
+
+      const lowDied = lowDiedCandidates.sort(sortMiss).slice(0, 20).map(toMiss);
+      const highAlive = highAliveCandidates.sort(sortMiss).slice(0, 20).map(toMiss);
+
+      let backlog = 0;
+      let waiting = 0;
+      for (const fs of firstScores.values()) {
+        const tok = fs.token.toLowerCase();
+        if (excl && tok === excl) continue;
+        if (tokenOutcomes.has(tok)) continue;
+        if (!((fs.band === 'low' || fs.band === 'caution' || fs.band === 'high') && fs.score !== null)) continue;
+        let ready = false;
+        if (fs.scoredAt <= cut) {
+          const w = watchedTokens.get(tok) ?? null;
+          const r = radarLaunches.get(tok) ?? null;
+          const o = operatorCreatorLaunches.get(tok) ?? null;
+          const createdAt = w?.createdAt ?? r?.timestamp ?? o?.timestamp ?? null;
+          if (createdAt !== null && fs.scoredAt - createdAt > 3_600) {
+            ready = true;
+          } else if (!w || !w.watchedFromLaunch || w.watchUntil === null) {
+            ready = true;
+          } else if (w.stateJson.includes('"gapStopped":{') || w.stateJson.includes('"dataStopped":{')) {
+            ready = true;
+          } else if (w.watchUntil <= nowSec && watchReadyLimit !== null && w.watchUntil <= watchReadyLimit) {
+            ready = true;
+          }
+        }
+        if (ready) backlog++;
+        else waiting++;
+      }
+
+      return {
+        groups: [...groupMap.values()],
+        lowDied,
+        highAlive,
+        scoredLate,
+        decidedTotal,
+        backlog,
+        waiting,
+      };
     },
 
     async prune(nowMs) {

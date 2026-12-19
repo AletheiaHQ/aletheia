@@ -6,6 +6,7 @@ import DocsPage from './pages/DocsPage';
 import ScanPage from './pages/ScanPage';
 import OperatorPage from './pages/OperatorPage';
 import OperatorsPage from './pages/OperatorsPage';
+import TrackRecordPage from './pages/TrackRecordPage';
 import IntelPage from './pages/IntelPage';
 import HoldersPage from './pages/HoldersPage';
 
@@ -27,6 +28,7 @@ export function AppRoutes() {
         <Route path="/scan/:address" element={<ScanPage />} />
         <Route path="/operators" element={<OperatorsPage />} />
         <Route path="/operator/:id" element={<OperatorPage />} />
+        <Route path="/track-record" element={<TrackRecordPage />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </Shell>

@@ -177,6 +177,8 @@ export function Shell({ children }: { children: ReactNode }) {
       name = 'Report';
     } else if (pathname === '/operators') {
       name = 'Operators';
+    } else if (pathname === '/track-record') {
+      name = 'Track record';
     } else if (pathname.startsWith('/operator/')) {
       const seg = pathname.slice('/operator/'.length);
       let decoded = '';

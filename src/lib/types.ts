@@ -452,3 +452,87 @@ export interface OperatorsDirectoryHealth {
   builtAtMs: number | null;
   buildMs: number | null;
 }
+
+// Stage 3 D6: Public Track record (/v1/track-record & /track-record)
+export type TrackRecordWindow = '7d' | '30d' | 'all';
+export type TrackRecordOutcome = 'died' | 'alive' | 'not_checked' | 'scored_late';
+
+export interface TrackRecordBandRow {
+  band: Band;
+  tokens: number;
+  died: number;
+  alive: number;
+  notChecked: number;
+  checked: number;
+  /** Died % of checked (0..100, 1 decimal), or null when checked < 20 (minSampleForShare). */
+  diedShare: number | null;
+}
+
+export interface TrackRecordBandTable {
+  rows: TrackRecordBandRow[];
+  totals: {
+    tokens: number;
+    died: number;
+    alive: number;
+    notChecked: number;
+    checked: number;
+    diedShare: number | null;
+  };
+}
+
+export interface TrackRecordLaunchpadSplit {
+  launchpad: Launchpad | 'other';
+  label: string;
+  table: TrackRecordBandTable;
+}
+
+export interface TrackRecordFarmSplit {
+  kind: 'not_farm' | 'launch_farm';
+  label: string;
+  table: TrackRecordBandTable;
+}
+
+export interface TrackRecordVersionSplit {
+  scoreVersion: number;
+  label: string;
+  current: boolean;
+  table: TrackRecordBandTable;
+}
+
+export interface TrackRecordMiss {
+  token: string;
+  symbol: string;
+  launchpad: Launchpad | null;
+  firstScore: number;
+  band: Band;
+  scoreVersion: number;
+  scoredAt: number;
+  reason: string;
+}
+
+export interface TrackRecordResponse {
+  window: TrackRecordWindow;
+  windowDays: number | null;
+  minSampleForShare: number;
+  builtAtMs: number;
+  cached: boolean;
+  backlog: number;
+  scoredLate: number;
+  overall: TrackRecordBandTable;
+  byLaunchpad: TrackRecordLaunchpadSplit[];
+  byFarm: TrackRecordFarmSplit[];
+  byScoreVersion: TrackRecordVersionSplit[];
+  misses: {
+    lowDied: TrackRecordMiss[];
+    highAlive: TrackRecordMiss[];
+  };
+}
+
+export interface TrackRecordHealth {
+  decided: number;
+  backlog: number;
+  waiting: number;
+  lastBatchMs: number | null;
+  builtAtMs: number | null;
+  buildMs: number | null;
+}

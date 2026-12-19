@@ -22,6 +22,7 @@ import { createReportCache, createScanQueue, createPartialRetryScheduler, create
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
 import { createRadarBackfill, createUnscoredNonFarmSweeper } from './engine/radarBackfill';
+import { startTrackRecordJob } from './engine/trackRecord';
 import {
   BACKFILL_RESCORE_MAX_PER_HOUR,
   createOperatorEngine,
@@ -809,6 +810,15 @@ async function main() {
   }, 30 * 60_000);
   pruneTimer.unref();
 
+  // Stage 3 D6 / D6.1: Paced <=500-token batch decision + 10-minute track-record snapshot job (zero RPC)
+  const ownTokenAddr =
+    config.tokenAddress && isAddress(config.tokenAddress) ? config.tokenAddress.toLowerCase() : null;
+  const trackRecordJob = startTrackRecordJob(store, {
+    excludeToken: ownTokenAddr,
+    isBusy: () => queue.waiting.user > 0,
+    log,
+  });
+
   const shutdown = async () => {
     log('shutting_down');
     watcher?.stop();
@@ -820,6 +830,7 @@ async function main() {
     launchOperatorRescore?.stop();
     forcedRescore.stop();
     partialRetry.stop();
+    trackRecordJob.stop();
     clearInterval(rpcLogTimer);
     clearInterval(pruneTimer);
     clearInterval(forcedRescoreSweepTimer);
