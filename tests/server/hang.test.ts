@@ -38,8 +38,9 @@ describe('7.0 step 0: engine hang protection', () => {
       return Promise.resolve(new Response(JSON.stringify({ jsonrpc: '2.0', id: b.id, result: '0x2a' })));
     }) as typeof fetch;
 
-    const p1 = rpc('eth_blockNumber', [], { timeoutMs: 30, retries: 0 }).catch((e) => e);
-    const p2 = rpc('eth_blockNumber', [], { timeoutMs: 30, retries: 0 }).catch((e) => e);
+    const p1 = rpc('eth_blockNumber', [], { timeoutMs: 40, retries: 0 }).catch((e) => e);
+    await vi.waitFor(() => expect(callNum).toBe(1));
+    const p2 = rpc('eth_blockNumber', [], { timeoutMs: 40, retries: 0 }).catch((e) => e);
     const [e1, e2] = await Promise.all([p1, p2]);
     expect(e1).toBeInstanceOf(RpcError);
     expect((e1 as RpcError).code).toBe('timeout');
@@ -183,6 +184,7 @@ describe('7.0 step 0: engine hang protection', () => {
     }) as typeof fetch;
 
     const p1 = rpc('eth_blockNumber', [], { timeoutMs: 500, retries: 0 });
+    await vi.waitFor(() => expect(releaseFirst).toBeTypeOf('function'));
     const err = await rpc('eth_blockNumber', [], { timeoutMs: 500, slotWaitMs: 30, retries: 0 }).catch((e) => e);
     expect(err).toBeInstanceOf(RpcError);
     expect((err as RpcError).code).toBe('timeout');

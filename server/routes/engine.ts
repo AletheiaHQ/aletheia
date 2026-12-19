@@ -1,5 +1,17 @@
 import { BLOCK_TIME_S } from '../../src/chain/launchpads';
-import { rpcCallCount, rpcCallCountsByPriority, rpcCallsLast5Min, rpc429Count, rpc429sLast5Min, ethCall } from '../../src/chain/rpc';
+import {
+  rpcCallCount,
+  rpcCallCountsByPriority,
+  rpcCallsLast5Min,
+  rpc429Count,
+  rpc429sLast5Min,
+  rpcHttpRequestCount,
+  rpcHttpRequestsLast5Min,
+  rpcByPriorityLast5Min,
+  rpcByMethodLast5Min,
+  rpcPacingFactor,
+  ethCall,
+} from '../../src/chain/rpc';
 import { isAddress, normalise, short } from '../../src/lib/address';
 import type { FirstBuyersResponse, RugFeedItem, RugFeedResponse, ScanReport, TokenEventsResponse, TokenInfo, TokenTimelineStatus, WatchedEventsResponse } from '../../src/lib/types';
 import { CURRENT_SCORE_VERSION, EXIT } from '../../src/scan/config';
@@ -234,7 +246,12 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       rpc429s: rpc429Count(),
       rpcCallsLast5Min: rpcCallsLast5Min(nowMs),
       rpc429sLast5Min: rpc429sLast5Min(nowMs),
+      rpcHttpRequests: rpcHttpRequestCount(),
+      rpcHttpRequestsLast5Min: rpcHttpRequestsLast5Min(nowMs),
       rpcCallsByPriority: rpcCallCountsByPriority(),
+      rpcByPriorityLast5Min: rpcByPriorityLast5Min(nowMs),
+      rpcByMethodLast5Min: rpcByMethodLast5Min(nowMs),
+      rpcPacingFactor: rpcPacingFactor(nowMs),
       ...(w24 ? { watch24: w24 } : {}),
       operators,
       ...ctx.cache.size,

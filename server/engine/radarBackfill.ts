@@ -5,7 +5,7 @@
 // and recomputes exact 24 h launch-farm counts across the full table on completion.
 import type { Launch, ScanReport } from '../../src/lib/types';
 import { headInfo as chainHeadInfo, launchesInRange as chainLaunchesInRange } from '../../src/chain/launches';
-import { blockTimestamp as chainBlockTs, rpc429Count, RpcError } from '../../src/chain/rpc';
+import { blockTimestamp as chainBlockTs, rpc429Count, rpcPacingFactor, RpcError } from '../../src/chain/rpc';
 import { short } from '../../src/lib/address';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { DEFAULT_RADAR_FILTERS, extractReportRadarMetrics, type RadarBackfillStatus, type RadarLaunchItem } from '../../src/live/radarFilter';
@@ -53,6 +53,7 @@ export interface RadarBackfillOpts {
   onComplete?: (info: { chunks: number; inserted: number; ms: number; creatorHours: CreatorHourRow[] }) => void;
   log?: (event: string, extra?: Record<string, unknown>) => void;
   get429Count?: () => number;
+  getPacingFactor?: () => number;
   now?: () => number;
 }
 
@@ -99,6 +100,7 @@ export function createRadarBackfill(opts: RadarBackfillOpts) {
   const resolveSymbolsFn = opts.resolveSymbols ?? (async (toks: string[]) => new Map(toks.map((t) => [t.toLowerCase(), short(t)])));
   const get429s = opts.get429Count ?? rpc429Count;
   const now = opts.now ?? Date.now;
+  const getPacingFactor = opts.getPacingFactor ?? (() => rpcPacingFactor(now()));
 
   let stopped = false;
   let running = false;
@@ -212,7 +214,7 @@ export function createRadarBackfill(opts: RadarBackfillOpts) {
 
     let creatorHoursList: CreatorHourRow[] = [];
     try {
-      await runWithRpcPriority('watch24', async () => {
+      await runWithRpcPriority({ priority: 'watch24', paced: true }, async () => {
         const { head, ts: rawTs } = await headFn();
         const headTs = Math.floor(rawTs);
         const targetStartTs = headTs - WINDOW_24H_SEC - EDGE_SAFETY_SEC;
@@ -291,9 +293,10 @@ export function createRadarBackfill(opts: RadarBackfillOpts) {
           state.done++;
           emitProgress();
           const hit429 = get429s() > r429Before;
-          const basePause = shouldSlow() && pauseMs > 0 ? Math.max(pauseMs * 6, 2_500) : pauseMs;
+          const factor = Math.max(1, getPacingFactor());
+          const basePause = Math.round((shouldSlow() && pauseMs > 0 ? Math.max(pauseMs * 6, 2_500) : pauseMs) * factor);
           if ((basePause > 0 || hit429) && state.done < state.total && !stopped) {
-            await sleep(hit429 ? Math.max(basePause * 2, 3_000) : basePause);
+            await sleep(hit429 ? Math.max(basePause * 2, Math.round(3_000 * factor)) : basePause);
           }
         }
 

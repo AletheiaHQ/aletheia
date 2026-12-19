@@ -68,10 +68,14 @@ async function main() {
   rpcConfig.url = config.rpcUrl;
   rpcConfig.callUrl = config.rpcCallUrl;
   rpcConfig.maxInFlight = config.rpcCallUrl ? 8 : 5;
-  // C3.8.1: Applied ONLY to `watch24` priority (backfill + watch24) and sweeper-started auto scans (`paced: true`);
-  // visitor scans (`user`), `watcher`, and live launch auto scans are NEVER paced.
+  // C3.8.1 + D4: Applied ONLY on public RPC (`!rpcCallUrl`):
+  // - `minCallGapMs`/`logsGapMs`: `watch24` base (1x) + adaptive-paced background lanes (scaled by `rpcPacingFactor`).
+  // - `publicCuPerSec`/`publicCuBurst`: priority-ordered CU smoother (`watcher > user > watch24 > auto > paced`)
+  //   staying just below Conduit's ~7.5 heavy-CU/s burst limit so bursts don't self-inflict 429 retry storms.
   rpcConfig.minCallGapMs = config.rpcCallUrl ? 0 : 280;
   rpcConfig.logsGapMs = config.rpcCallUrl ? 0 : 420;
+  rpcConfig.publicCuPerSec = config.rpcCallUrl ? 0 : 7.5;
+  rpcConfig.publicCuBurst = config.rpcCallUrl ? 0 : 5.5;
   rpcConfig.slotWaitMs = 20_000;
 
   const dbConfigured = config.databaseUrl.length > 0;

@@ -31,7 +31,7 @@ import {
 } from '../../src/scan/operatorScore';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { isReportComplete } from './cache';
-import { blockNumber, blockTimestamp } from '../../src/chain/rpc';
+import { blockNumber, blockTimestamp, rpcPacingFactor } from '../../src/chain/rpc';
 import { multicall3 } from '../../src/chain/multicall';
 import { readCreatorTokenFates } from '../../src/chain/poolState';
 import { decodeString } from '../../src/scan/scanToken';
@@ -133,6 +133,8 @@ export interface OperatorRescoreSchedulerOpts {
     entry: { rank: number; meta: OperatorRescoreMeta },
   ) => Promise<OperatorRescoreDeferredCheckResult> | OperatorRescoreDeferredCheckResult;
   now?: () => number;
+  /** Stage 3 D4 Part C: Adaptive pacing multiplier provider for launch reads & deep traces (defaults to rpcPacingFactor). */
+  getPacingFactor?: () => number;
   log?: (event: string, extra?: Record<string, unknown>) => void;
 }
 
@@ -546,6 +548,8 @@ export interface OperatorEngineOpts {
   getOperatorRescoreCount?: () => number;
   /** Stage 3 D2.1: Read operator rescore scheduler counters (queued, deferred, dropped) for /health. */
   getOperatorRescoreStats?: () => { queued: number; deferred: number; dropped: number };
+  /** Stage 3 D4 Part C: Adaptive pacing multiplier provider for launch reads & deep traces (defaults to rpcPacingFactor). */
+  getPacingFactor?: () => number;
   log?: (event: string, extra?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -566,6 +570,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   const findFunder = opts.findFunderFn ?? findFirstFunder;
   const isMockMode = Boolean(opts.findFunderFn) && !opts.enrichLaunchesFn;
   const now = opts.now ?? Date.now;
+  const getPacingFactor = opts.getPacingFactor ?? (() => rpcPacingFactor(now()));
+  const OP_RPC_PRIO = { priority: 'watch24' as const, paced: true };
 
   let started = false;
   let stopped = false;
@@ -892,7 +898,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       pruneLaunchRpcLog(ts);
       return;
     }
-    const gapMs = Math.ceil(60_000 / maxLaunchReadRpcPerMin);
+    const factor = Math.max(1, getPacingFactor());
+    const gapMs = Math.ceil((60_000 / maxLaunchReadRpcPerMin) * factor);
     await waitLaunchBudgetAvailable(weight);
     if (!stopped) {
       const ts = now();
@@ -903,8 +910,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   }
 
   /**
-   * D1.3 / D2.1: Cooperative yield + ~60 calls/min leaky-bucket pacer for background deep tracing.
-   * Sleeps in <= 250 ms slices so active visitor scans, watch24 catch-up, or stop() always take precedence immediately.
+   * D1.3 / D2.1 / D4: Cooperative yield + ~60 calls/min leaky-bucket pacer for background deep tracing,
+   * scaled by adaptive `rpcPacingFactor` when 5-min 429 share rises above 15%.
    */
   async function paceDeepRpc(calls = 1): Promise<void> {
     await yieldForDeepTrace();
@@ -916,7 +923,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       pruneDeepRpcLog(ts);
       return;
     }
-    const gapMs = Math.ceil(60_000 / maxDeepRpcPerMin);
+    const factor = Math.max(1, getPacingFactor());
+    const gapMs = Math.ceil((60_000 / maxDeepRpcPerMin) * factor);
     while (!stopped) {
       await yieldForDeepTrace();
       if (stopped) return;
@@ -1020,8 +1028,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       const nowS = Math.floor(now() / 1000);
       let entries = funderLaunchCache.get(w)?.launches;
       if (!entries) {
-        const { block: headBlk } = await runWithRpcPriority('watch24', () => getHeadFresh(enrichStep)).catch(() => ({ block: 0 }));
-        const res = await runWithRpcPriority('watch24', () =>
+        const { block: headBlk } = await runWithRpcPriority(OP_RPC_PRIO, () => getHeadFresh(enrichStep)).catch(() => ({ block: 0 }));
+        const res = await runWithRpcPriority(OP_RPC_PRIO, () =>
           readFunderAllTimeLaunches(w, {
             beforeStep: enrichStep,
             nowSec: () => Math.floor(now() / 1000),
@@ -1057,14 +1065,14 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
 
       await enrichStep(1);
       if (stopped) return;
-      const symRes = await runWithRpcPriority('watch24', () =>
+      const symRes = await runWithRpcPriority(OP_RPC_PRIO, () =>
         multicall3(missing.map((m) => ({ target: m.token, callData: '0x95d89b41' }))),
       ).catch(() => []);
 
-      const { block: headBlk, ts: headTs } = await runWithRpcPriority('watch24', () => getHeadFresh(enrichStep));
+      const { block: headBlk, ts: headTs } = await runWithRpcPriority(OP_RPC_PRIO, () => getHeadFresh(enrichStep));
       await enrichStep(2);
       if (stopped) return;
-      const fates = await runWithRpcPriority('watch24', () =>
+      const fates = await runWithRpcPriority(OP_RPC_PRIO, () =>
         readCreatorTokenFates(
           missing.map((m) => ({ token: m.token, launchpad: m.launchpad, block: m.block, timestamp: m.timestamp || undefined })),
           headBlk,
@@ -1358,7 +1366,7 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         const age = existing.funderLaunchCountAt ? nowS - existing.funderLaunchCountAt : Number.MAX_SAFE_INTEGER;
         if (existing.funderLaunchCount === null || existing.funderLaunchCount === undefined || age >= OPERATOR_RULES.launchCountRefreshSec) {
           await waitTurn();
-          const count = await runWithRpcPriority('watch24', () => resolveFunderLaunchCount(existing.funder!, stepFn));
+          const count = await runWithRpcPriority(OP_RPC_PRIO, () => resolveFunderLaunchCount(existing.funder!, stepFn));
           if (count !== null) {
             const updated: FirstFunderRecord = {
               ...existing,
@@ -1375,7 +1383,7 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       return existing;
     }
     await waitTurn();
-    const rec = await runWithRpcPriority('watch24', () =>
+    const rec = await runWithRpcPriority(OP_RPC_PRIO, () =>
       findFunder(w, {
         hintBlock,
         nowSec: () => Math.floor(now() / 1000),
@@ -1630,7 +1638,9 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
               });
               break;
             }
-            if (!stopped && deepTraceHopPauseMs > 0) await sleep(deepTraceHopPauseMs);
+            if (!stopped && deepTraceHopPauseMs > 0) {
+              await sleep(Math.round(deepTraceHopPauseMs * Math.max(1, getPacingFactor())));
+            }
           }
         } finally {
           if (finishedJob || yieldedJob || stopped) {
