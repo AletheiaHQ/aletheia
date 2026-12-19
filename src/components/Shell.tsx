@@ -10,7 +10,7 @@ import { ConnectModal } from './ConnectModal';
 import { api } from '../api/client';
 import { pagesFor, useSession } from '../wallet/session';
 import { signOut } from '../wallet/connect';
-import { short } from '../lib/address';
+import { isAddress, normalise, short } from '../lib/address';
 import { useWatchAlerts } from '../watch/eventAlerts';
 import { normalizeOperatorTitleLabel } from '../pages/OperatorPage';
 
@@ -186,6 +186,13 @@ export function Shell({ children }: { children: ReactNode }) {
         try { decoded = decodeURIComponent(seg); } catch { decoded = ''; }
       }
       name = normalizeOperatorTitleLabel(decoded) ?? 'Not found';
+    } else if (pathname.startsWith('/wallet/')) {
+      const seg = pathname.slice('/wallet/'.length);
+      let decoded = '';
+      if (seg && !seg.includes('/')) {
+        try { decoded = decodeURIComponent(seg); } catch { decoded = ''; }
+      }
+      name = isAddress(decoded) ? `Wallet ${short(normalise(decoded))}` : 'Not found';
     } else {
       name = PAGES.find((p) => p.path === pathname)?.name ?? 'Not found';
     }

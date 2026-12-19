@@ -347,13 +347,17 @@ export function FirstBuyers({ address }: { address: string }) {
                 <div className="fb-tip" role="region" aria-live="polite" aria-label={`Details for buyer #${selectedBuyer.rank}`}>
                   <div className="fb-tip-top">
                     <b>#{selectedBuyer.rank}</b>
+                    <a className="wlink fb-wlink" href={`/wallet/${selectedBuyer.wallet.toLowerCase()}`}>
+                      {short(selectedBuyer.wallet)}
+                    </a>
                     <a
-                      className="tl-tx"
+                      className="tl-tx fb-ext"
                       href={EXPLORER_ADDR(selectedBuyer.wallet)}
                       target="_blank"
                       rel="noopener noreferrer"
+                      aria-label={`View wallet ${short(selectedBuyer.wallet)} on Elysium explorer`}
                     >
-                      {short(selectedBuyer.wallet)} ↗
+                      ↗
                     </a>
                     <span className="fb-tip-blk">
                       {selectedBuyer.blocksAfterLaunch === 0
@@ -421,14 +425,20 @@ export function FirstBuyers({ address }: { address: string }) {
                         <tr key={b.wallet} className={selectedRank === b.rank ? 'is-sel' : undefined}>
                           <td className="fb-rk" data-label="#">{b.rank}</td>
                           <td data-label="Wallet">
-                            <a
-                              className="tl-tx fb-wlink"
-                              href={EXPLORER_ADDR(b.wallet)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              {short(b.wallet)} ↗
-                            </a>
+                            <span className="fb-wcell">
+                              <a className="wlink fb-wlink" href={`/wallet/${b.wallet.toLowerCase()}`}>
+                                {short(b.wallet)}
+                              </a>
+                              <a
+                                className="tl-tx fb-ext"
+                                href={EXPLORER_ADDR(b.wallet)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={`View wallet ${short(b.wallet)} on Elysium explorer`}
+                              >
+                                ↗
+                              </a>
+                            </span>
                           </td>
                           <td className="fb-mono" data-label="Block">
                             {b.blocksAfterLaunch === 0 ? '0' : `+${b.blocksAfterLaunch.toLocaleString('en-US')}`}

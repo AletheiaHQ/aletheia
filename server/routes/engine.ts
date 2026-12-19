@@ -37,6 +37,12 @@ import {
   resetTrackRecordCache,
 } from '../engine/trackRecord';
 import {
+  parseWalletCursor,
+  parseWalletLimit,
+  queryWalletProfile,
+  resetWalletProfileCache,
+} from '../engine/walletProfile';
+import {
   evaluateRadarFilter,
   extractReportRadarMetrics,
   formatRadarCursor,
@@ -57,6 +63,7 @@ export const WATCHED_EVENTS_PER_MINUTE = 30;
 export const BUYERS_PER_MINUTE = 20;
 export const OPERATOR_PER_MINUTE = 40;
 export const TRACK_RECORD_PER_MINUTE = 40;
+export const WALLET_PER_MINUTE = OPERATOR_PER_MINUTE;
 const BUYERS_CACHE_TTL_MS = 60_000;
 const BUYERS_CACHE_MAX = 500;
 const FEED_CACHE_TTL_MS = 3_000;
@@ -118,6 +125,7 @@ export function resetScanDedup() {
   buyersInFlight.clear();
   resetOperatorsDirectoryCache();
   resetTrackRecordCache();
+  resetWalletProfileCache();
 }
 
 function parseFeedCursor(raw: string): { eventAt: number; block: number; logIndex: number; eventKey?: string } | null {
@@ -858,6 +866,49 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
         excludeToken: ownAddr,
       });
       return json(body, 200, { 'cache-control': 'public, max-age=60' });
+    } catch {
+      return json({ error: 'unavailable' }, 503);
+    }
+  }
+
+  // Stage 3 D7: Wallet profile (DB first + at most 2 cheap RPC reads cached 60 s at user priority)
+  const mWallet = method === 'GET' ? /^\/v1\/wallet\/([^/]+)$/.exec(path) : null;
+  if (mWallet) {
+    let raw: string;
+    try { raw = decodeURIComponent(mWallet[1]); } catch { return json({ error: 'invalid_address' }, 400); }
+    if (!isAddress(raw)) return json({ error: 'invalid_address' }, 400);
+    const wallet = normalise(raw);
+
+    const limit = parseWalletLimit(url.searchParams.get('limit'));
+    if (limit === null) return json({ error: 'invalid_limit' }, 400);
+    const cursor = parseWalletCursor(url.searchParams.get('cursor'));
+    if (cursor === 'invalid') return json({ error: 'invalid_cursor' }, 400);
+
+    const ip = ctx.clientIp(req);
+    const nowMs = now();
+    const minute = Math.floor(nowMs / 60_000);
+    try {
+      if ((await ctx.store.hit('wallet:' + ip, minute)) > WALLET_PER_MINUTE) {
+        return json({ error: 'rate_limited' }, 429, retryAfterHeader(nowMs));
+      }
+    } catch {
+      return json({ error: 'unavailable' }, 503);
+    }
+
+    try {
+      const ownAddr =
+        ctx.config.tokenAddress && isAddress(ctx.config.tokenAddress)
+          ? normalise(ctx.config.tokenAddress)
+          : null;
+      const body = await queryWalletProfile(ctx.store, {
+        address: wallet,
+        nowMs,
+        limit,
+        cursor,
+        excludeToken: ownAddr,
+        readChainState: ctx.readWalletChainState,
+      });
+      return json(body, 200, { 'cache-control': 'public, max-age=30' });
     } catch {
       return json({ error: 'unavailable' }, 503);
     }

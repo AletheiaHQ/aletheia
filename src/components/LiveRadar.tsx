@@ -7,7 +7,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { engineWs, type WsLaunch } from '../api/ws';
 import { LAUNCHPADS } from '../chain/launchpads';
-import { short } from '../lib/address';
+import { isAddress, short } from '../lib/address';
 import type { Band, Launchpad, ScanReport } from '../lib/types';
 import {
   countActiveRadarFilters,
@@ -614,7 +614,9 @@ export function LiveRadar() {
                   hasOperatorChip && operatorSlug
                     ? `/operator/${encodeURIComponent(operatorSlug)}${row.creator ? `?wallet=${encodeURIComponent(row.creator)}` : ''}`
                     : '';
-                const showSub = hasMetrics || hasOperatorChip;
+                const hasCreatorAddr = Boolean(row.creator && isAddress(row.creator));
+                const creatorWalletHref = hasCreatorAddr ? `/wallet/${row.creator.toLowerCase()}` : '';
+                const showSub = hasMetrics || hasOperatorChip || hasCreatorAddr;
                 return (
                   <div
                     key={row.token}
@@ -654,6 +656,15 @@ export function LiveRadar() {
                         {hasCreatorCol && row.creatorHoldingPct !== null ? (
                           <span className="rad-creator-cell">
                             <span>Creator {fmtPct(row.creatorHoldingPct)}%</span>
+                            {hasCreatorAddr && (
+                              <Link
+                                to={creatorWalletHref}
+                                className="wlink rad-creator-link"
+                                title={`Open wallet ${row.creator}`}
+                              >
+                                {short(row.creator)}
+                              </Link>
+                            )}
                             {hasOperatorChip && operatorHref && (
                               <Link
                                 to={operatorHref}
@@ -664,16 +675,31 @@ export function LiveRadar() {
                               </Link>
                             )}
                           </span>
-                        ) : hasOperatorChip && operatorHref ? (
+                        ) : hasCreatorAddr || (hasOperatorChip && operatorHref) ? (
                           <span className="rad-creator-cell">
-                            <span>Creator {row.creator ? short(row.creator) : '—'}</span>
-                            <Link
-                              to={operatorHref}
-                              className={`bchip ${row.operatorLevel} rad-op-chip`}
-                              title={`Open ${row.operatorId} card`}
-                            >
-                              {row.operatorId}
-                            </Link>
+                            <span>
+                              Creator{' '}
+                              {hasCreatorAddr ? (
+                                <Link
+                                  to={creatorWalletHref}
+                                  className="wlink rad-creator-link"
+                                  title={`Open wallet ${row.creator}`}
+                                >
+                                  {short(row.creator)}
+                                </Link>
+                              ) : (
+                                '—'
+                              )}
+                            </span>
+                            {hasOperatorChip && operatorHref && (
+                              <Link
+                                to={operatorHref}
+                                className={`bchip ${row.operatorLevel} rad-op-chip`}
+                                title={`Open ${row.operatorId} card`}
+                              >
+                                {row.operatorId}
+                              </Link>
+                            )}
                           </span>
                         ) : null}
                         {hasTop10Col && row.top10Pct !== null && (

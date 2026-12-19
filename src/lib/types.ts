@@ -404,6 +404,8 @@ export interface OperatorDirectoryRow {
   wallets: number;
   walletsDisplay: string;
   walletsCapped: boolean;
+  /** Up to 3 representative member wallet addresses for directory wallet links (/wallet/:address). */
+  sampleWallets?: string[];
   tokens: number;
   died: number;
   alive: number;
@@ -535,4 +537,122 @@ export interface TrackRecordHealth {
   lastBatchMs: number | null;
   builtAtMs: number | null;
   buildMs: number | null;
+}
+
+// Stage 3 D7: Wallet profile (/v1/wallet/:address & /wallet/:address)
+export type WalletLabelKind =
+  | 'creator'
+  | 'launch_farm'
+  | 'operator_member'
+  | 'funder_of_creators'
+  | 'early_buyer';
+
+export interface WalletLabel {
+  kind: WalletLabelKind;
+  text: string;
+  href?: string;
+}
+
+export type WalletLaunchOutcome = 'died' | 'alive' | 'not_checked' | 'scored_late' | 'in_window';
+
+export interface WalletLaunchRow {
+  token: string;
+  symbol: string;
+  launchpad: Launchpad | null;
+  launchedAt: number | null;
+  createdBlock: number | null;
+  firstScore: number | null;
+  firstBand: Band | null;
+  scoreVersion: number | null;
+  outcome: WalletLaunchOutcome;
+  outcomeReason: string | null;
+}
+
+export interface WalletFirstFunderInfo {
+  funder: string;
+  valueHype: number | null;
+  pctMoved: number | null;
+  block: number | null;
+  blockTs: number | null;
+  txHash: string | null;
+}
+
+export interface WalletFundedCreator {
+  wallet: string;
+  launchCount: number;
+  rule: 'money_chain' | 'shared_funder';
+  valueHype: number | null;
+  pctMoved: number | null;
+  block: number | null;
+  blockTs: number | null;
+  txHash: string | null;
+}
+
+export interface WalletEarlyBuy {
+  token: string;
+  symbol: string;
+  launchpad: Launchpad | null;
+  launchedAt: number | null;
+  rank: number;
+  blocksAfterLaunch: number;
+  firstBuyBlock: number;
+  firstBuyTx: string;
+  pctSupply: number;
+  buyCount: number;
+  tags: FirstBuyerTag[];
+  status: FirstBuyerStatus;
+  pctLeft: number | null;
+  soldPct: number | null;
+  movedPct: number | null;
+}
+
+export interface WalletChainState {
+  status: 'ok' | 'unavailable';
+  balanceHype: number | null;
+  txCount: number | null;
+  cached: boolean;
+}
+
+export interface WalletSummary {
+  tokens: number;
+  died: number;
+  alive: number;
+  notChecked: number;
+  scoredLate: number;
+  inWindow: number;
+  checked: number;
+  diedShare: number | null;
+}
+
+export interface WalletOperatorInfo {
+  id: string;
+  code: string;
+  rules: Array<'money_chain' | 'shared_funder'>;
+  wallets: number;
+  walletsCapped: boolean;
+}
+
+export interface WalletProfileResponse {
+  address: string;
+  builtAtMs: number;
+  cached: boolean;
+  hasStoredActivity: boolean;
+  chain: WalletChainState;
+  labels: WalletLabel[];
+  operator: WalletOperatorInfo | null;
+  summary: WalletSummary;
+  launches: {
+    items: WalletLaunchRow[];
+    total: number;
+    hasMore: boolean;
+    nextCursor: string | null;
+  };
+  funding: {
+    firstFunder: WalletFirstFunderInfo | null;
+    fundedCreators: WalletFundedCreator[];
+  };
+  earlyBuys: {
+    items: WalletEarlyBuy[];
+    total: number;
+  };
 }

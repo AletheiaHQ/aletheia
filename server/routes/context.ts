@@ -6,6 +6,7 @@ import type { AiClient } from '../ai';
 import type { ReportCache } from '../engine/cache';
 import type { Watch24Status } from '../engine/watch24';
 import type { OperatorHealthStats, RadarOperatorChipInfo } from '../engine/operators';
+import type { WalletChainReader } from '../engine/walletProfile';
 import type { AppStore, Freshness, ServerConfig } from '../types';
 import { BadRequest, UnsupportedMediaType } from '../validate';
 import { handleApi } from './api';
@@ -37,6 +38,7 @@ export interface RouteCtx {
   getOperatorById?: (idOrAlias: string) => Promise<OperatorGroup | null>;
   getCreatorRadarOperator?: (creator: string, token?: string | null) => RadarOperatorChipInfo | null;
   operatorStats?: () => OperatorHealthStats | null;
+  readWalletChainState?: WalletChainReader;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
   htmlTemplate: () => string;

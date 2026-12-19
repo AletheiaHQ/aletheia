@@ -109,23 +109,41 @@ export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }
               {operator.links.map((lnk) => (
                 <li key={lnk.linkKey} className="op-hop">
                   <div className="op-hop-wallets">
-                    <a
-                      href={EXPLORER_ADDR(lnk.fromWallet)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={'op-w' + (hl === lnk.fromWallet.toLowerCase() ? ' hl' : '')}
-                    >
-                      {short(lnk.fromWallet)}
-                    </a>
+                    <span className="op-w-pair">
+                      <Link
+                        to={`/wallet/${lnk.fromWallet.toLowerCase()}`}
+                        className={'op-w' + (hl === lnk.fromWallet.toLowerCase() ? ' hl' : '')}
+                      >
+                        {short(lnk.fromWallet)}
+                      </Link>
+                      <a
+                        href={EXPLORER_ADDR(lnk.fromWallet)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="op-ext"
+                        aria-label={`View wallet ${short(lnk.fromWallet)} on Elysium explorer`}
+                      >
+                        ↗
+                      </a>
+                    </span>
                     <span className="op-arrow" aria-hidden="true">→</span>
-                    <a
-                      href={EXPLORER_ADDR(lnk.toWallet)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={'op-w' + (hl === lnk.toWallet.toLowerCase() ? ' hl' : '')}
-                    >
-                      {short(lnk.toWallet)}
-                    </a>
+                    <span className="op-w-pair">
+                      <Link
+                        to={`/wallet/${lnk.toWallet.toLowerCase()}`}
+                        className={'op-w' + (hl === lnk.toWallet.toLowerCase() ? ' hl' : '')}
+                      >
+                        {short(lnk.toWallet)}
+                      </Link>
+                      <a
+                        href={EXPLORER_ADDR(lnk.toWallet)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="op-ext"
+                        aria-label={`View wallet ${short(lnk.toWallet)} on Elysium explorer`}
+                      >
+                        ↗
+                      </a>
+                    </span>
                   </div>
                   <div className="op-hop-meta">
                     <span>
@@ -158,7 +176,13 @@ export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }
                     ${t.symbol}
                   </Link>
                   <span className="op-tok-lp" role="cell">{t.launchpad}</span>
-                  <span className="op-tok-cr" role="cell">{short(t.creator)}</span>
+                  <Link
+                    to={`/wallet/${t.creator.toLowerCase()}`}
+                    className="op-tok-cr wlink"
+                    role="cell"
+                  >
+                    {short(t.creator)}
+                  </Link>
                   <span className="op-tok-liq" role="cell">
                     {t.liquidityUsd !== null ? usd(t.liquidityUsd) : '—'}
                   </span>

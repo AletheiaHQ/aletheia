@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { LAUNCHPADS } from '../chain/launchpads';
+import { short } from '../lib/address';
 import type {
   Launchpad,
   OperatorDirectoryRow,
@@ -301,7 +302,22 @@ export default function OperatorsPage() {
                             </span>
                           </td>
                           <td data-label="Wallets" className="op-dir-mono">
-                            {row.walletsDisplay}
+                            <span className="op-dir-wcell">
+                              <span>{row.walletsDisplay}</span>
+                              {row.sampleWallets && row.sampleWallets.length > 0 && (
+                                <span className="op-dir-wlist">
+                                  {row.sampleWallets.map((w) => (
+                                    <Link
+                                      key={w}
+                                      to={`/wallet/${w.toLowerCase()}`}
+                                      className="wlink op-dir-wlink"
+                                    >
+                                      {short(w)}
+                                    </Link>
+                                  ))}
+                                </span>
+                              )}
+                            </span>
                           </td>
                           <td data-label="Tokens" className="op-dir-mono">
                             {fmtNum(row.tokens)}

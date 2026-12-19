@@ -101,8 +101,16 @@ export function CreatorOperatorLine({ creator, createdBlock }: CreatorOperatorLi
             {data.firstFunder.funder && (
               <>
                 {' '}by{' '}
-                <a href={EXPLORER_ADDR(data.firstFunder.funder)} target="_blank" rel="noopener noreferrer">
+                <a href={`/wallet/${data.firstFunder.funder.toLowerCase()}`} className="wlink">
                   {short(data.firstFunder.funder)}
+                </a>{' '}
+                <a
+                  href={EXPLORER_ADDR(data.firstFunder.funder)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={`View funder ${short(data.firstFunder.funder)} on Elysium explorer`}
+                >
+                  ↗
                 </a>
               </>
             )}
@@ -250,8 +258,16 @@ export function CreatorOperatorLine({ creator, createdBlock }: CreatorOperatorLi
           {data.firstFunder.funder && (
             <>
               {' '}by{' '}
-              <a href={EXPLORER_ADDR(data.firstFunder.funder)} target="_blank" rel="noopener noreferrer">
+              <a href={`/wallet/${data.firstFunder.funder.toLowerCase()}`} className="wlink">
                 {short(data.firstFunder.funder)}
+              </a>{' '}
+              <a
+                href={EXPLORER_ADDR(data.firstFunder.funder)}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`View funder ${short(data.firstFunder.funder)} on Elysium explorer`}
+              >
+                ↗
               </a>
             </>
           )}

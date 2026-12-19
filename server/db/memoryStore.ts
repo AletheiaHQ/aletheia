@@ -1,4 +1,4 @@
-import type { FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launchpad, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TrackRecordMiss, WatchGap } from '../../src/lib/types';
+import type { FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launchpad, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TrackRecordMiss, WalletEarlyBuy, WatchGap } from '../../src/lib/types';
 import { BLOCK_TIME_S } from '../../src/chain/launchpads';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
@@ -24,6 +24,8 @@ import {
   type TrackRecordAggregateRow,
   type TrackRecordBatchBundle,
   type TrackRecordSourceToken,
+  type WalletProfileDbBundle,
+  type WalletProfileLaunchDbRow,
   type WatchedTokenRow,
 } from '../types';
 
@@ -1018,6 +1020,204 @@ export function createMemoryStore(): AppStore {
         decidedTotal,
         backlog,
         waiting,
+      };
+    },
+
+    async loadWalletProfileData(opts): Promise<WalletProfileDbBundle> {
+      const addr = opts.address.toLowerCase();
+      const excl = opts.excludeToken ? opts.excludeToken.toLowerCase() : null;
+      const normLp = (raw: string | null | undefined): Launchpad | null =>
+        raw === 'montra' || raw === 'ascend' || raw === 'eleos' ? raw : null;
+
+      type Acc = {
+        token: string;
+        symbol: string;
+        launchpad: Launchpad | null;
+        createdBlock: number | null;
+        createdAt: number | null;
+        radarLaunchFarm: boolean;
+      };
+      const byTok = new Map<string, Acc>();
+      const mergeLaunch = (
+        tokenRaw: string,
+        symbol: string | null | undefined,
+        lpRaw: string | null | undefined,
+        createdBlock: number | null | undefined,
+        createdAt: number | null | undefined,
+        radarFarm: boolean,
+      ) => {
+        const tok = tokenRaw.toLowerCase();
+        if (excl && tok === excl) return;
+        const lp = normLp(lpRaw);
+        const cur = byTok.get(tok);
+        if (!cur) {
+          byTok.set(tok, {
+            token: tok,
+            symbol: symbol?.trim() || '',
+            launchpad: lp,
+            createdBlock: createdBlock ?? null,
+            createdAt: createdAt ?? null,
+            radarLaunchFarm: radarFarm,
+          });
+        } else {
+          if (!cur.symbol && symbol?.trim()) cur.symbol = symbol.trim();
+          if (!cur.launchpad && lp) cur.launchpad = lp;
+          if (createdBlock !== null && createdBlock !== undefined) {
+            cur.createdBlock = cur.createdBlock !== null ? Math.max(cur.createdBlock, createdBlock) : createdBlock;
+          }
+          if (createdAt !== null && createdAt !== undefined) {
+            cur.createdAt = cur.createdAt !== null ? Math.max(cur.createdAt, createdAt) : createdAt;
+          }
+          if (radarFarm) cur.radarLaunchFarm = true;
+        }
+      };
+
+      for (const w of watchedTokens.values()) {
+        if (w.creator?.toLowerCase() === addr) {
+          mergeLaunch(w.token, w.symbol, w.launchpad, w.createdBlock, w.createdAt, false);
+        }
+      }
+      for (const r of radarLaunches.values()) {
+        if (r.creator?.toLowerCase() === addr) {
+          mergeLaunch(r.token, r.symbol, r.launchpad, r.block, r.timestamp, Boolean(r.launchFarm));
+        }
+      }
+      for (const o of operatorCreatorLaunches.values()) {
+        if (o.creator?.toLowerCase() === addr) {
+          mergeLaunch(o.token, o.symbol, o.launchpad, o.block, o.timestamp, false);
+        }
+      }
+      for (const snap of reportSnapshots.values()) {
+        const tokMeta = snap.report?.token;
+        if (tokMeta?.creator?.toLowerCase() === addr) {
+          mergeLaunch(
+            tokMeta.address,
+            tokMeta.symbol,
+            tokMeta.launchpad,
+            tokMeta.createdBlock,
+            tokMeta.createdAtTs,
+            false,
+          );
+        }
+      }
+
+      const launches: WalletProfileLaunchDbRow[] = [...byTok.values()].map((d) => {
+        const fs = firstScores.get(d.token) ?? null;
+        const out = tokenOutcomes.get(d.token) ?? null;
+        return {
+          token: d.token,
+          symbol: d.symbol || out?.symbol || short(d.token),
+          launchpad: d.launchpad ?? out?.launchpad ?? null,
+          createdBlock: d.createdBlock,
+          createdAt: d.createdAt ?? out?.createdAt ?? null,
+          radarLaunchFarm: d.radarLaunchFarm,
+          firstScore: fs?.score ?? null,
+          firstBand: fs?.band ?? null,
+          firstScoredAt: fs?.scoredAt ?? null,
+          scoreVersion: fs?.scoreVersion ?? null,
+          outcome: out?.outcome ?? null,
+          outcomeReason: out?.reason ?? null,
+          outcomeLaunchFarm: Boolean(out?.launchFarm),
+        };
+      });
+
+      launches.sort(
+        (a, b) =>
+          (b.createdAt ?? b.firstScoredAt ?? 0) - (a.createdAt ?? a.firstScoredAt ?? 0) ||
+          (b.createdBlock ?? 0) - (a.createdBlock ?? 0) ||
+          a.token.localeCompare(b.token),
+      );
+
+      const firstFunder = firstFunders.get(addr) ? { ...firstFunders.get(addr)! } : null;
+      const directFundedLinks: OperatorLink[] = [];
+      const sharedFunderLinks: OperatorLink[] = [];
+      const viaSuffix = ` via ${addr}`;
+      for (const lnk of operatorLinks.values()) {
+        if (lnk.rule === 'money_chain' && lnk.fromWallet.toLowerCase() === addr) {
+          directFundedLinks.push({ ...lnk });
+        } else if (lnk.rule === 'shared_funder' && lnk.secondSignal?.toLowerCase().endsWith(viaSuffix)) {
+          sharedFunderLinks.push({ ...lnk });
+        }
+      }
+      directFundedLinks.sort((a, b) => b.block - a.block || a.linkKey.localeCompare(b.linkKey));
+      sharedFunderLinks.sort((a, b) => b.block - a.block || a.linkKey.localeCompare(b.linkKey));
+
+      const fundedByMeRecords: FirstFunderRecord[] = [];
+      for (const ff of firstFunders.values()) {
+        if (ff.funder?.toLowerCase() === addr) fundedByMeRecords.push({ ...ff });
+      }
+
+      const fundedSet = new Set<string>();
+      for (const l of directFundedLinks) fundedSet.add(l.toWallet.toLowerCase());
+      for (const l of sharedFunderLinks) {
+        fundedSet.add(l.fromWallet.toLowerCase());
+        fundedSet.add(l.toWallet.toLowerCase());
+      }
+      fundedSet.delete(addr);
+
+      const fundedCreatorLaunchCounts = new Map<string, number>();
+      if (fundedSet.size > 0) {
+        const toksByCreator = new Map<string, Set<string>>();
+        const addC = (crRaw: string | null | undefined, tokRaw: string) => {
+          if (!crRaw) return;
+          const cr = crRaw.toLowerCase();
+          if (!fundedSet.has(cr)) return;
+          const tok = tokRaw.toLowerCase();
+          if (excl && tok === excl) return;
+          let set = toksByCreator.get(cr);
+          if (!set) { set = new Set(); toksByCreator.set(cr, set); }
+          set.add(tok);
+        };
+        for (const w of watchedTokens.values()) addC(w.creator, w.token);
+        for (const r of radarLaunches.values()) addC(r.creator, r.token);
+        for (const o of operatorCreatorLaunches.values()) addC(o.creator, o.token);
+        for (const [cr, set] of toksByCreator) fundedCreatorLaunchCounts.set(cr, set.size);
+      }
+
+      const earlyBuys: WalletEarlyBuy[] = [];
+      for (const [tok, entry] of firstBuyers) {
+        if (excl && tok === excl) continue;
+        const parsed = entry.data;
+        if (!parsed || !Array.isArray(parsed.buyers)) continue;
+        const b = parsed.buyers.find((x) => typeof x?.wallet === 'string' && x.wallet.toLowerCase() === addr);
+        if (!b) continue;
+        earlyBuys.push({
+          token: tok,
+          symbol: parsed.symbol || short(tok),
+          launchpad: normLp(parsed.launchpad),
+          launchedAt: typeof parsed.createdAtTs === 'number' && Number.isFinite(parsed.createdAtTs) ? parsed.createdAtTs : null,
+          rank: Number(b.rank),
+          blocksAfterLaunch: Number(b.blocksAfterLaunch ?? 0),
+          firstBuyBlock: Number(b.firstBuyBlock ?? 0),
+          firstBuyTx: String(b.firstBuyTx ?? ''),
+          pctSupply: Number(b.pctSupply ?? 0),
+          buyCount: Number(b.buyCount ?? 1),
+          tags: Array.isArray(b.tags) ? [...b.tags] : [],
+          status: b.status,
+          pctLeft: typeof b.pctLeft === 'number' && Number.isFinite(b.pctLeft) ? b.pctLeft : null,
+          soldPct: typeof b.soldPct === 'number' && Number.isFinite(b.soldPct) ? b.soldPct : null,
+          movedPct: typeof b.movedPct === 'number' && Number.isFinite(b.movedPct) ? b.movedPct : null,
+        });
+      }
+      earlyBuys.sort(
+        (a, b) =>
+          (b.launchedAt ?? 0) - (a.launchedAt ?? 0) ||
+          b.firstBuyBlock - a.firstBuyBlock ||
+          a.token.localeCompare(b.token),
+      );
+
+      const radarFarmMarked = launches.some((l) => l.radarLaunchFarm || l.outcomeLaunchFarm);
+
+      return {
+        launches,
+        radarFarmMarked,
+        firstFunder,
+        directFundedLinks,
+        fundedByMeRecords,
+        sharedFunderLinks,
+        fundedCreatorLaunchCounts,
+        operatorGroups: [...operatorGroups.values()],
+        earlyBuys,
       };
     },
 

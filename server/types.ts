@@ -1,4 +1,4 @@
-import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launch, Launchpad, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TrackRecordMiss, TrackRecordOutcome, WatchGap } from '../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstScoreRecord, Launch, Launchpad, OperatorGroup, OperatorLink, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TrackRecordMiss, TrackRecordOutcome, WalletEarlyBuy, WatchGap } from '../src/lib/types';
 import type { RadarCursor, RadarFilters, RadarLaunchItem } from '../src/live/radarFilter';
 import type { CreatorLaunchInfo } from '../src/scan/operators';
 
@@ -154,6 +154,35 @@ export interface TrackRecordAggregateBundle {
   waiting: number;
 }
 
+/** Stage 3 D7: Stored-DB facts bundle loaded for GET /v1/wallet/:address. */
+export interface WalletProfileLaunchDbRow {
+  token: string;
+  symbol: string;
+  launchpad: Launchpad | null;
+  createdBlock: number | null;
+  createdAt: number | null;
+  radarLaunchFarm: boolean;
+  firstScore: number | null;
+  firstBand: Band | null;
+  firstScoredAt: number | null;
+  scoreVersion: number | null;
+  outcome: TrackRecordOutcome | null;
+  outcomeReason: string | null;
+  outcomeLaunchFarm: boolean;
+}
+
+export interface WalletProfileDbBundle {
+  launches: WalletProfileLaunchDbRow[];
+  radarFarmMarked: boolean;
+  firstFunder: FirstFunderRecord | null;
+  directFundedLinks: OperatorLink[];
+  fundedByMeRecords: FirstFunderRecord[];
+  sharedFunderLinks: OperatorLink[];
+  fundedCreatorLaunchCounts: Map<string, number>;
+  operatorGroups: OperatorGroup[];
+  earlyBuys: WalletEarlyBuy[];
+}
+
 export interface AppStore {
   getSummary(address: string): Promise<{ text: string; at: number } | null>;
   putSummary(address: string, text: string, at: number): Promise<void>;
@@ -298,6 +327,12 @@ export interface AppStore {
     watch24LastBlockTs: number | null;
     excludeToken?: string | null;
   }): Promise<TrackRecordAggregateBundle>;
+
+  /** Stage 3 D7: Loads all stored DB facts for a single wallet address (launches, funding, operator groups, early buys). */
+  loadWalletProfileData?(opts: {
+    address: string;
+    excludeToken?: string | null;
+  }): Promise<WalletProfileDbBundle>;
 
   // Maintenance
   prune(nowMs: number): Promise<void>;

@@ -1,5 +1,5 @@
 import { factsFrom, factsText, type AskFacts } from '../../src/lib/askFacts';
-import { isAddress, normalise } from '../../src/lib/address';
+import { isAddress, normalise, short } from '../../src/lib/address';
 import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
 import { reportContentHash } from '../../src/scan/score';
 import { isReportComplete } from '../engine/cache';
@@ -258,6 +258,26 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
       title: `${label} · Aletheia`,
       desc: 'Funding-linked creator network on Elysium. Linked by on-chain funding transfers only.',
       pageUrl: `${origin}/operator/${encodeURIComponent(cleanCode)}`,
+      image: `${origin}/og.png`,
+    });
+    return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
+  }
+
+  const walletMatch = isPageMethod ? /^\/wallet\/([^/]+)$/.exec(path) : null;
+  if (walletMatch) {
+    let rawAddr: string;
+    try { rawAddr = decodeURIComponent(walletMatch[1]).trim(); } catch { return json({ error: 'bad_request' }, 400); }
+    const baseHtml = ctx.htmlTemplate();
+    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
+    if (!isAddress(rawAddr)) {
+      return renderNotFoundPage(baseHtml, origin, path);
+    }
+    const addr = normalise(rawAddr);
+    const label = `Wallet ${short(addr)}`;
+    const html = renderPageMeta(baseHtml, {
+      title: `${label} · Aletheia`,
+      desc: `Stored on-chain activity on Elysium for wallet ${short(addr)}: launches, funding links, and early buys.`,
+      pageUrl: `${origin}/wallet/${addr}`,
       image: `${origin}/og.png`,
     });
     return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });

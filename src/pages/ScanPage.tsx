@@ -485,7 +485,24 @@ export default function ScanPage() {
               )}
               {c.evidence.length > 0 && <ul>{c.evidence.map((e, i) => <li key={i}>{e}</li>)}</ul>}
               {c.id === 'creator' && t.creator && (
-                <CreatorOperatorLine creator={t.creator} createdBlock={t.createdBlock} />
+                <>
+                  <p className="ev-creator-row">
+                    Creator wallet:{' '}
+                    <Link to={`/wallet/${t.creator.toLowerCase()}`} className="wlink">
+                      {short(t.creator)}
+                    </Link>{' '}
+                    <a
+                      href={EXPLORER_ADDR(t.creator)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="tl-tx"
+                      aria-label={`View creator ${short(t.creator)} on Elysium explorer`}
+                    >
+                      Explorer ↗
+                    </a>
+                  </p>
+                  <CreatorOperatorLine creator={t.creator} createdBlock={t.createdBlock} />
+                </>
               )}
               {c.id === 'contract' && report.hookXRay && (
                 <HookPanel hx={report.hookXRay} copied={hookCopied} onCopy={copyHookAddr} />
@@ -498,7 +515,23 @@ export default function ScanPage() {
               <li>Token: {t.address}</li>
               <li>Launchpad: {lp ?? 'not launched through Montra, Ascend or Eleos'}</li>
               {t.createdBlock && <li>Pool created at block {t.createdBlock.toLocaleString('en-US')}</li>}
-              {t.creator && <li>Creator: {t.creator}</li>}
+              {t.creator && (
+                <li>
+                  Creator:{' '}
+                  <Link to={`/wallet/${t.creator.toLowerCase()}`} className="wlink">
+                    {t.creator}
+                  </Link>{' '}
+                  <a
+                    href={EXPLORER_ADDR(t.creator)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="tl-tx"
+                    aria-label={`View creator ${short(t.creator)} on Elysium explorer`}
+                  >
+                    Explorer ↗
+                  </a>
+                </li>
+              )}
               {report.readAtBlock && <li>Read at block {report.readAtBlock.toLocaleString('en-US')}</li>}
               <li>Scanned in {((elapsedMs ?? report.durationMs) / 1000).toFixed(1)} s, {new Date(report.scannedAt).toUTCString()}</li>
             </ul>

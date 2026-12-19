@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstFunderStatus, FirstScoreRecord, ForcedHigh, Launchpad, OperatorGroup, OperatorLink, OperatorLinkRule, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TokenEventType, TrackRecordMiss, WatchGap } from '../../src/lib/types';
+import type { Band, FirstBuyersResponse, FirstFunderRecord, FirstFunderStatus, FirstScoreRecord, ForcedHigh, Launchpad, OperatorGroup, OperatorLink, OperatorLinkRule, OperatorTraceJob, RugFeedItem, ScanReport, TokenEvent, TokenEventType, TrackRecordMiss, TrackRecordOutcome, WalletEarlyBuy, WatchGap } from '../../src/lib/types';
 import { BLOCK_TIME_S } from '../../src/chain/launchpads';
 import { short } from '../../src/lib/address';
 import { isRugFeedEvent, isWatchAlertEvent } from '../../src/live/rugFeed';
@@ -25,6 +25,8 @@ import {
   type TrackRecordAggregateRow,
   type TrackRecordBatchBundle,
   type TrackRecordSourceToken,
+  type WalletProfileDbBundle,
+  type WalletProfileLaunchDbRow,
   type WatchedTokenRow,
 } from '../types';
 
@@ -2052,6 +2054,372 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         decidedTotal: Number(decRes.rows[0]?.n ?? 0),
         backlog: Number(backRes.rows[0]?.backlog ?? 0),
         waiting: Number(backRes.rows[0]?.waiting ?? 0),
+      };
+    },
+
+    async loadWalletProfileData(opts): Promise<WalletProfileDbBundle> {
+      const addr = opts.address.toLowerCase();
+      const excl = opts.excludeToken ? opts.excludeToken.toLowerCase() : null;
+      const normLp = (raw: string | null | undefined): Launchpad | null =>
+        raw === 'montra' || raw === 'ascend' || raw === 'eleos' ? raw : null;
+      const normBand = (raw: string | null | undefined): Band | null =>
+        raw === 'low' || raw === 'caution' || raw === 'high' ? raw : null;
+      const normOut = (raw: string | null | undefined): TrackRecordOutcome | null =>
+        raw === 'died' || raw === 'alive' || raw === 'not_checked' || raw === 'scored_late' ? raw : null;
+
+      type LaunchDbRow = {
+        token: string;
+        symbol: string | null;
+        launchpad: string | null;
+        created_block: string | number | null;
+        created_at: string | number | null;
+        radar_farm: boolean | null;
+        first_score: number | null;
+        first_band: string | null;
+        first_scored_at: string | number | null;
+        first_score_version: number | null;
+        outcome: string | null;
+        outcome_reason: string | null;
+        outcome_farm: boolean | null;
+      };
+      type FfRow = {
+        wallet: string;
+        funder: string | null;
+        tx_hash: string | null;
+        block: string | number | null;
+        block_ts: string | number | null;
+        value_wei: string | null;
+        value_hype: number | null;
+        funder_bal_before_wei: string | null;
+        funder_pct_moved: number | null;
+        funder_nonce_now: number | null;
+        funder_is_contract: boolean | null;
+        funder_launch_count: number | null;
+        funder_launch_count_at: string | number | null;
+        status: FirstFunderStatus;
+        read_at: string | number;
+      };
+      type LinkRow = {
+        link_key: string;
+        from_wallet: string;
+        to_wallet: string;
+        rule: OperatorLinkRule;
+        tx_hash: string;
+        block: string | number;
+        block_ts: string | number | null;
+        value_hype: number | null;
+        pct_moved: number | null;
+        second_signal: string | null;
+        created_at: string | number;
+      };
+
+      const mapFf = (x: FfRow): FirstFunderRecord => ({
+        wallet: x.wallet.toLowerCase(),
+        funder: x.funder ? x.funder.toLowerCase() : null,
+        txHash: x.tx_hash ? x.tx_hash.toLowerCase() : null,
+        block: x.block !== null ? Number(x.block) : null,
+        blockTs: x.block_ts !== null ? Number(x.block_ts) : null,
+        valueWei: x.value_wei ?? null,
+        valueHype: x.value_hype !== null && x.value_hype !== undefined ? Number(x.value_hype) : null,
+        funderBalBeforeWei: x.funder_bal_before_wei ?? null,
+        funderPctMoved: x.funder_pct_moved !== null && x.funder_pct_moved !== undefined ? Number(x.funder_pct_moved) : null,
+        funderNonceNow: x.funder_nonce_now !== null && x.funder_nonce_now !== undefined ? Number(x.funder_nonce_now) : null,
+        funderIsContract: x.funder_is_contract !== null && x.funder_is_contract !== undefined ? Boolean(x.funder_is_contract) : null,
+        funderLaunchCount: x.funder_launch_count !== null && x.funder_launch_count !== undefined ? Number(x.funder_launch_count) : null,
+        funderLaunchCountAt: x.funder_launch_count_at !== null && x.funder_launch_count_at !== undefined ? Number(x.funder_launch_count_at) : null,
+        status: x.status,
+        readAt: Number(x.read_at),
+      });
+
+      const mapLink = (x: LinkRow): OperatorLink => ({
+        linkKey: x.link_key,
+        fromWallet: x.from_wallet.toLowerCase(),
+        toWallet: x.to_wallet.toLowerCase(),
+        rule: x.rule,
+        txHash: x.tx_hash.toLowerCase(),
+        block: Number(x.block),
+        blockTs: x.block_ts !== null ? Number(x.block_ts) : null,
+        valueHype: x.value_hype !== null && x.value_hype !== undefined ? Number(x.value_hype) : null,
+        pctMoved: x.pct_moved !== null && x.pct_moved !== undefined ? Number(x.pct_moved) : null,
+        secondSignal: x.second_signal ?? null,
+        createdAt: Number(x.created_at),
+      });
+
+      const [launchRes, ffRes, mcRes, fundedByMeRes, sfRes, grpRes, fbRes, snapRes] = await Promise.all([
+        pool.query<LaunchDbRow>(
+          `WITH raw_l AS (
+             SELECT token, symbol, launchpad, created_block, created_at, FALSE AS radar_farm
+             FROM watched_tokens WHERE creator = $1
+             UNION ALL
+             SELECT token, symbol, launchpad, created_block, created_at, launch_farm AS radar_farm
+             FROM radar_launches WHERE creator = $1
+             UNION ALL
+             SELECT token, symbol, launchpad, block AS created_block, timestamp AS created_at, FALSE AS radar_farm
+             FROM operator_creator_launches WHERE creator = $1
+           ),
+           dedup AS (
+             SELECT
+               token,
+               MAX(NULLIF(symbol, '')) AS symbol,
+               MAX(launchpad) AS launchpad,
+               MAX(created_block) AS created_block,
+               MAX(created_at) AS created_at,
+               BOOL_OR(radar_farm) AS radar_farm
+             FROM raw_l
+             WHERE ($2::text IS NULL OR token <> $2)
+             GROUP BY token
+           )
+           SELECT
+             d.token,
+             COALESCE(d.symbol, o.symbol, '') AS symbol,
+             COALESCE(d.launchpad, o.launchpad) AS launchpad,
+             d.created_block,
+             COALESCE(d.created_at, o.created_at) AS created_at,
+             d.radar_farm,
+             fs.score AS first_score,
+             fs.band AS first_band,
+             fs.scored_at AS first_scored_at,
+             fs.score_version AS first_score_version,
+             o.outcome,
+             o.reason AS outcome_reason,
+             COALESCE(o.launch_farm, FALSE) AS outcome_farm
+           FROM dedup d
+           LEFT JOIN first_scores fs ON fs.token = d.token
+           LEFT JOIN token_outcomes o ON o.token = d.token
+           ORDER BY COALESCE(d.created_at, o.created_at, fs.scored_at, 0) DESC, COALESCE(d.created_block, 0) DESC, d.token ASC`,
+          [addr, excl],
+        ),
+        pool.query<FfRow>(
+          `SELECT wallet, funder, tx_hash, block, block_ts, value_wei, value_hype,
+                  funder_bal_before_wei, funder_pct_moved, funder_nonce_now, funder_is_contract,
+                  funder_launch_count, funder_launch_count_at, status, read_at
+           FROM wallet_first_funders WHERE wallet = $1`,
+          [addr],
+        ),
+        pool.query<LinkRow>(
+          `SELECT link_key, from_wallet, to_wallet, rule, tx_hash, block, block_ts, value_hype, pct_moved, second_signal, created_at
+           FROM operator_links
+           WHERE from_wallet = $1 AND rule = 'money_chain'
+           ORDER BY block DESC, link_key ASC`,
+          [addr],
+        ),
+        pool.query<FfRow>(
+          `SELECT wallet, funder, tx_hash, block, block_ts, value_wei, value_hype,
+                  funder_bal_before_wei, funder_pct_moved, funder_nonce_now, funder_is_contract,
+                  funder_launch_count, funder_launch_count_at, status, read_at
+           FROM wallet_first_funders WHERE funder = $1`,
+          [addr],
+        ),
+        pool.query<LinkRow>(
+          `SELECT link_key, from_wallet, to_wallet, rule, tx_hash, block, block_ts, value_hype, pct_moved, second_signal, created_at
+           FROM operator_links
+           WHERE rule = 'shared_funder' AND second_signal LIKE $1
+           ORDER BY block DESC, link_key ASC`,
+          [`% via ${addr}`],
+        ),
+        pool.query<{ data_json: string }>(
+          'SELECT data_json FROM operator_groups WHERE data_json LIKE $1 ORDER BY updated_at DESC',
+          [`%"${addr}"%`],
+        ),
+        pool.query<{ token: string; data_json: string }>(
+          `SELECT token, data_json
+           FROM token_first_buyers
+           WHERE data_json LIKE $1
+           ORDER BY updated_at DESC
+           LIMIT 200`,
+          [`%"wallet":"${addr}"%`],
+        ),
+        pool.query<{ address: string; report_json: string }>(
+          `SELECT address, report_json
+           FROM report_snapshots
+           WHERE report_json LIKE $1
+           ORDER BY updated_at DESC
+           LIMIT 200`,
+          [`%"creator":"${addr}"%`],
+        ),
+      ]);
+
+      const launches: WalletProfileLaunchDbRow[] = launchRes.rows.map((x) => {
+        const tok = x.token.toLowerCase();
+        return {
+          token: tok,
+          symbol: x.symbol || short(tok),
+          launchpad: normLp(x.launchpad),
+          createdBlock: x.created_block !== null && x.created_block !== undefined ? Number(x.created_block) : null,
+          createdAt: x.created_at !== null && x.created_at !== undefined ? Number(x.created_at) : null,
+          radarLaunchFarm: Boolean(x.radar_farm),
+          firstScore: x.first_score !== null && x.first_score !== undefined ? Number(x.first_score) : null,
+          firstBand: normBand(x.first_band),
+          firstScoredAt: x.first_scored_at !== null && x.first_scored_at !== undefined ? Number(x.first_scored_at) : null,
+          scoreVersion: x.first_score_version !== null && x.first_score_version !== undefined ? Number(x.first_score_version) : null,
+          outcome: normOut(x.outcome),
+          outcomeReason: x.outcome_reason ?? null,
+          outcomeLaunchFarm: Boolean(x.outcome_farm),
+        };
+      });
+
+      const seenLaunchTokens = new Set(launches.map((l) => l.token));
+      const snapExtra = new Map<string, { symbol: string; launchpad: Launchpad | null; createdBlock: number | null; createdAt: number | null }>();
+      for (const row of snapRes.rows) {
+        const tok = row.address.toLowerCase();
+        if (seenLaunchTokens.has(tok) || (excl && tok === excl)) continue;
+        try {
+          const parsed = JSON.parse(row.report_json) as ScanReport;
+          if (!parsed?.token || parsed.token.creator?.toLowerCase() !== addr) continue;
+          snapExtra.set(tok, {
+            symbol: parsed.token.symbol || short(tok),
+            launchpad: normLp(parsed.token.launchpad),
+            createdBlock: typeof parsed.token.createdBlock === 'number' && Number.isFinite(parsed.token.createdBlock) ? parsed.token.createdBlock : null,
+            createdAt: typeof parsed.token.createdAtTs === 'number' && Number.isFinite(parsed.token.createdAtTs) ? parsed.token.createdAtTs : null,
+          });
+        } catch { /* ignore malformed json */ }
+      }
+      if (snapExtra.size > 0) {
+        const extraToks = [...snapExtra.keys()];
+        type ExtraRow = {
+          token: string;
+          first_score: number | null;
+          first_band: string | null;
+          first_scored_at: string | number | null;
+          first_score_version: number | null;
+          outcome: string | null;
+          outcome_reason: string | null;
+          outcome_farm: boolean | null;
+          out_created_at: string | number | null;
+          out_symbol: string | null;
+          out_launchpad: string | null;
+        };
+        const exRes = await pool.query<ExtraRow>(
+          `SELECT
+             t.token,
+             fs.score AS first_score,
+             fs.band AS first_band,
+             fs.scored_at AS first_scored_at,
+             fs.score_version AS first_score_version,
+             o.outcome,
+             o.reason AS outcome_reason,
+             COALESCE(o.launch_farm, FALSE) AS outcome_farm,
+             o.created_at AS out_created_at,
+             o.symbol AS out_symbol,
+             o.launchpad AS out_launchpad
+           FROM unnest($1::text[]) AS t(token)
+           LEFT JOIN first_scores fs ON fs.token = t.token
+           LEFT JOIN token_outcomes o ON o.token = t.token`,
+          [extraToks],
+        );
+        const byEx = new Map(exRes.rows.map((r) => [r.token.toLowerCase(), r]));
+        for (const [tok, meta] of snapExtra) {
+          const ex = byEx.get(tok);
+          launches.push({
+            token: tok,
+            symbol: meta.symbol || ex?.out_symbol || short(tok),
+            launchpad: meta.launchpad ?? normLp(ex?.out_launchpad),
+            createdBlock: meta.createdBlock,
+            createdAt: meta.createdAt ?? (ex?.out_created_at !== null && ex?.out_created_at !== undefined ? Number(ex.out_created_at) : null),
+            radarLaunchFarm: false,
+            firstScore: ex?.first_score !== null && ex?.first_score !== undefined ? Number(ex.first_score) : null,
+            firstBand: normBand(ex?.first_band),
+            firstScoredAt: ex?.first_scored_at !== null && ex?.first_scored_at !== undefined ? Number(ex.first_scored_at) : null,
+            scoreVersion: ex?.first_score_version !== null && ex?.first_score_version !== undefined ? Number(ex.first_score_version) : null,
+            outcome: normOut(ex?.outcome),
+            outcomeReason: ex?.outcome_reason ?? null,
+            outcomeLaunchFarm: Boolean(ex?.outcome_farm),
+          });
+        }
+        launches.sort(
+          (a, b) =>
+            (b.createdAt ?? b.firstScoredAt ?? 0) - (a.createdAt ?? a.firstScoredAt ?? 0) ||
+            (b.createdBlock ?? 0) - (a.createdBlock ?? 0) ||
+            a.token.localeCompare(b.token),
+        );
+      }
+
+      const directFundedLinks = mcRes.rows.map(mapLink);
+      const fundedByMeRecords = fundedByMeRes.rows.map(mapFf);
+      const sharedFunderLinks = sfRes.rows.map(mapLink);
+
+      const fundedSet = new Set<string>();
+      for (const l of directFundedLinks) fundedSet.add(l.toWallet);
+      for (const l of sharedFunderLinks) {
+        fundedSet.add(l.fromWallet);
+        fundedSet.add(l.toWallet);
+      }
+      fundedSet.delete(addr);
+      const fundedWallets = [...fundedSet];
+
+      const fundedCreatorLaunchCounts = new Map<string, number>();
+      if (fundedWallets.length > 0) {
+        const cntRes = await pool.query<{ creator: string; n: number }>(
+          `WITH all_c AS (
+             SELECT creator, token FROM watched_tokens WHERE creator = ANY($1::text[])
+             UNION
+             SELECT creator, token FROM radar_launches WHERE creator = ANY($1::text[])
+             UNION
+             SELECT creator, token FROM operator_creator_launches WHERE creator = ANY($1::text[])
+           )
+           SELECT creator, COUNT(*)::int AS n
+           FROM all_c
+           WHERE ($2::text IS NULL OR token <> $2)
+           GROUP BY creator`,
+          [fundedWallets, excl],
+        );
+        for (const r of cntRes.rows) {
+          fundedCreatorLaunchCounts.set(r.creator.toLowerCase(), Number(r.n));
+        }
+      }
+
+      const operatorGroups: OperatorGroup[] = [];
+      for (const row of grpRes.rows) {
+        try { operatorGroups.push(JSON.parse(row.data_json) as OperatorGroup); } catch { /* ignore */ }
+      }
+
+      const earlyBuys: WalletEarlyBuy[] = [];
+      for (const row of fbRes.rows) {
+        const tok = row.token.toLowerCase();
+        if (excl && tok === excl) continue;
+        try {
+          const parsed = JSON.parse(row.data_json) as FirstBuyersResponse;
+          if (!parsed || !Array.isArray(parsed.buyers)) continue;
+          const b = parsed.buyers.find((x) => typeof x?.wallet === 'string' && x.wallet.toLowerCase() === addr);
+          if (!b) continue;
+          earlyBuys.push({
+            token: tok,
+            symbol: parsed.symbol || short(tok),
+            launchpad: normLp(parsed.launchpad),
+            launchedAt: typeof parsed.createdAtTs === 'number' && Number.isFinite(parsed.createdAtTs) ? parsed.createdAtTs : null,
+            rank: Number(b.rank),
+            blocksAfterLaunch: Number(b.blocksAfterLaunch ?? 0),
+            firstBuyBlock: Number(b.firstBuyBlock ?? 0),
+            firstBuyTx: String(b.firstBuyTx ?? ''),
+            pctSupply: Number(b.pctSupply ?? 0),
+            buyCount: Number(b.buyCount ?? 1),
+            tags: Array.isArray(b.tags) ? [...b.tags] : [],
+            status: b.status,
+            pctLeft: typeof b.pctLeft === 'number' && Number.isFinite(b.pctLeft) ? b.pctLeft : null,
+            soldPct: typeof b.soldPct === 'number' && Number.isFinite(b.soldPct) ? b.soldPct : null,
+            movedPct: typeof b.movedPct === 'number' && Number.isFinite(b.movedPct) ? b.movedPct : null,
+          });
+        } catch { /* ignore malformed json */ }
+      }
+      earlyBuys.sort(
+        (a, b) =>
+          (b.launchedAt ?? 0) - (a.launchedAt ?? 0) ||
+          b.firstBuyBlock - a.firstBuyBlock ||
+          a.token.localeCompare(b.token),
+      );
+
+      const radarFarmMarked = launches.some((l) => l.radarLaunchFarm || l.outcomeLaunchFarm);
+
+      return {
+        launches,
+        radarFarmMarked,
+        firstFunder: ffRes.rows[0] ? mapFf(ffRes.rows[0]) : null,
+        directFundedLinks,
+        fundedByMeRecords,
+        sharedFunderLinks,
+        fundedCreatorLaunchCounts,
+        operatorGroups,
+        earlyBuys,
       };
     },
 

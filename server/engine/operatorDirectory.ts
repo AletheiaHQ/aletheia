@@ -162,12 +162,22 @@ export function buildOperatorDirectoryRows(
         ? 'capped'
         : 'done';
 
+    // Representative member wallets (anchor first, then up to 2 more linked member wallets) for directory wallet links.
+    const sampleWallets: string[] = [];
+    const anchorLow = g.anchorWallet?.toLowerCase() ?? '';
+    if (anchorLow && linkedWallets.has(anchorLow)) sampleWallets.push(anchorLow);
+    for (const w of linkedWallets) {
+      if (sampleWallets.length >= 3) break;
+      if (!sampleWallets.includes(w)) sampleWallets.push(w);
+    }
+
     rows.push({
       id: g.id,
       code: extractOperatorCode(g.id),
       wallets,
       walletsDisplay: isCapped ? `${wallets}+` : String(wallets),
       walletsCapped: isCapped,
+      sampleWallets,
       tokens,
       died,
       alive,
