@@ -12,6 +12,8 @@ export interface WsLaunch extends Launch {
   creatorHoldingPct?: number | null;
   top10Pct?: number | null;
   firstBlockBuyPct?: number | null;
+  operatorId?: string | null;
+  operatorLevel?: 'caution' | 'high' | null;
 }
 
 export interface WsFreshness {
@@ -23,7 +25,17 @@ export interface WsFreshness {
 export type WsEvent =
   | { type: 'hello'; freshness: WsFreshness | null; launches: WsLaunch[] }
   | { type: 'launch'; launch: WsLaunch }
-  | { type: 'scan'; address: string; report: ScanReport; score: number | null; band: ScanReport['band']; forcedHigh?: ForcedHigh | null; forcedHighs?: ForcedHigh[] }
+  | {
+      type: 'scan';
+      address: string;
+      report: ScanReport;
+      score: number | null;
+      band: ScanReport['band'];
+      forcedHigh?: ForcedHigh | null;
+      forcedHighs?: ForcedHigh[];
+      operatorId?: string | null;
+      operatorLevel?: 'caution' | 'high' | null;
+    }
   | {
       type: 'event';
       address: string;
@@ -82,7 +94,16 @@ function connect() {
     } else if (ev.type === 'scan') {
       lastLaunches = lastLaunches.map((l) =>
         l.token.toLowerCase() === ev.address.toLowerCase()
-          ? { ...l, score: ev.score, band: ev.band, forcedHigh: ev.forcedHigh ?? ev.report?.forcedHigh ?? null, forcedHighs: ev.forcedHighs ?? ev.report?.forcedHighs ?? [], scanned: true }
+          ? {
+              ...l,
+              score: ev.score,
+              band: ev.band,
+              forcedHigh: ev.forcedHigh ?? ev.report?.forcedHigh ?? null,
+              forcedHighs: ev.forcedHighs ?? ev.report?.forcedHighs ?? [],
+              scanned: true,
+              ...(ev.operatorId !== undefined ? { operatorId: ev.operatorId } : {}),
+              ...(ev.operatorLevel !== undefined ? { operatorLevel: ev.operatorLevel } : {}),
+            }
           : l,
       );
     }

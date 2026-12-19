@@ -225,6 +225,11 @@ describe('D1.4: /health operator engine stats and 5-minute RPC rolling window', 
     expect(Object.keys(opsMid).sort()).toEqual([
       'completedDeepTraces',
       'deepTraceCallsLastMin',
+      'launchReadCallsLastMin',
+      'launchReadMedianDelaySec',
+      'launchReadsDoneLastHour',
+      'launchReadsQueued',
+      'launchReadsSkipped',
       'oldestQueuedAgeSec',
       'operatorRescores',
       'operatorRescoresDeferred',
@@ -263,6 +268,11 @@ describe('D1.4: /health operator engine stats and 5-minute RPC rolling window', 
       operatorRescores: 0,
       operatorRescoresDeferred: 0,
       operatorRescoresDropped: 0,
+      launchReadsQueued: 0,
+      launchReadsDoneLastHour: 0,
+      launchReadsSkipped: 0,
+      launchReadCallsLastMin: 0,
+      launchReadMedianDelaySec: null,
     });
     expect(done.body.operators.deepTraceCallsLastMin).toBeGreaterThanOrEqual(4);
     engine.stop();
@@ -298,6 +308,11 @@ describe('D1.4: /health operator engine stats and 5-minute RPC rolling window', 
       operatorRescores: 0,
       operatorRescoresDeferred: 0,
       operatorRescoresDropped: 0,
+      launchReadsQueued: 0,
+      launchReadsDoneLastHour: 0,
+      launchReadsSkipped: 0,
+      launchReadCallsLastMin: 0,
+      launchReadMedianDelaySec: null,
     });
 
     // Once stopped, returns null again

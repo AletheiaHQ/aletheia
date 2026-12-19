@@ -12,6 +12,7 @@ import { pagesFor, useSession } from '../wallet/session';
 import { signOut } from '../wallet/connect';
 import { short } from '../lib/address';
 import { useWatchAlerts } from '../watch/eventAlerts';
+import { normalizeOperatorTitleLabel } from '../pages/OperatorPage';
 
 /** The menu pages, in order. Holders joins this list on launch day. */
 const usePages = () => pagesFor(useSession().launched);
@@ -169,7 +170,21 @@ export function Shell({ children }: { children: ReactNode }) {
   }, [pathname, hash]);
   // a tab title per page
   useEffect(() => {
-    const name = pathname === '/' ? '' : pathname.startsWith('/scan/') ? 'Report' : PAGES.find((p) => p.path === pathname)?.name ?? 'Not found';
+    let name: string;
+    if (pathname === '/') {
+      name = '';
+    } else if (pathname.startsWith('/scan/')) {
+      name = 'Report';
+    } else if (pathname.startsWith('/operator/')) {
+      const seg = pathname.slice('/operator/'.length);
+      let decoded = '';
+      if (seg && !seg.includes('/')) {
+        try { decoded = decodeURIComponent(seg); } catch { decoded = ''; }
+      }
+      name = normalizeOperatorTitleLabel(decoded) ?? 'Not found';
+    } else {
+      name = PAGES.find((p) => p.path === pathname)?.name ?? 'Not found';
+    }
     if (!pathname.startsWith('/scan/') || document.title.startsWith('Aletheia')) document.title = name ? name + ' · Aletheia' : 'Aletheia · Truth before you trade';
   }, [pathname]);
   // links inside the static sections (ticker, recent strip, footer markup) navigate inside the app instead of reloading

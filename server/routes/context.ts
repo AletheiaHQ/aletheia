@@ -5,7 +5,7 @@ import { isAddress, normalise } from '../../src/lib/address';
 import type { AiClient } from '../ai';
 import type { ReportCache } from '../engine/cache';
 import type { Watch24Status } from '../engine/watch24';
-import type { OperatorHealthStats } from '../engine/operators';
+import type { OperatorHealthStats, RadarOperatorChipInfo } from '../engine/operators';
 import type { AppStore, Freshness, ServerConfig } from '../types';
 import { BadRequest, UnsupportedMediaType } from '../validate';
 import { handleApi } from './api';
@@ -35,6 +35,7 @@ export interface RouteCtx {
   radarBackfillStatus?: () => RadarBackfillStatus | null;
   getCreatorOperator?: (wallet: string, hintBlock?: number | null) => Promise<CreatorOperatorResponse>;
   getOperatorById?: (idOrAlias: string) => Promise<OperatorGroup | null>;
+  getCreatorRadarOperator?: (creator: string, token?: string | null) => RadarOperatorChipInfo | null;
   operatorStats?: () => OperatorHealthStats | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;

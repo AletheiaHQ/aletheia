@@ -9,7 +9,7 @@ import { decodeString, refreshExitOnReport } from '../../src/scan/scanToken';
 import { isReportComplete } from '../engine/cache';
 import { runWithRpcPriority } from '../engine/rpcPriority';
 import { firstScoreFromReport, WATCH_WINDOW_SEC } from '../engine/watch24';
-import type { OperatorHealthStats } from '../engine/operators';
+import type { OperatorHealthStats, RadarOperatorChipInfo } from '../engine/operators';
 import {
   evaluateRadarFilter,
   extractReportRadarMetrics,
@@ -41,7 +41,11 @@ const SNAPSHOT_WRITE_COOLDOWN_MS = 10 * 60_000;
 const STALE_MAX_AGE_MS = 24 * 3600_000;
 const STALE_MIN_LAUNCH_AGE_SEC = 3600;
 
-export const launchView = (l: LaunchRow, r: ScanReport | undefined): RadarLaunchItem => {
+export const launchView = (
+  l: LaunchRow,
+  r: ScanReport | undefined,
+  op?: RadarOperatorChipInfo | null,
+): RadarLaunchItem => {
   const m = extractReportRadarMetrics(r);
   return {
     ...l,
@@ -59,6 +63,7 @@ export const launchView = (l: LaunchRow, r: ScanReport | undefined): RadarLaunch
     creatorHoldingPct: m.creatorHoldingPct,
     top10Pct: m.top10Pct,
     firstBlockBuyPct: m.firstBlockBuyPct,
+    ...(op ? { operatorId: op.operatorId, operatorLevel: op.level } : {}),
   };
 };
 
@@ -515,18 +520,26 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     const nowSec = Math.floor(now() / 1000);
     const backfill = ctx.radarBackfillStatus ? ctx.radarBackfillStatus() : null;
 
+    const attachOperatorChip = (it: RadarLaunchItem): RadarLaunchItem => {
+      if (!ctx.getCreatorRadarOperator || !it.creator) return it;
+      const op = ctx.getCreatorRadarOperator(it.creator, it.token);
+      if (!op) return it;
+      return { ...it, operatorId: op.operatorId, operatorLevel: op.level };
+    };
+
     if (ctx.store.queryRadarLaunches) {
       try {
         const dbRes = await ctx.store.queryRadarLaunches({ filters, limit, before, nowSec });
         if (dbRes.total24h > 0 || before !== null) {
           const launches = dbRes.items.map((it) => {
-            if (!it.scanned) {
-              const rep = ctx.cache.last(it.token);
+            let row = it;
+            if (!row.scanned) {
+              const rep = ctx.cache.last(row.token);
               if (rep && isReportComplete(rep) && (rep.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION) {
-                return { ...it, ...extractReportRadarMetrics(rep) };
+                row = { ...row, ...extractReportRadarMetrics(rep) };
               }
             }
-            return it;
+            return attachOperatorChip(row);
           });
           const body: RadarQueryResponse = {
             launches,
@@ -546,7 +559,9 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
     }
 
     // Fallback when store has no radar_launches rows yet (e.g. cold startup or cache-only unit tests)
-    const all = ctx.cache.launches(300).map((l) => launchView(l, ctx.cache.last(l.token)));
+    const all = ctx.cache.launches(300).map((l) =>
+      launchView(l, ctx.cache.last(l.token), ctx.getCreatorRadarOperator?.(l.creator, l.token)),
+    );
     let hiddenFarmsCount = 0;
     let missingDataCount = 0;
     const matching: RadarLaunchItem[] = [];

@@ -235,6 +235,26 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
     return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
   }
 
+  const opMatch = isPageMethod ? /^\/operator\/([^/]+)$/.exec(path) : null;
+  if (opMatch) {
+    let rawId: string;
+    try { rawId = decodeURIComponent(opMatch[1]).trim(); } catch { return json({ error: 'bad_request' }, 400); }
+    const baseHtml = ctx.htmlTemplate();
+    const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
+    if (!rawId || rawId.length > 32 || !/^(?:(?:Operator\s+)?#)?[0-9a-fA-F]{4,8}$/i.test(rawId)) {
+      return renderNotFoundPage(baseHtml, origin, path);
+    }
+    const cleanCode = rawId.replace(/^(?:Operator\s+)?#/i, '').toUpperCase();
+    const label = `Operator #${cleanCode}`;
+    const html = renderPageMeta(baseHtml, {
+      title: `${label} · Aletheia`,
+      desc: 'Funding-linked creator network on Elysium. Linked by on-chain funding transfers only.',
+      pageUrl: `${origin}/operator/${encodeURIComponent(cleanCode)}`,
+      image: `${origin}/og.png`,
+    });
+    return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' } });
+  }
+
   const scanMatch = isPageMethod ? /^\/scan\/([^/]+)$/.exec(path) : null;
   if (scanMatch) {
     let rawAddr: string;

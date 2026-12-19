@@ -34,6 +34,8 @@ export interface RadarLaunchItem {
   creatorHoldingPct: number | null;
   top10Pct: number | null;
   firstBlockBuyPct: number | null;
+  operatorId?: string | null;
+  operatorLevel?: 'caution' | 'high' | null;
 }
 
 export interface RadarCursor {

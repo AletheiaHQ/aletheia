@@ -35,7 +35,7 @@ import { blockNumber, blockTimestamp } from '../../src/chain/rpc';
 import { multicall3 } from '../../src/chain/multicall';
 import { readCreatorTokenFates } from '../../src/chain/poolState';
 import { decodeString } from '../../src/scan/scanToken';
-import { short } from '../../src/lib/address';
+import { isAddress, short } from '../../src/lib/address';
 import type { AppStore } from '../types';
 import { runWithRpcPriority } from './rpcPriority';
 import type { Watch24Status } from './watch24';
@@ -49,6 +49,14 @@ export const WATCH24_LAG_BLOCK_THRESHOLD = 300;
 export const DEFAULT_MAX_DEFERRED_RESCORES = 500;
 /** Stage 3 D2.1: Deep trace hops run before yielding to the back of the FIFO when another deep-trace job is queued. */
 export const DEEP_TRACE_YIELD_HOPS = 25;
+/** Stage 3 D3: Maximum RPC calls per minute budget for the new-launch creator funding-read lane. */
+export const LAUNCH_READ_MAX_RPC_PER_MIN = 30;
+/** Stage 3 D3: Maximum rescores per rolling hour for newly-launched tokens (separate from 30/hour backfill budget). */
+export const LAUNCH_RESCORE_MAX_PER_HOUR = 60;
+/** Stage 3 D3: Maximum rescores per rolling hour for older/backfill tokens. */
+export const BACKFILL_RESCORE_MAX_PER_HOUR = 30;
+/** Stage 3 D3: Maximum creators buffered in the launch-reads queue. */
+export const DEFAULT_MAX_LAUNCH_READ_QUEUE = 500;
 
 export function isWatch24StatusBehind(
   st: Pick<Watch24Status, 'behind' | 'lagBlocks'> | null | undefined,
@@ -67,6 +75,24 @@ export interface OperatorHealthStats {
   operatorRescores: number;
   operatorRescoresDeferred: number;
   operatorRescoresDropped: number;
+  launchReadsQueued: number;
+  launchReadsDoneLastHour: number;
+  launchReadsSkipped: number;
+  launchReadCallsLastMin: number;
+  launchReadMedianDelaySec: number | null;
+}
+
+export interface EnqueueLaunchCreatorInput {
+  creator: string;
+  token: string;
+  block: number;
+  timestamp: number;
+  launchFarm?: boolean;
+}
+
+export interface RadarOperatorChipInfo {
+  operatorId: string;
+  level: 'caution' | 'high';
 }
 
 export interface OperatorRescoreMeta {
@@ -85,6 +111,8 @@ export interface OperatorRescoreDeferredCheckResult {
 
 export interface OperatorRescoreSchedulerOpts {
   requestAuto: (token: string) => Promise<ScanReport> | null;
+  /** Optional lane label for structured logs (`backfill` or `launch`). */
+  lane?: 'backfill' | 'launch';
   /** Maximum rescores admitted per rolling 60-minute window (default 30). */
   maxPerHour?: number;
   /** Maximum deferred tokens kept in FIFO order (default 500; oldest dropped on overflow). */
@@ -124,6 +152,7 @@ interface DeferredRescoreEntry {
 export function createOperatorRescoreScheduler(opts: OperatorRescoreSchedulerOpts) {
   const maxPerHour = opts.maxPerHour ?? 30;
   const maxDeferred = Math.max(1, opts.maxDeferred ?? DEFAULT_MAX_DEFERRED_RESCORES);
+  const laneTag = opts.lane ? { lane: opts.lane } : {};
   const delays = opts.retryDelaysMs ?? [10_000, 30_000, 60_000];
   const watch24PollMs = Math.max(10, opts.watch24PollMs ?? 5_000);
   const drainMaxDelayMs = Math.max(10, opts.drainMaxDelayMs ?? 60_000);
@@ -185,7 +214,7 @@ export function createOperatorRescoreScheduler(opts: OperatorRescoreSchedulerOpt
     queuedTimesMs.push(nowMs);
     queued++;
     pending.set(k, { rank, attempts: 0, timer: null, active: false, meta });
-    opts.log?.('operator_rescore_queued', { token: k, rank, ...(fromDeferred ? { fromDeferred: true } : {}), ...meta });
+    opts.log?.('operator_rescore_queued', { token: k, rank, ...laneTag, ...(fromDeferred ? { fromDeferred: true } : {}), ...meta });
     scheduleAttempt(k, 0);
   };
 
@@ -249,6 +278,7 @@ export function createOperatorRescoreScheduler(opts: OperatorRescoreSchedulerOpt
         reason: 'deferred_queue_full',
         maxDeferred,
         deferredAtMs: oldest.deferredAtMs,
+        ...laneTag,
         ...oldest.meta,
       });
     }
@@ -258,6 +288,7 @@ export function createOperatorRescoreScheduler(opts: OperatorRescoreSchedulerOpt
       rank,
       reason,
       deferredCount: deferred.size,
+      ...laneTag,
       ...meta,
     });
     scheduleDrain();
@@ -420,7 +451,7 @@ export function createOperatorRescoreScheduler(opts: OperatorRescoreSchedulerOpt
       pruneHourly(nowMs);
       if (queuedTimesMs.length >= maxPerHour) {
         capped++;
-        opts.log?.('operator_rescore_capped', { token: k, maxPerHour, deferred: true, ...meta });
+        opts.log?.('operator_rescore_capped', { token: k, maxPerHour, deferred: true, ...laneTag, ...meta });
         deferToken(k, rank, meta, nowMs, 'hourly_cap');
         return false;
       }
@@ -482,6 +513,10 @@ export interface OperatorEngineOpts {
   isWatch24Behind?: () => boolean;
   isIdle?: () => boolean;
   maxQueue?: number;
+  /** Stage 3 D3: Maximum creators buffered in the launch-reads queue (default 500). */
+  maxLaunchQueue?: number;
+  /** Stage 3 D3: Maximum RPC calls per minute budget for launch reads (default 30; 0 disables pacing for fast unit tests). */
+  maxLaunchReadRpcPerMin?: number;
   /** Fast initial hop limit before handing off to persistent background deep tracing (default 12). */
   maxAutoHops?: number;
   /** Maximum total hops for persistent resumable background deep tracing (default 200). */
@@ -503,6 +538,8 @@ export interface OperatorEngineOpts {
   enrichLaunchesFn?: (wallet: string) => Promise<CreatorLaunchInfo[]>;
   /** Stage 3 D2: Callback to queue an auto-lane rescore when a creator's operator record would now raise a recently-scanned token. */
   onRescoreToken?: (token: string, rank: number, meta: OperatorRescoreMeta) => boolean;
+  /** Stage 3 D3: Separate callback for newly-launched token rescores (60/hour budget, independent of 30/hour backfill budget). */
+  onNewLaunchRescoreToken?: (token: string, rank: number, meta: OperatorRescoreMeta) => boolean;
   /** Stage 3 D2: Read latest saved report for a token before deciding whether an operator update would raise it. */
   getLatestReport?: (token: string) => Promise<Pick<ScanReport, 'score' | 'band' | 'checks'> | null>;
   /** Stage 3 D2: Read total operator rescores queued since start for /health. */
@@ -517,6 +554,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   const shouldYield = opts.shouldYield ?? (() => false);
   const isWatch24Behind = opts.isWatch24Behind ?? (() => false);
   const maxQueue = opts.maxQueue ?? 300;
+  const maxLaunchQueue = opts.maxLaunchQueue ?? DEFAULT_MAX_LAUNCH_READ_QUEUE;
+  const maxLaunchReadRpcPerMin = opts.maxLaunchReadRpcPerMin ?? LAUNCH_READ_MAX_RPC_PER_MIN;
   const maxAutoHops = opts.maxAutoHops ?? OPERATOR_RULES.initialAutoHops;
   const maxDeepHops = opts.maxDeepHops ?? OPERATOR_RULES.maxDeepTraceHops;
   const maxDeepRpcPerMin = opts.maxDeepRpcPerMin ?? OPERATOR_RULES.deepTraceMaxRpcPerMin;
@@ -531,17 +570,33 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   let started = false;
   let stopped = false;
   let working = false;
+  let launchWorking = false;
   let deepWorking = false;
   let lastBusyAt = 0;
   let nextDeepRpcAt = 0;
+  let nextLaunchRpcAt = 0;
   let activeDeepTraceRoot: string | null = null;
   let completedDeepTraces = 0;
   let localOperatorRescores = 0;
+  let launchReadsSkipped = 0;
   let nextDeepSeq = 1;
   const stopReasonCounts: Record<string, number> = {};
   const lastCheckedImpactRank = new Map<string, number>();
   const deepQueueSeq = new Map<string, number>();
   const deepRpcLogMs: number[] = [];
+  const launchReadRpcLogMs: number[] = [];
+  const launchReadDoneEvents: Array<{ doneAtMs: number; delaySec: number }> = [];
+  const launchQueue: Array<{
+    wallet: string;
+    hintBlock: number | null;
+    launchTsSec: number;
+    launchFarm: boolean;
+  }> = [];
+  const launchQueuedSet = new Set<string>();
+  const launchInFlightSet = new Set<string>();
+  const launchCheckingSet = new Set<string>();
+  const newLaunchTokens = new Map<string, { creator: string; timestamp: number }>();
+  const newLaunchTokensByCreator = new Map<string, Set<string>>();
   const pendingQueue: Array<{
     wallet: string;
     hintBlock: number | null;
@@ -571,6 +626,73 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     while (deepRpcLogMs.length > 0 && deepRpcLogMs[0] < cutoff) {
       deepRpcLogMs.shift();
     }
+  }
+
+  function pruneLaunchRpcLog(nowMs: number): void {
+    const cutoff = nowMs - 60_000;
+    while (launchReadRpcLogMs.length > 0 && launchReadRpcLogMs[0] <= cutoff) {
+      launchReadRpcLogMs.shift();
+    }
+  }
+
+  function pruneLaunchReadDone(nowMs: number): void {
+    const cutoff = nowMs - 3_600_000;
+    while (launchReadDoneEvents.length > 0 && launchReadDoneEvents[0].doneAtMs < cutoff) {
+      launchReadDoneEvents.shift();
+    }
+  }
+
+  function computeMedianDelaySec(events: Array<{ delaySec: number }>): number | null {
+    if (events.length === 0) return null;
+    const sorted = events.map((e) => e.delaySec).sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    if (sorted.length % 2 === 1) return sorted[mid];
+    return Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+  }
+
+  function trackNewLaunchToken(token: string, creator: string, timestamp: number): void {
+    const tok = token.toLowerCase();
+    const cr = creator.toLowerCase();
+    const nowSec = Math.floor(now() / 1000);
+    const ts = timestamp > 0 ? Math.floor(timestamp) : nowSec;
+    if (newLaunchTokens.size >= 10_000) {
+      const cutoff = nowSec - 86_400;
+      for (const [k, v] of newLaunchTokens) {
+        if (v.timestamp < cutoff || newLaunchTokens.size > 9_000) {
+          newLaunchTokens.delete(k);
+          const s = newLaunchTokensByCreator.get(v.creator);
+          if (s) {
+            s.delete(k);
+            if (s.size === 0) newLaunchTokensByCreator.delete(v.creator);
+          }
+        }
+      }
+    }
+    const prev = newLaunchTokens.get(tok);
+    if (prev && prev.creator !== cr) {
+      const oldSet = newLaunchTokensByCreator.get(prev.creator);
+      if (oldSet) {
+        oldSet.delete(tok);
+        if (oldSet.size === 0) newLaunchTokensByCreator.delete(prev.creator);
+      }
+    }
+    newLaunchTokens.set(tok, { creator: cr, timestamp: ts });
+    let set = newLaunchTokensByCreator.get(cr);
+    if (!set) {
+      set = new Set();
+      newLaunchTokensByCreator.set(cr, set);
+    }
+    set.add(tok);
+  }
+
+  function isTrackedNewLaunch(token: string, nowSec: number): boolean {
+    const rec = newLaunchTokens.get(token.toLowerCase());
+    if (!rec) return false;
+    return rec.timestamp >= nowSec - 86_400;
+  }
+
+  function hasActiveLaunchReadWork(): boolean {
+    return (launchQueue.length > 0 || launchInFlightSet.size > 0) && !isWatch24Behind();
   }
 
   function sortDeepJobsFifo(jobs: Iterable<OperatorTraceJob>): OperatorTraceJob[] {
@@ -666,8 +788,53 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   }
 
   /**
-   * D2.1: Deep traces yield both to active visitor scans AND whenever watch24 is behind
-   * (watch24.behind === true or lagBlocks > 300). Watch24 alerts always take priority.
+   * D3: Launch reads sit below watch24 and user scans, and above deep traces and enrichment.
+   * Yields to active visitor scans (plus quiet window) and pauses while watch24 is behind.
+   */
+  async function yieldForLaunchRead(): Promise<void> {
+    while (!stopped) {
+      if (shouldYield()) {
+        lastBusyAt = now();
+        await sleep(yieldPollMs);
+        continue;
+      }
+      if (lastBusyAt > 0 && now() - lastBusyAt < quietAfterUserMs) {
+        await sleep(Math.min(yieldPollMs, quietAfterUserMs - (now() - lastBusyAt)));
+        continue;
+      }
+      if (isWatch24Behind()) {
+        await sleep(yieldPollMs);
+        continue;
+      }
+      break;
+    }
+  }
+
+  /**
+   * D3: Enrichment yields to visitor scans AND active launch reads so new-launch reads run first.
+   */
+  async function yieldForEnrichment(): Promise<void> {
+    while (!stopped) {
+      if (shouldYield()) {
+        lastBusyAt = now();
+        await sleep(yieldPollMs);
+        continue;
+      }
+      if (lastBusyAt > 0 && now() - lastBusyAt < quietAfterUserMs) {
+        await sleep(Math.min(yieldPollMs, quietAfterUserMs - (now() - lastBusyAt)));
+        continue;
+      }
+      if (hasActiveLaunchReadWork()) {
+        await sleep(yieldPollMs);
+        continue;
+      }
+      break;
+    }
+  }
+
+  /**
+   * D2.1 / D3: Deep traces yield to active visitor scans, whenever watch24 is behind
+   * (watch24.behind === true or lagBlocks > 300), and whenever launch reads have work.
    */
   async function yieldForDeepTrace(): Promise<void> {
     while (!stopped) {
@@ -684,7 +851,54 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         await sleep(yieldPollMs);
         continue;
       }
+      if (hasActiveLaunchReadWork()) {
+        await sleep(yieldPollMs);
+        continue;
+      }
       break;
+    }
+  }
+
+  /** Waits until at least 1 RPC call fits inside the launch-reads 30/min budget and pacing gap (without consuming it). */
+  async function waitLaunchBudgetAvailable(weight = 1): Promise<void> {
+    await yieldForLaunchRead();
+    if (stopped || maxLaunchReadRpcPerMin <= 0) return;
+    const sleepCap = Math.min(250, yieldPollMs);
+    while (!stopped) {
+      await yieldForLaunchRead();
+      if (stopped) return;
+      const ts = now();
+      pruneLaunchRpcLog(ts);
+      const overWindow = launchReadRpcLogMs.length + weight > maxLaunchReadRpcPerMin && launchReadRpcLogMs.length > 0;
+      const windowWaitMs = overWindow ? Math.max(10, launchReadRpcLogMs[0] + 60_000 - ts) : 0;
+      const paceWaitMs = Math.max(0, nextLaunchRpcAt - ts);
+      const waitMs = Math.max(windowWaitMs, paceWaitMs);
+      if (waitMs <= 0) break;
+      await sleep(Math.min(sleepCap, waitMs));
+    }
+  }
+
+  /**
+   * D3: Cooperative yield + strict <= 30 calls/min paced leaky-bucket budget for the launch-reads lane.
+   * Never exceeds `maxLaunchReadRpcPerMin` in any rolling 60-second window and pauses whenever watch24 is behind.
+   */
+  async function paceLaunchRpc(calls = 1): Promise<void> {
+    await yieldForLaunchRead();
+    if (stopped) return;
+    const weight = Math.max(1, Math.trunc(calls));
+    if (maxLaunchReadRpcPerMin <= 0) {
+      const ts = now();
+      for (let i = 0; i < weight; i++) launchReadRpcLogMs.push(ts);
+      pruneLaunchRpcLog(ts);
+      return;
+    }
+    const gapMs = Math.ceil(60_000 / maxLaunchReadRpcPerMin);
+    await waitLaunchBudgetAvailable(weight);
+    if (!stopped) {
+      const ts = now();
+      nextLaunchRpcAt = Math.max(ts, nextLaunchRpcAt) + gapMs * weight;
+      for (let i = 0; i < weight; i++) launchReadRpcLogMs.push(ts);
+      pruneLaunchRpcLog(ts);
     }
   }
 
@@ -781,6 +995,9 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     }
 
     if (opts.enrichLaunchesFn) {
+      const waitTurn = stepFn === paceDeepRpc ? yieldForDeepTrace : yieldForEnrichment;
+      await waitTurn();
+      if (stopped) return;
       const custom = await opts.enrichLaunchesFn(w).catch(() => []);
       if (custom.length) {
         await opts.store.upsertOperatorCreatorLaunches(custom).catch(() => {});
@@ -790,16 +1007,23 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     }
 
     try {
-      const waitTurn = stepFn === paceDeepRpc ? yieldForDeepTrace : yieldIfBusy;
+      const waitTurn = stepFn === paceDeepRpc ? yieldForDeepTrace : yieldForEnrichment;
+      const enrichStep =
+        stepFn === paceDeepRpc
+          ? stepFn
+          : async (calls = 1) => {
+              await yieldForEnrichment();
+              await stepFn(calls);
+            };
       await waitTurn();
       if (stopped) return;
       const nowS = Math.floor(now() / 1000);
       let entries = funderLaunchCache.get(w)?.launches;
       if (!entries) {
-        const { block: headBlk } = await runWithRpcPriority('watch24', () => getHeadFresh(stepFn)).catch(() => ({ block: 0 }));
+        const { block: headBlk } = await runWithRpcPriority('watch24', () => getHeadFresh(enrichStep)).catch(() => ({ block: 0 }));
         const res = await runWithRpcPriority('watch24', () =>
           readFunderAllTimeLaunches(w, {
-            beforeStep: stepFn,
+            beforeStep: enrichStep,
             nowSec: () => Math.floor(now() / 1000),
             headBlock: headBlk || undefined,
           }),
@@ -831,14 +1055,14 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         return;
       }
 
-      await stepFn(1);
+      await enrichStep(1);
       if (stopped) return;
       const symRes = await runWithRpcPriority('watch24', () =>
         multicall3(missing.map((m) => ({ target: m.token, callData: '0x95d89b41' }))),
       ).catch(() => []);
 
-      const { block: headBlk, ts: headTs } = await runWithRpcPriority('watch24', () => getHeadFresh(stepFn));
-      await stepFn(2);
+      const { block: headBlk, ts: headTs } = await runWithRpcPriority('watch24', () => getHeadFresh(enrichStep));
+      await enrichStep(2);
       if (stopped) return;
       const fates = await runWithRpcPriority('watch24', () =>
         readCreatorTokenFates(
@@ -980,6 +1204,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     const fsRec = opts.store.getFirstScore ? await opts.store.getFirstScore(tok).catch(() => null) : null;
     if (fsRec) {
       within24h = fsRec.scoredAt >= sinceSec;
+    } else if (isTrackedNewLaunch(tok, nowSec)) {
+      within24h = true;
     } else if (opts.store.listCreatorTokensFirstScannedSince) {
       const rows = await opts.store.listCreatorTokensFirstScannedSince([creator], sinceSec).catch(() => []);
       within24h = rows.some((r) => r.token.toLowerCase() === tok);
@@ -1017,12 +1243,15 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   }
 
   /**
-   * Stage 3 D2: Whenever newly discovered links or group growth raise a creator's operator impact rank,
+   * Stage 3 D2 / D3: Whenever newly discovered links or group growth raise a creator's operator impact rank,
    * inspect that creator's tokens first scanned in the last 24h and queue an auto-lane rescore ONLY when
    * Rule 4 or Rule 5 would raise the token's Creator level or apply the operator network score floor.
+   * Newly-launched tokens route to the separate 60/hour new-launch budget (`onNewLaunchRescoreToken`),
+   * while older tokens route to the 30/hour backfill budget (`onRescoreToken`).
+   * Unscanned tokens (no existing report yet) are skipped — their first scan picks up the record automatically.
    */
   async function checkAndQueueOperatorRescores(groups: OperatorGroup[]): Promise<void> {
-    if (!opts.onRescoreToken || stopped) return;
+    if ((!opts.onRescoreToken && !opts.onNewLaunchRescoreToken) || stopped) return;
     const upgraded: Array<{ creator: string; group: OperatorGroup; rank: number }> = [];
     for (const g of groups) {
       for (const w of g.wallets) {
@@ -1051,6 +1280,19 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       }
     }
 
+    // Also include newly-launched tokens tracked for upgraded creators (still requires an existing first scan below)
+    for (const u of upgraded) {
+      const tracked = newLaunchTokensByCreator.get(u.creator);
+      if (!tracked) continue;
+      for (const tok of tracked) {
+        if (!isTrackedNewLaunch(tok, nowSec)) continue;
+        const k = `${u.creator}:${tok}`;
+        if (!candidatePairs.has(k)) {
+          candidatePairs.set(k, { creator: u.creator, token: tok });
+        }
+      }
+    }
+
     // Also inspect any token inside the upgraded creator's group whose first_scores record is within 24h
     if (opts.store.getFirstScore) {
       for (const u of upgraded) {
@@ -1076,12 +1318,17 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       if (!tokImpact || !wouldOperatorRaiseReport(existing, tokImpact)) continue;
       const tokRank = operatorImpactRank(tokImpact);
       if (tokRank <= 0) continue;
-      const queued = opts.onRescoreToken(token, tokRank, {
+      const meta: OperatorRescoreMeta = {
         creator,
         operatorId: u.group.id,
         minCreatorLevel: tokImpact.minCreatorLevel,
         applyFloor: tokImpact.applyFloor,
-      });
+      };
+      const isNewLaunch = isTrackedNewLaunch(token, nowSec);
+      const rescoreFn =
+        isNewLaunch && opts.onNewLaunchRescoreToken ? opts.onNewLaunchRescoreToken : opts.onRescoreToken;
+      if (!rescoreFn) continue;
+      const queued = rescoreFn(token, tokRank, meta);
       if (queued) localOperatorRescores++;
     }
 
@@ -1094,8 +1341,9 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     wallet: string,
     hintBlock: number | null,
     stepFn: (calls?: number) => Promise<void> = yieldIfBusy,
+    waitTurnOverride?: () => Promise<void>,
   ): Promise<FirstFunderRecord> {
-    const waitTurn = stepFn === paceDeepRpc ? yieldForDeepTrace : yieldIfBusy;
+    const waitTurn = waitTurnOverride ?? (stepFn === paceDeepRpc ? yieldForDeepTrace : yieldIfBusy);
     const w = wallet.toLowerCase();
     const nowS = Math.floor(now() / 1000);
     const existing = opts.store.getFirstFunder ? await opts.store.getFirstFunder(w).catch(() => null) : null;
@@ -1471,6 +1719,221 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     }
   }
 
+  function needsLaunchRead(
+    existing: FirstFunderRecord | null | undefined,
+    launchFarm: boolean,
+    nowS: number,
+  ): boolean {
+    if (!existing) return true;
+    if (existing.status === 'not_read') return true;
+    if (existing.status === 'not_direct') return false;
+    // Skip launch-farm creators already read, infra addresses and contract wallets exactly as today
+    if (launchFarm) return false;
+    if (!existing.funder) return false;
+    if (EXCLUDED_INFRA_ADDRESSES.has(existing.funder.toLowerCase())) return false;
+    if (existing.funderIsContract === true) return false;
+    const age = existing.funderLaunchCountAt ? nowS - existing.funderLaunchCountAt : Number.MAX_SAFE_INTEGER;
+    return (
+      existing.funderLaunchCount === null ||
+      existing.funderLaunchCount === undefined ||
+      age >= OPERATOR_RULES.launchCountRefreshSec
+    );
+  }
+
+  /**
+   * Stage 3 D3: Launch-reads lane.
+   * Priority: below watch24 and user scans, above deep traces and enrichment.
+   * Budget: <= 30 RPC calls/min paced, paused while watch24 is behind.
+   * Strictly one first-funder read per creator (no enrichment or deep-trace hops on this lane).
+   */
+  async function pumpLaunchReads(): Promise<void> {
+    if (launchWorking || stopped) return;
+    launchWorking = true;
+    try {
+      await ensureLoaded();
+      while (!stopped && launchQueue.length > 0) {
+        await yieldForLaunchRead();
+        if (stopped) break;
+        const job = launchQueue.shift()!;
+        launchQueuedSet.delete(job.wallet);
+
+        // Skip if a visitor lookup or earlier read already stored a fresh record while queued
+        const nowCheckSec = Math.floor(now() / 1000);
+        const existingNow = opts.store.getFirstFunder
+          ? await opts.store.getFirstFunder(job.wallet).catch(() => null)
+          : null;
+        if (!needsLaunchRead(existingNow, job.launchFarm, nowCheckSec)) {
+          continue;
+        }
+        if ((retryAfterByWallet.get(job.wallet) ?? 0) > now()) {
+          continue;
+        }
+
+        launchInFlightSet.add(job.wallet);
+        try {
+          await waitLaunchBudgetAvailable(1);
+          if (stopped) break;
+          let stepCalls = 0;
+          const launchStep = async (calls = 1) => {
+            const w = Math.max(1, Math.trunc(calls));
+            stepCalls += w;
+            await paceLaunchRpc(w);
+          };
+          const rec = await readAndStoreFunder(job.wallet, job.hintBlock, launchStep, yieldForLaunchRead);
+          if (!stopped && stepCalls === 0) {
+            stepCalls = 1;
+            await paceLaunchRpc(1);
+          }
+          if (stopped) break;
+          if (rec.status === 'found') {
+            await rebuildGroups();
+          }
+          if (rec.status === 'found' || rec.status === 'not_direct') {
+            const doneAtMs = now();
+            const delaySec = Math.max(0, Math.round(doneAtMs / 1000 - job.launchTsSec));
+            pruneLaunchReadDone(doneAtMs);
+            if (launchReadDoneEvents.length >= 20_000) {
+              launchReadDoneEvents.shift();
+            }
+            launchReadDoneEvents.push({ doneAtMs, delaySec });
+            opts.log?.('operator_launch_read_done', {
+              wallet: job.wallet,
+              status: rec.status,
+              funder: rec.funder,
+              operatorId: walletToGroup.get(job.wallet)?.id ?? null,
+              delaySec,
+              rpcCalls: stepCalls,
+            });
+          }
+        } catch (e) {
+          opts.log?.('operator_launch_read_error', {
+            wallet: job.wallet,
+            error: String((e as Error)?.message ?? e).slice(0, 140),
+          });
+        } finally {
+          launchInFlightSet.delete(job.wallet);
+        }
+      }
+    } finally {
+      launchWorking = false;
+    }
+  }
+
+  /**
+   * Stage 3 D3: Queues a first-funder read on the launch-reads lane for a new launch's creator
+   * if we have no stored record (or the record is older than the daily refresh rule).
+   * Deduplicated strictly per creator — never per token.
+   */
+  async function enqueueLaunchCreator(input: EnqueueLaunchCreatorInput): Promise<boolean> {
+    if (stopped || !input.creator || !isAddress(input.creator)) return false;
+    const w = input.creator.toLowerCase();
+    const tok = input.token ? input.token.toLowerCase() : '';
+    const launchTsSec = input.timestamp > 0 ? Math.floor(input.timestamp) : Math.floor(now() / 1000);
+    if (tok && isAddress(tok)) {
+      trackNewLaunchToken(tok, w, launchTsSec);
+    }
+    if (EXCLUDED_INFRA_ADDRESSES.has(w)) return false;
+    if ((retryAfterByWallet.get(w) ?? 0) > now()) return false;
+    if (
+      launchQueuedSet.has(w) ||
+      launchInFlightSet.has(w) ||
+      launchCheckingSet.has(w) ||
+      queuedSet.has(w) ||
+      inFlightSet.has(w)
+    ) {
+      return false;
+    }
+
+    launchCheckingSet.add(w);
+    try {
+      await ensureLoaded();
+      if (stopped) return false;
+      const nowS = Math.floor(now() / 1000);
+      const existing = opts.store.getFirstFunder ? await opts.store.getFirstFunder(w).catch(() => null) : null;
+      if (!needsLaunchRead(existing, Boolean(input.launchFarm), nowS)) {
+        return false;
+      }
+      if (
+        stopped ||
+        launchQueuedSet.has(w) ||
+        launchInFlightSet.has(w) ||
+        queuedSet.has(w) ||
+        inFlightSet.has(w)
+      ) {
+        return false;
+      }
+      if (launchQueue.length >= maxLaunchQueue) {
+        launchReadsSkipped++;
+        opts.log?.('operator_launch_read_skipped', {
+          wallet: w,
+          token: tok || null,
+          reason: 'queue_full',
+          maxLaunchQueue,
+        });
+        return false;
+      }
+      launchQueuedSet.add(w);
+      launchQueue.push({
+        wallet: w,
+        hintBlock: input.block > 0 ? Math.trunc(input.block) : null,
+        launchTsSec,
+        launchFarm: Boolean(input.launchFarm),
+      });
+      void pumpLaunchReads();
+      return true;
+    } finally {
+      launchCheckingSet.delete(w);
+    }
+  }
+
+  /**
+   * Stage 3 D3: Synchronous O(1) Radar lookup returning `{ operatorId, level }` ONLY when the creator
+   * belongs to an operator group whose D2 impact raises the score (`operatorImpactRank > 0`).
+   */
+  function getCreatorRadarOperator(creator: string | null | undefined, token?: string | null): RadarOperatorChipInfo | null {
+    if (!creator) return null;
+    const w = creator.toLowerCase();
+    const group = walletToGroup.get(w);
+    if (!group) return null;
+    const impact = evaluateOperatorNetworkForCreator(w, token ?? null, group);
+    if (!impact || operatorImpactRank(impact) <= 0) return null;
+    return {
+      operatorId: group.id,
+      level: impact.applyFloor || impact.minCreatorLevel === 'high' ? 'high' : 'caution',
+    };
+  }
+
+  /**
+   * Stage 3 D3: Closes the in-flight scan race — if a token's scan started before its creator's launch read
+   * finished and saved without the newly-linked operator impact, queue its rescore immediately on the right budget.
+   */
+  function checkScannedReport(token: string, report: Pick<ScanReport, 'token' | 'score' | 'band' | 'checks'>): boolean {
+    if (stopped || !report.token?.creator) return false;
+    if (!opts.onRescoreToken && !opts.onNewLaunchRescoreToken) return false;
+    const tok = token.toLowerCase();
+    const creator = report.token.creator.toLowerCase();
+    const group = walletToGroup.get(creator);
+    if (!group) return false;
+    const impact = evaluateOperatorNetworkForCreator(creator, tok, group);
+    if (!impact || !wouldOperatorRaiseReport(report, impact)) return false;
+    const rank = operatorImpactRank(impact);
+    if (rank <= 0) return false;
+    const nowSec = Math.floor(now() / 1000);
+    const meta: OperatorRescoreMeta = {
+      creator,
+      operatorId: group.id,
+      minCreatorLevel: impact.minCreatorLevel,
+      applyFloor: impact.applyFloor,
+    };
+    const isNewLaunch = isTrackedNewLaunch(tok, nowSec);
+    const rescoreFn =
+      isNewLaunch && opts.onNewLaunchRescoreToken ? opts.onNewLaunchRescoreToken : opts.onRescoreToken;
+    if (!rescoreFn) return false;
+    const queued = rescoreFn(tok, rank, meta);
+    if (queued) localOperatorRescores++;
+    return queued;
+  }
+
   function enqueue(
     wallet: string,
     hintBlock: number | null = null,
@@ -1483,7 +1946,12 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     const w = wallet.toLowerCase();
     const retryAt = retryAfterByWallet.get(w) ?? 0;
     if (retryAt > now()) return false;
-    if (queuedSet.has(w) || inFlightSet.has(w)) return false;
+    if (queuedSet.has(w) || inFlightSet.has(w) || launchInFlightSet.has(w)) return false;
+    if (launchQueuedSet.has(w)) {
+      launchQueuedSet.delete(w);
+      const idx = launchQueue.findIndex((q) => q.wallet === w);
+      if (idx >= 0) launchQueue.splice(idx, 1);
+    }
     if (pendingQueue.length >= maxQueue) return false;
     queuedSet.add(w);
     pendingQueue.push({
@@ -1572,6 +2040,8 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   function computeHealthStats(): OperatorHealthStats {
     const nowMs = now();
     pruneDeepRpcLog(nowMs);
+    pruneLaunchRpcLog(nowMs);
+    pruneLaunchReadDone(nowMs);
     let runningCount = 0;
     let queuedCount = 0;
     let oldestQueuedCreatedSec: number | null = null;
@@ -1603,6 +2073,11 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
           : localOperatorRescores,
       operatorRescoresDeferred: rescoreStats ? rescoreStats.deferred : 0,
       operatorRescoresDropped: rescoreStats ? rescoreStats.dropped : 0,
+      launchReadsQueued: launchQueue.length,
+      launchReadsDoneLastHour: launchReadDoneEvents.length,
+      launchReadsSkipped,
+      launchReadCallsLastMin: launchReadRpcLogMs.length,
+      launchReadMedianDelaySec: computeMedianDelaySec(launchReadDoneEvents),
     };
   }
 
@@ -1658,7 +2133,7 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       if (optsIn.enqueueIfMissing !== false) {
         enqueue(w, optsIn.hintBlock ?? null, maxAutoHops, w, 0, true);
       }
-      const isPending = queuedSet.has(w) || inFlightSet.has(w);
+      const isPending = queuedSet.has(w) || inFlightSet.has(w) || launchQueuedSet.has(w) || launchInFlightSet.has(w);
       return buildCreatorResponse(w, stored, isPending);
     },
 
@@ -1725,6 +2200,9 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     },
 
     enqueueCreator: enqueue,
+    enqueueLaunchCreator,
+    getCreatorRadarOperator,
+    checkScannedReport,
     rebuildGroups,
     canRescoreDeferredToken,
     /** Read-only snapshot for /health; returns null when the engine is not started or has stopped. */
@@ -1748,12 +2226,20 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         operatorRescores: hs.operatorRescores,
         operatorRescoresDeferred: hs.operatorRescoresDeferred,
         operatorRescoresDropped: hs.operatorRescoresDropped,
+        launchReadsQueued: hs.launchReadsQueued,
+        launchReadsDoneLastHour: hs.launchReadsDoneLastHour,
+        launchReadsSkipped: hs.launchReadsSkipped,
+        launchReadCallsLastMin: hs.launchReadCallsLastMin,
+        launchReadMedianDelaySec: hs.launchReadMedianDelaySec,
       };
     },
     stop() {
       stopped = true;
       pendingQueue.length = 0;
       queuedSet.clear();
+      launchQueue.length = 0;
+      launchQueuedSet.clear();
+      launchCheckingSet.clear();
     },
   };
 }

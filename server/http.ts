@@ -9,7 +9,7 @@ import type { SingleSellQuoteResult } from '../src/chain/quote';
 import type { AiClient } from './ai';
 import type { ReportCache } from './engine/cache';
 import type { Watch24Status } from './engine/watch24';
-import type { OperatorHealthStats } from './engine/operators';
+import type { OperatorHealthStats, RadarOperatorChipInfo } from './engine/operators';
 import { dispatchRoute, type RouteCtx } from './routes/context';
 import { renderNotFoundPage } from './routes/api';
 import { launchView } from './routes/engine';
@@ -65,6 +65,7 @@ export interface UnifiedServerDeps {
   radarBackfillStatus?: () => RadarBackfillStatus | null;
   getCreatorOperator?: (wallet: string, hintBlock?: number | null) => Promise<CreatorOperatorResponse>;
   getOperatorById?: (idOrAlias: string) => Promise<OperatorGroup | null>;
+  getCreatorRadarOperator?: (creator: string, token?: string | null) => RadarOperatorChipInfo | null;
   operatorStats?: () => OperatorHealthStats | null;
   queueInfo: () => { user: number; auto: number; running: number };
   tierOf: (wallet: string) => Promise<Tier>;
@@ -324,7 +325,17 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         refreshFirstBuyers: deps.refreshFirstBuyers,
         onReportUpdated: (a, r) => {
           deps.onReportUpdated?.(a, r);
-          broadcast({ type: 'scan', address: a.toLowerCase(), report: r, score: r.score, band: r.band, forcedHigh: r.forcedHigh ?? null, forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []) });
+          const op = r.token?.creator ? deps.getCreatorRadarOperator?.(r.token.creator, a) : null;
+          broadcast({
+            type: 'scan',
+            address: a.toLowerCase(),
+            report: r,
+            score: r.score,
+            band: r.band,
+            forcedHigh: r.forcedHigh ?? null,
+            forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []),
+            ...(op ? { operatorId: op.operatorId, operatorLevel: op.level } : {}),
+          });
         },
         freshness: deps.freshness,
         lastTickAgeSec: deps.lastTickAgeSec,
@@ -334,6 +345,7 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
         radarBackfillStatus: deps.radarBackfillStatus,
         getCreatorOperator: deps.getCreatorOperator,
         getOperatorById: deps.getOperatorById,
+        getCreatorRadarOperator: deps.getCreatorRadarOperator,
         operatorStats: deps.operatorStats,
         queueInfo: deps.queueInfo,
         tierOf: deps.tierOf,
@@ -393,7 +405,9 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
       ws.send(JSON.stringify({
         type: 'hello',
         freshness: deps.freshness(),
-        launches: deps.cache.launches(20).map((l) => launchView(l, deps.cache.last(l.token))),
+        launches: deps.cache.launches(20).map((l) =>
+          launchView(l, deps.cache.last(l.token), deps.getCreatorRadarOperator?.(l.creator, l.token)),
+        ),
       }));
     }
   });
@@ -423,8 +437,24 @@ export function createUnifiedServer(deps: UnifiedServerDeps) {
   return {
     server,
     broadcast,
-    launch: (l: LaunchRow) => broadcast({ type: 'launch', launch: launchView(l, undefined) }),
-    scanned: (address: string, r: ScanReport) => broadcast({ type: 'scan', address: address.toLowerCase(), report: r, score: r.score, band: r.band, forcedHigh: r.forcedHigh ?? null, forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []) }),
+    launch: (l: LaunchRow) =>
+      broadcast({
+        type: 'launch',
+        launch: launchView(l, undefined, deps.getCreatorRadarOperator?.(l.creator, l.token)),
+      }),
+    scanned: (address: string, r: ScanReport) => {
+      const op = r.token?.creator ? deps.getCreatorRadarOperator?.(r.token.creator, address) : null;
+      broadcast({
+        type: 'scan',
+        address: address.toLowerCase(),
+        report: r,
+        score: r.score,
+        band: r.band,
+        forcedHigh: r.forcedHigh ?? null,
+        forcedHighs: r.forcedHighs ?? (r.forcedHigh ? [r.forcedHigh] : []),
+        ...(op ? { operatorId: op.operatorId, operatorLevel: op.level } : {}),
+      });
+    },
     event: (
       address: string,
       ev: TokenEvent,

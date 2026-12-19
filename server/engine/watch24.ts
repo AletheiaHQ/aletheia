@@ -246,6 +246,7 @@ export interface Watch24Opts {
   txFrom?: (txHash: string) => Promise<string | null>;
   hypePriceUsd?: () => Promise<number | null>;
   onEvent?: (ev: TokenEvent, meta?: { symbol: string; creator: string | null }) => void;
+  onNewLaunch?: (info: { token: string; creator: string | null; block: number; timestamp: number }) => void;
   onCreatorFirstHourDump?: (info: { token: string; pct: number; txHashes: string[] }) => void;
   onTick?: (info: { from: number; to: number; head: number; watching: number; events: number; ms: number }) => void;
   onError?: (err: unknown) => void;
@@ -1016,6 +1017,18 @@ export function createWatch24(opts: Watch24Opts) {
         return;
       }
       throw err;
+    }
+    if (mem.creator) {
+      try {
+        opts.onNewLaunch?.({
+          token: mem.token,
+          creator: mem.creator,
+          block: mem.createdBlock,
+          timestamp: mem.createdAt,
+        });
+      } catch {
+        // Non-fatal: launch-read callback must never interrupt watch24 registration
+      }
     }
   }
 

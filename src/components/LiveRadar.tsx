@@ -65,6 +65,8 @@ function wsToRadarItem(l: WsLaunch): RadarLaunchItem {
     creatorHoldingPct: l.creatorHoldingPct ?? null,
     top10Pct: l.top10Pct ?? null,
     firstBlockBuyPct: l.firstBlockBuyPct ?? null,
+    operatorId: l.operatorId ?? null,
+    operatorLevel: l.operatorLevel ?? null,
   };
 }
 
@@ -258,6 +260,8 @@ export function LiveRadar() {
           ...prevItem,
           symbol: ev.report.token.symbol || prevItem.symbol,
           ...m,
+          ...(ev.operatorId !== undefined ? { operatorId: ev.operatorId } : {}),
+          ...(ev.operatorLevel !== undefined ? { operatorLevel: ev.operatorLevel } : {}),
         };
         knownByTokenRef.current.set(tok, updatedItem);
         const matches = matchesRadarFilter(updatedItem, filtersRef.current, nowSec);
@@ -599,15 +603,26 @@ export function LiveRadar() {
                   (hasCreatorCol && row.creatorHoldingPct !== null) ||
                   (hasTop10Col && row.top10Pct !== null) ||
                   (hasLaunchBuyCol && row.firstBlockBuyPct !== null);
+                const hasOperatorChip = Boolean(
+                  row.operatorId && (row.operatorLevel === 'high' || row.operatorLevel === 'caution'),
+                );
+                const operatorSlug = row.operatorId ? row.operatorId.replace(/^Operator\s+#/i, '').trim() : '';
+                const operatorHref =
+                  hasOperatorChip && operatorSlug
+                    ? `/operator/${encodeURIComponent(operatorSlug)}${row.creator ? `?wallet=${encodeURIComponent(row.creator)}` : ''}`
+                    : '';
+                const showSub = hasMetrics || hasOperatorChip;
                 return (
-                  <Link
+                  <div
                     key={row.token}
-                    to={`/scan/${row.token}`}
                     className={'rrow rad-row in' + (freshTokens[row.token] ? ' fresh' : '')}
                     data-t={row.token}
-                    title="Open the full report"
                   >
-                    <div className="rad-row-main">
+                    <Link
+                      to={`/scan/${row.token}`}
+                      className="rad-row-main rad-row-link"
+                      title="Open the full report"
+                    >
                       <b className="rad-sym">
                         ${safeSym}
                         <small>{padName}</small>
@@ -630,12 +645,34 @@ export function LiveRadar() {
                         )}
                         {primaryFh && <small className="rfh">{radarForcedLabel(primaryFh)}</small>}
                       </span>
-                    </div>
-                    {hasMetrics && (
+                    </Link>
+                    {showSub && (
                       <div className="rad-row-sub">
-                        {hasCreatorCol && row.creatorHoldingPct !== null && (
-                          <span>Creator {fmtPct(row.creatorHoldingPct)}%</span>
-                        )}
+                        {hasCreatorCol && row.creatorHoldingPct !== null ? (
+                          <span className="rad-creator-cell">
+                            <span>Creator {fmtPct(row.creatorHoldingPct)}%</span>
+                            {hasOperatorChip && operatorHref && (
+                              <Link
+                                to={operatorHref}
+                                className={`bchip ${row.operatorLevel} rad-op-chip`}
+                                title={`Open ${row.operatorId} card`}
+                              >
+                                {row.operatorId}
+                              </Link>
+                            )}
+                          </span>
+                        ) : hasOperatorChip && operatorHref ? (
+                          <span className="rad-creator-cell">
+                            <span>Creator {row.creator ? short(row.creator) : '—'}</span>
+                            <Link
+                              to={operatorHref}
+                              className={`bchip ${row.operatorLevel} rad-op-chip`}
+                              title={`Open ${row.operatorId} card`}
+                            >
+                              {row.operatorId}
+                            </Link>
+                          </span>
+                        ) : null}
                         {hasTop10Col && row.top10Pct !== null && (
                           <span>Top 10 {fmtPct(row.top10Pct)}%</span>
                         )}
@@ -644,7 +681,7 @@ export function LiveRadar() {
                         )}
                       </div>
                     )}
-                  </Link>
+                  </div>
                 );
               })
             )}

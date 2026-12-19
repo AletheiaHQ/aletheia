@@ -23,10 +23,12 @@ import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
 import { createRadarBackfill, createUnscoredNonFarmSweeper } from './engine/radarBackfill';
 import {
+  BACKFILL_RESCORE_MAX_PER_HOUR,
   createOperatorEngine,
   createOperatorRescoreScheduler,
   DEFAULT_MAX_DEFERRED_RESCORES,
   isWatch24StatusBehind,
+  LAUNCH_RESCORE_MAX_PER_HOUR,
   type OperatorEngine,
   type OperatorRescoreScheduler,
 } from './engine/operators';
@@ -127,6 +129,7 @@ async function main() {
   let unscoredSweeper: ReturnType<typeof createUnscoredNonFarmSweeper> | null = null;
   let operatorEngine: OperatorEngine | null = null;
   let operatorRescore: OperatorRescoreScheduler | null = null;
+  let launchOperatorRescore: OperatorRescoreScheduler | null = null;
   const isWatch24Behind = (): boolean => isWatch24StatusBehind(watch24?.status());
 
   const resolveLive: ResolveLiveFn = async (address) => {
@@ -152,9 +155,13 @@ async function main() {
     }
   };
 
-  const resolveOperator: ResolveOperatorFn = async (creator, hintBlock) => {
+  const resolveOperator = (lane: 'user' | 'auto'): ResolveOperatorFn => async (creator, hintBlock) => {
     if (!operatorEngine) return null;
-    return operatorEngine.getCreatorOperator(creator, { hintBlock: hintBlock ?? null, enqueueIfMissing: true }).catch(() => null);
+    // D3: Only visitor scans enqueue on the unpaced visitor lane; auto scans read stored records
+    // without stealing creators out of the 30/min watch24-gated launch-reads lane.
+    return operatorEngine
+      .getCreatorOperator(creator, { hintBlock: hintBlock ?? null, enqueueIfMissing: lane === 'user' })
+      .catch(() => null);
   };
 
   const recordFirstCompleteScore = (r: ScanReport) => {
@@ -174,6 +181,9 @@ async function main() {
     cache.put(k, r);
     recordFirstCompleteScore(r);
     srv.scanned(k, r);
+    if (!isOwnToken(r.token.address, config)) {
+      operatorEngine?.checkScannedReport(k, r);
+    }
     if (lane === 'auto' && !isOwnToken(r.token.address, config)) {
       void store.logScan({
         address: k,
@@ -223,7 +233,11 @@ async function main() {
     retry: async (partialReport) =>
       trimReport(
         await runWithRpcPriority('auto', () =>
-          retryIncompleteChecks(partialReport, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive, resolveOperator }),
+          retryIncompleteChecks(partialReport, {
+            timeoutMs: SERVER_SCAN_TIMEOUT_MS,
+            resolveLive,
+            resolveOperator: resolveOperator('auto'),
+          }),
         ),
       ),
     onComplete: (k, fixed, lane) => {
@@ -249,7 +263,9 @@ async function main() {
   const queue = createScanQueue(async (a, lane, prioBox) => {
     const t0 = Date.now();
     const r = trimReport(
-      await runWithRpcPriority(prioBox, () => scanToken(a, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive, resolveOperator })),
+      await runWithRpcPriority(prioBox, () =>
+        scanToken(a, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive, resolveOperator: resolveOperator(lane) }),
+      ),
     );
     const complete = isReportComplete(r);
     if (complete && r.token) {
@@ -340,6 +356,7 @@ async function main() {
             excludedFunderReason: null,
           }),
     getOperatorById: (idOrAlias) => (operatorEngine ? operatorEngine.getOperatorById(idOrAlias) : Promise.resolve(null)),
+    getCreatorRadarOperator: (creator, token) => operatorEngine?.getCreatorRadarOperator(creator, token) ?? null,
     operatorStats: () => operatorEngine?.healthStats() ?? null,
     queueInfo: () => queue.waiting,
     tierOf,
@@ -416,6 +433,19 @@ async function main() {
       log('watch24_event', { token: ev.token, type: ev.type, block: ev.block, tx: ev.txHash });
       void feedAutoScan.onEvent(ev);
     },
+    onNewLaunch: (info) => {
+      if (!info.creator || isOwnToken(info.token, config)) return;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (info.timestamp > 0 && info.timestamp < nowSec - 3600) return;
+      const n24 = farmTracker.count24h(info.creator, nowSec);
+      void operatorEngine?.enqueueLaunchCreator({
+        creator: info.creator,
+        token: info.token,
+        block: info.block,
+        timestamp: info.timestamp,
+        launchFarm: n24 >= FARM_THRESHOLD_24H,
+      });
+    },
     onCreatorFirstHourDump: (info) => {
       if (isOwnToken(info.token, config)) return;
       log('watch24_creator_1h_rescore', { token: info.token, pct: Math.round(info.pct * 10) / 10, txs: info.txHashes.length });
@@ -423,8 +453,13 @@ async function main() {
     },
     onTick: (info) => {
       if (info.events > 0) log('watch24_tick', info);
-      if (operatorRescore && !isWatch24Behind() && operatorRescore.stats().deferred > 0) {
-        void operatorRescore.drain();
+      if (!isWatch24Behind()) {
+        if (launchOperatorRescore && launchOperatorRescore.stats().deferred > 0) {
+          void launchOperatorRescore.drain();
+        }
+        if (operatorRescore && operatorRescore.stats().deferred > 0) {
+          void operatorRescore.drain();
+        }
       }
     },
     onError: (e) => log('watch24_error', { error: String((e as Error)?.message ?? e).slice(0, 180) }),
@@ -555,25 +590,41 @@ async function main() {
   });
   unscoredSweeper.start();
 
-  // Stage 3 D2 / D2.1: Bounded auto-lane rescore scheduler with deferred FIFO, re-checks on drain, and watch24-behind pause
+  // Stage 3 D2 / D2.1 / D3: Separate auto-lane rescore schedulers — 30/hour for backfill and 60/hour for new launches,
+  // both with bounded deferred FIFO, re-checks on drain, and watch24-behind pause.
+  const canStillRescore = (token: string, entry: { meta: { creator: string; operatorId: string; minCreatorLevel: 'caution' | 'high' | null; applyFloor: boolean } }) =>
+    operatorEngine
+      ? operatorEngine.canRescoreDeferredToken(token, entry.meta)
+      : { ok: false, reason: 'engine_unavailable' };
+
   operatorRescore = createOperatorRescoreScheduler({
+    lane: 'backfill',
     requestAuto: (a) => (isOwnToken(a, config) ? null : queue.request(a, 'auto', { paced: true })),
-    maxPerHour: 30,
+    maxPerHour: BACKFILL_RESCORE_MAX_PER_HOUR,
     maxDeferred: DEFAULT_MAX_DEFERRED_RESCORES,
     isWatch24Behind,
-    canStillRescore: (token, entry) =>
-      operatorEngine
-        ? operatorEngine.canRescoreDeferredToken(token, entry.meta)
-        : { ok: false, reason: 'engine_unavailable' },
+    canStillRescore,
     log,
   });
 
-  // Stage 3 D1 / D1.2 / D2 / D2.1: Lowest-priority non-blocking operator engine (yields to visitor scans & watch24 lag, 25-hop fair deep traces)
+  launchOperatorRescore = createOperatorRescoreScheduler({
+    lane: 'launch',
+    requestAuto: (a) => (isOwnToken(a, config) ? null : queue.request(a, 'auto', { paced: true })),
+    maxPerHour: LAUNCH_RESCORE_MAX_PER_HOUR,
+    maxDeferred: DEFAULT_MAX_DEFERRED_RESCORES,
+    isWatch24Behind,
+    canStillRescore,
+    log,
+  });
+
+  // Stage 3 D1 / D1.2 / D2 / D2.1 / D3: Non-blocking operator engine with dedicated 30/min launch-reads lane
+  // (below watch24 & user scans, above deep traces & enrichment) and separate 60/hr new-launch rescore budget.
   operatorEngine = createOperatorEngine({
     store,
     shouldYield: () => queue.isUserActive(),
     isWatch24Behind,
     onRescoreToken: (token, rank, meta) => operatorRescore?.enqueue(token, rank, meta) ?? false,
+    onNewLaunchRescoreToken: (token, rank, meta) => launchOperatorRescore?.enqueue(token, rank, meta) ?? false,
     getLatestReport: async (token) => {
       const cached = cache.last(token);
       if (cached && isReportComplete(cached) && (cached.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION) {
@@ -585,8 +636,13 @@ async function main() {
       return null;
     },
     getOperatorRescoreStats: () => {
-      const st = operatorRescore?.stats();
-      return { queued: st?.queued ?? 0, deferred: st?.deferred ?? 0, dropped: st?.dropped ?? 0 };
+      const stBack = operatorRescore?.stats();
+      const stLaunch = launchOperatorRescore?.stats();
+      return {
+        queued: (stBack?.queued ?? 0) + (stLaunch?.queued ?? 0),
+        deferred: (stBack?.deferred ?? 0) + (stLaunch?.deferred ?? 0),
+        dropped: (stBack?.dropped ?? 0) + (stLaunch?.dropped ?? 0),
+      };
     },
     log,
   });
@@ -673,8 +729,24 @@ async function main() {
           }
         }
       }
+      const w24First = watch24?.status()?.firstBlock ?? null;
+      const launchCutoffSec = meta.ts - 3600;
       for (const l of rows) {
         if (!isOwnToken(l.token, config)) {
+          const n24 = l.creator ? (countsByCreator.get(l.creator.toLowerCase()) ?? 1) : 1;
+          if (
+            l.creator &&
+            l.timestamp >= launchCutoffSec &&
+            (w24First === null ? l.timestamp >= startupAtSec - 60 : l.block >= w24First)
+          ) {
+            void operatorEngine?.enqueueLaunchCreator({
+              creator: l.creator,
+              token: l.token,
+              block: l.block,
+              timestamp: l.timestamp,
+              launchFarm: n24 >= FARM_THRESHOLD_24H,
+            });
+          }
           void watch24?.registerLaunch({
             token: l.token,
             symbol: symMap.get(l.token.toLowerCase()) ?? short(l.token),
@@ -741,6 +813,7 @@ async function main() {
     unscoredSweeper?.stop();
     operatorEngine?.stop();
     operatorRescore?.stop();
+    launchOperatorRescore?.stop();
     forcedRescore.stop();
     partialRetry.stop();
     clearInterval(rpcLogTimer);
