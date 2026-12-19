@@ -22,7 +22,14 @@ import { createReportCache, createScanQueue, createPartialRetryScheduler, create
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
 import { createRadarBackfill, createUnscoredNonFarmSweeper } from './engine/radarBackfill';
-import { createOperatorEngine, createOperatorRescoreScheduler, type OperatorEngine } from './engine/operators';
+import {
+  createOperatorEngine,
+  createOperatorRescoreScheduler,
+  DEFAULT_MAX_DEFERRED_RESCORES,
+  isWatch24StatusBehind,
+  type OperatorEngine,
+  type OperatorRescoreScheduler,
+} from './engine/operators';
 import {
   createWatch24,
   createForcedRescoreScheduler,
@@ -119,6 +126,8 @@ async function main() {
   let radarBackfill: ReturnType<typeof createRadarBackfill> | null = null;
   let unscoredSweeper: ReturnType<typeof createUnscoredNonFarmSweeper> | null = null;
   let operatorEngine: OperatorEngine | null = null;
+  let operatorRescore: OperatorRescoreScheduler | null = null;
+  const isWatch24Behind = (): boolean => isWatch24StatusBehind(watch24?.status());
 
   const resolveLive: ResolveLiveFn = async (address) => {
     const k = address.toLowerCase();
@@ -414,6 +423,9 @@ async function main() {
     },
     onTick: (info) => {
       if (info.events > 0) log('watch24_tick', info);
+      if (operatorRescore && !isWatch24Behind() && operatorRescore.stats().deferred > 0) {
+        void operatorRescore.drain();
+      }
     },
     onError: (e) => log('watch24_error', { error: String((e as Error)?.message ?? e).slice(0, 180) }),
     onTokenDataError: (info) => log('watch24_token_data_error', info),
@@ -543,18 +555,25 @@ async function main() {
   });
   unscoredSweeper.start();
 
-  // Stage 3 D2: Bounded auto-lane rescore scheduler when operator links arrive or grow to raise a recent token
-  const operatorRescore = createOperatorRescoreScheduler({
+  // Stage 3 D2 / D2.1: Bounded auto-lane rescore scheduler with deferred FIFO, re-checks on drain, and watch24-behind pause
+  operatorRescore = createOperatorRescoreScheduler({
     requestAuto: (a) => (isOwnToken(a, config) ? null : queue.request(a, 'auto', { paced: true })),
     maxPerHour: 30,
+    maxDeferred: DEFAULT_MAX_DEFERRED_RESCORES,
+    isWatch24Behind,
+    canStillRescore: (token, entry) =>
+      operatorEngine
+        ? operatorEngine.canRescoreDeferredToken(token, entry.meta)
+        : { ok: false, reason: 'engine_unavailable' },
     log,
   });
 
-  // Stage 3 D1 / D1.2 / D2: Lowest-priority non-blocking operator engine (yields completely to visitor scans, resumes deep traces on boot)
+  // Stage 3 D1 / D1.2 / D2 / D2.1: Lowest-priority non-blocking operator engine (yields to visitor scans & watch24 lag, 25-hop fair deep traces)
   operatorEngine = createOperatorEngine({
     store,
     shouldYield: () => queue.isUserActive(),
-    onRescoreToken: (token, rank, meta) => operatorRescore.enqueue(token, rank, meta),
+    isWatch24Behind,
+    onRescoreToken: (token, rank, meta) => operatorRescore?.enqueue(token, rank, meta) ?? false,
     getLatestReport: async (token) => {
       const cached = cache.last(token);
       if (cached && isReportComplete(cached) && (cached.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION) {
@@ -565,7 +584,10 @@ async function main() {
       }
       return null;
     },
-    getOperatorRescoreCount: () => operatorRescore.stats().queued,
+    getOperatorRescoreStats: () => {
+      const st = operatorRescore?.stats();
+      return { queued: st?.queued ?? 0, deferred: st?.deferred ?? 0, dropped: st?.dropped ?? 0 };
+    },
     log,
   });
   operatorEngine.start();
@@ -718,7 +740,7 @@ async function main() {
     radarBackfill?.stop();
     unscoredSweeper?.stop();
     operatorEngine?.stop();
-    operatorRescore.stop();
+    operatorRescore?.stop();
     forcedRescore.stop();
     partialRetry.stop();
     clearInterval(rpcLogTimer);

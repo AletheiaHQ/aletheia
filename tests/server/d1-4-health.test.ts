@@ -227,6 +227,8 @@ describe('D1.4: /health operator engine stats and 5-minute RPC rolling window', 
       'deepTraceCallsLastMin',
       'oldestQueuedAgeSec',
       'operatorRescores',
+      'operatorRescoresDeferred',
+      'operatorRescoresDropped',
       'queuedDeepTraces',
       'runningDeepTraces',
       'stopReasons',
@@ -259,6 +261,8 @@ describe('D1.4: /health operator engine stats and 5-minute RPC rolling window', 
       },
       oldestQueuedAgeSec: null,
       operatorRescores: 0,
+      operatorRescoresDeferred: 0,
+      operatorRescoresDropped: 0,
     });
     expect(done.body.operators.deepTraceCallsLastMin).toBeGreaterThanOrEqual(4);
     engine.stop();
@@ -292,6 +296,8 @@ describe('D1.4: /health operator engine stats and 5-minute RPC rolling window', 
       stopReasons: {},
       oldestQueuedAgeSec: null,
       operatorRescores: 0,
+      operatorRescoresDeferred: 0,
+      operatorRescoresDropped: 0,
     });
 
     // Once stopped, returns null again
