@@ -1565,6 +1565,37 @@ export function createPgStoreFromPool(pool: PoolLike): AppStore {
         client.release();
       }
     },
+    async listCreatorTokensFirstScannedSince(creators, sinceSec) {
+      if (!creators.length) return [];
+      const low = [...new Set(creators.map((c) => c.toLowerCase()))];
+      const r = await pool.query<{ creator: string; token: string }>(
+        `WITH creator_tokens AS (
+           SELECT DISTINCT creator, token FROM (
+             SELECT creator, token FROM radar_launches WHERE creator = ANY($1)
+             UNION
+             SELECT creator, token FROM operator_creator_launches WHERE creator = ANY($1)
+             UNION
+             SELECT creator, token FROM watched_tokens WHERE creator = ANY($1)
+           ) u
+         ),
+         first_scan_times AS (
+           SELECT ct.creator, ct.token,
+                  COALESCE(
+                    fs.scored_at,
+                    (SELECT MIN(s.created_at) / 1000 FROM scans s WHERE s.address = ct.token),
+                    (SELECT rs.updated_at / 1000 FROM report_snapshots rs WHERE rs.address = ct.token)
+                  ) AS first_at
+           FROM creator_tokens ct
+           LEFT JOIN first_scores fs ON fs.token = ct.token
+         )
+         SELECT creator, token FROM first_scan_times
+         WHERE first_at IS NOT NULL AND first_at >= $2
+         ORDER BY first_at DESC
+         LIMIT 100`,
+        [low, Math.floor(sinceSec)],
+      );
+      return r.rows.map((x) => ({ creator: x.creator.toLowerCase(), token: x.token.toLowerCase() }));
+    },
 
     async prune(nowMs) {
       const nowSec = Math.floor(nowMs / 1000);

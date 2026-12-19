@@ -589,8 +589,8 @@ describe('C3.4: FirstBuyers UI panel', () => {
 });
 
 describe('C3.5: Sniper & bundle share in Holders evidence without changing score/weights/version', () => {
-  it('adds sniper & bundle share facts to Holders evidence while keeping scoreVersion=3, weights, and Holders level unchanged', () => {
-    expect(CURRENT_SCORE_VERSION).toBe(3);
+  it('adds sniper & bundle share facts to Holders evidence while keeping weights and Holders level unchanged', () => {
+    expect(CURRENT_SCORE_VERSION).toBe(4);
     expect(SCORE.weights.holders).toBe(0.2);
     expect(SCORE.points).toEqual({ low: 10, caution: 50, high: 90 });
 

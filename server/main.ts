@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rpcConfig, rpcStats, rpcLatencyMs, rpcCallCount, rpc429Count, ethCall } from '../src/chain/rpc';
 import { symbolsOf } from '../src/chain/multicall';
-import { scanToken, SERVER_SCAN_TIMEOUT_MS, retryIncompleteChecks, refreshExitOnReport, decodeString, type ResolveLiveFn } from '../src/scan/scanToken';
+import { scanToken, SERVER_SCAN_TIMEOUT_MS, retryIncompleteChecks, refreshExitOnReport, decodeString, type ResolveLiveFn, type ResolveOperatorFn } from '../src/scan/scanToken';
 import { readFirstBuyers, refreshFirstBuyerStatuses } from '../src/scan/firstBuyers';
 import { evaluateLiveFromState, evaluateLiveCheck } from '../src/scan/checks/live';
 import { invalidateFeedCache, launchView } from './routes/engine';
@@ -22,7 +22,7 @@ import { createReportCache, createScanQueue, createPartialRetryScheduler, create
 import { runWithRpcPriority } from './engine/rpcPriority';
 import { startWatcher, warmLaunchCache } from './engine/watcher';
 import { createRadarBackfill, createUnscoredNonFarmSweeper } from './engine/radarBackfill';
-import { createOperatorEngine, type OperatorEngine } from './engine/operators';
+import { createOperatorEngine, createOperatorRescoreScheduler, type OperatorEngine } from './engine/operators';
 import {
   createWatch24,
   createForcedRescoreScheduler,
@@ -143,6 +143,11 @@ async function main() {
     }
   };
 
+  const resolveOperator: ResolveOperatorFn = async (creator, hintBlock) => {
+    if (!operatorEngine) return null;
+    return operatorEngine.getCreatorOperator(creator, { hintBlock: hintBlock ?? null, enqueueIfMissing: true }).catch(() => null);
+  };
+
   const recordFirstCompleteScore = (r: ScanReport) => {
     if (!r.token || !isReportComplete(r) || isOwnToken(r.token.address, config)) return;
     const rec = firstScoreFromReport(r);
@@ -209,7 +214,7 @@ async function main() {
     retry: async (partialReport) =>
       trimReport(
         await runWithRpcPriority('auto', () =>
-          retryIncompleteChecks(partialReport, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive }),
+          retryIncompleteChecks(partialReport, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive, resolveOperator }),
         ),
       ),
     onComplete: (k, fixed, lane) => {
@@ -235,7 +240,7 @@ async function main() {
   const queue = createScanQueue(async (a, lane, prioBox) => {
     const t0 = Date.now();
     const r = trimReport(
-      await runWithRpcPriority(prioBox, () => scanToken(a, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive })),
+      await runWithRpcPriority(prioBox, () => scanToken(a, { timeoutMs: SERVER_SCAN_TIMEOUT_MS, resolveLive, resolveOperator })),
     );
     const complete = isReportComplete(r);
     if (complete && r.token) {
@@ -538,10 +543,29 @@ async function main() {
   });
   unscoredSweeper.start();
 
-  // Stage 3 D1 / D1.2: Lowest-priority non-blocking operator engine (yields completely to visitor scans, resumes deep traces on boot)
+  // Stage 3 D2: Bounded auto-lane rescore scheduler when operator links arrive or grow to raise a recent token
+  const operatorRescore = createOperatorRescoreScheduler({
+    requestAuto: (a) => (isOwnToken(a, config) ? null : queue.request(a, 'auto', { paced: true })),
+    maxPerHour: 30,
+    log,
+  });
+
+  // Stage 3 D1 / D1.2 / D2: Lowest-priority non-blocking operator engine (yields completely to visitor scans, resumes deep traces on boot)
   operatorEngine = createOperatorEngine({
     store,
     shouldYield: () => queue.isUserActive(),
+    onRescoreToken: (token, rank, meta) => operatorRescore.enqueue(token, rank, meta),
+    getLatestReport: async (token) => {
+      const cached = cache.last(token);
+      if (cached && isReportComplete(cached) && (cached.scoreVersion ?? CURRENT_SCORE_VERSION) === CURRENT_SCORE_VERSION) {
+        return cached;
+      }
+      if (store.getReportSnapshot) {
+        return await store.getReportSnapshot(token, CURRENT_SCORE_VERSION).catch(() => null);
+      }
+      return null;
+    },
+    getOperatorRescoreCount: () => operatorRescore.stats().queued,
     log,
   });
   operatorEngine.start();
@@ -694,6 +718,7 @@ async function main() {
     radarBackfill?.stop();
     unscoredSweeper?.stop();
     operatorEngine?.stop();
+    operatorRescore.stop();
     forcedRescore.stop();
     partialRetry.stop();
     clearInterval(rpcLogTimer);

@@ -3,7 +3,7 @@ export type Level = 'low' | 'caution' | 'high' | 'unknown';
 export type Band = 'low' | 'caution' | 'high';
 export type CheckId = 'creator' | 'holders' | 'exit' | 'liquidity' | 'contract' | 'socials' | 'live';
 export const CHECK_IDS: CheckId[] = ['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials', 'live'];
-export interface CheckResult { id: CheckId; level: Level; value: string; evidence: string[]; incomplete?: boolean; watchUntil?: number }
+export interface CheckResult { id: CheckId; level: Level; value: string; evidence: string[]; incomplete?: boolean; watchUntil?: number; operatorFloor?: boolean }
 export interface ForcedHigh {
   code: 'first_block_snipe' | 'cannot_sell' | 'transfers_blocked' | 'creator_first_hour_dump';
   reason: string;

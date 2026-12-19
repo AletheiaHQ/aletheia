@@ -708,6 +708,46 @@ export function createMemoryStore(): AppStore {
         });
       }
     },
+    async listCreatorTokensFirstScannedSince(creators, sinceSec) {
+      if (!creators.length) return [];
+      const creatorSet = new Set(creators.map((c) => c.toLowerCase()));
+      const tokenToCreator = new Map<string, string>();
+      for (const r of radarLaunches.values()) {
+        const cr = r.creator.toLowerCase();
+        if (creatorSet.has(cr)) tokenToCreator.set(r.token.toLowerCase(), cr);
+      }
+      for (const l of operatorCreatorLaunches.values()) {
+        const cr = l.creator.toLowerCase();
+        if (creatorSet.has(cr)) tokenToCreator.set(l.token.toLowerCase(), cr);
+      }
+      for (const w of watchedTokens.values()) {
+        const cr = w.creator?.toLowerCase();
+        if (cr && creatorSet.has(cr)) tokenToCreator.set(w.token.toLowerCase(), cr);
+      }
+      for (const [tok, snap] of reportSnapshots) {
+        const cr = snap.report.token?.creator?.toLowerCase();
+        if (cr && creatorSet.has(cr)) tokenToCreator.set(tok.toLowerCase(), cr);
+      }
+      const firstScanMsByToken = new Map<string, number>();
+      for (const s of scans) {
+        const k = s.address.toLowerCase();
+        const prev = firstScanMsByToken.get(k);
+        if (prev === undefined || s.at < prev) firstScanMsByToken.set(k, s.at);
+      }
+      const out: Array<{ creator: string; token: string; firstAt: number }> = [];
+      for (const [tok, cr] of tokenToCreator) {
+        let firstAt: number | null = null;
+        const fsRec = firstScores.get(tok);
+        if (fsRec) firstAt = fsRec.scoredAt;
+        else if (firstScanMsByToken.has(tok)) firstAt = Math.floor(firstScanMsByToken.get(tok)! / 1000);
+        else if (reportSnapshots.has(tok)) firstAt = Math.floor(reportSnapshots.get(tok)!.updatedAt / 1000);
+        if (firstAt !== null && firstAt >= sinceSec) {
+          out.push({ creator: cr, token: tok, firstAt });
+        }
+      }
+      out.sort((a, b) => b.firstAt - a.firstAt || a.token.localeCompare(b.token));
+      return out.slice(0, 100).map(({ creator, token }) => ({ creator, token }));
+    },
 
     async prune(nowMs) {
       const nowSec = Math.floor(nowMs / 1000);

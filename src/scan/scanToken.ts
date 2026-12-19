@@ -1,5 +1,5 @@
 // Runs the checks for one address and builds the report.
-import { CHECK_IDS, type CheckId, type CheckResult, type ExitSimulation, type ForcedHigh, type HookXRay, type ScanReport, type TokenInfo } from '../lib/types';
+import { CHECK_IDS, type CheckId, type CheckResult, type CreatorOperatorResponse, type ExitSimulation, type ForcedHigh, type HookXRay, type ScanReport, type TokenInfo } from '../lib/types';
 import { getCode, ethCall, blockNumber, blockTimestamp, RpcError } from '../chain/rpc';
 import { dexPairs, type DexPair } from '../chain/dex';
 import { readOnChainMarketResult, type OnChainMarket, type OnChainMarketResult } from '../chain/poolState';
@@ -13,8 +13,10 @@ import { runLiquidity } from './checks/liquidity';
 import { runContract, applyHookXRay, type ContractRunResult } from './checks/contract';
 import { runSocials } from './checks/socials';
 import { evaluateLiveCheck } from './checks/live';
+import { applyOperatorToCreatorCheck, OPERATOR_PENDING_EVIDENCE } from './operatorScore';
 
 export type ResolveLiveFn = (address: string) => Promise<{ check: CheckResult; forcedHigh?: ForcedHigh | null }>;
+export type ResolveOperatorFn = (creator: string, hintBlock?: number | null) => Promise<CreatorOperatorResponse | null>;
 import { score, whyScore, reportContentHash, orderForcedHighs, forcedHighList } from './score';
 import { normalise, isWalletCode } from '../lib/address';
 
@@ -158,7 +160,13 @@ const empty = (t0: number, error?: 'unavailable'): ScanReport => ({
 
 export async function scanToken(
   address: string,
-  opts: { signal?: AbortSignal; onCheck?: (c: CheckResult) => void; timeoutMs?: number; resolveLive?: ResolveLiveFn } = {},
+  opts: {
+    signal?: AbortSignal;
+    onCheck?: (c: CheckResult) => void;
+    timeoutMs?: number;
+    resolveLive?: ResolveLiveFn;
+    resolveOperator?: ResolveOperatorFn;
+  } = {},
 ): Promise<ScanReport> {
   const t0 = Date.now();
   const budgetMs = opts.timeoutMs ?? SCAN_TIMEOUT_MS;
@@ -286,6 +294,12 @@ export async function scanToken(
     : Promise.resolve(notReadLive());
   liveOutcomeP.catch(() => {});
 
+  const operatorRespP: Promise<CreatorOperatorResponse | null> =
+    opts.resolveOperator && token.creator
+      ? opts.resolveOperator(token.creator, token.createdBlock).catch(() => null)
+      : Promise.resolve(null);
+  operatorRespP.catch(() => {});
+
   const runners: Record<CheckId, Promise<CheckResult>> = {
     creator: creatorP,
     holders: holdersP,
@@ -300,7 +314,7 @@ export async function scanToken(
   // The scan budget (15 s browser, 25 s server) covers the whole scan, including the token and launch lookups above.
   const remaining = Math.max(1000, budgetMs - (Date.now() - t0));
   const deadline = new Promise<'timeout'>((res) => { timer = setTimeout(() => res('timeout'), remaining); });
-  const [results, fbRes, liveRes] = await Promise.all([
+  const [results, fbRes, liveRes, opRes] = await Promise.all([
     Promise.all(CHECK_IDS.map(async (id) => {
       const r = await Promise.race([
         runners[id].catch((): CheckResult =>
@@ -321,6 +335,7 @@ export async function scanToken(
     })),
     Promise.race([firstBlockP, deadline]),
     Promise.race([liveOutcomeP, deadline]),
+    Promise.race([operatorRespP, deadline]),
   ]);
   clearTimeout(timer);
 
@@ -367,6 +382,19 @@ export async function scanToken(
 
   const forcedHighs = orderForcedHighs(rawForced);
   const forcedHigh = forcedHighs[0] ?? null;
+
+  // Stage 3 D2: Fold stored operator network record into Creator check (store-only, zero scan-path RPC).
+  const operatorResp = opRes === 'timeout' ? null : opRes;
+  if (operatorResp && token.creator) {
+    const creatorIdx = results.findIndex((c) => c.id === 'creator');
+    if (creatorIdx >= 0) {
+      results[creatorIdx] = applyOperatorToCreatorCheck(results[creatorIdx], {
+        creator: token.creator,
+        scannedToken: token.address,
+        operatorResp,
+      });
+    }
+  }
 
   const readAtBlock = settled.readAtBlock;
   const scored = score(results, { forcedHighs });
@@ -457,7 +485,7 @@ export async function refreshExitOnReport(report: ScanReport): Promise<ScanRepor
  */
 export async function retryIncompleteChecks(
   partial: ScanReport,
-  opts: { timeoutMs?: number; resolveLive?: ResolveLiveFn } = {},
+  opts: { timeoutMs?: number; resolveLive?: ResolveLiveFn; resolveOperator?: ResolveOperatorFn } = {},
 ): Promise<ScanReport> {
   if (!partial.token) return partial;
   const incompleteIds = new Set<CheckId>(
@@ -660,7 +688,18 @@ export async function retryIncompleteChecks(
   const remaining = Math.max(1000, budgetMs - (Date.now() - t0));
   const deadline = new Promise<'timeout'>((res) => { timer = setTimeout(() => res('timeout'), remaining); });
 
-  const [results, fbRes, keptAgeRes, liveRetryRes] = await Promise.all([
+  const existingCreator = partial.checks.find((c) => c.id === 'creator');
+  const shouldRefreshOperator = Boolean(
+    opts.resolveOperator &&
+      token.creator &&
+      (incompleteIds.has('creator') || existingCreator?.evidence.includes(OPERATOR_PENDING_EVIDENCE)),
+  );
+  const operatorRetryP: Promise<CreatorOperatorResponse | null> = shouldRefreshOperator
+    ? opts.resolveOperator!(token.creator!, token.createdBlock).catch(() => null)
+    : Promise.resolve(null);
+  operatorRetryP.catch(() => {});
+
+  const [results, fbRes, keptAgeRes, liveRetryRes, opRetryRes] = await Promise.all([
     Promise.all(CHECK_IDS.map(async (id): Promise<CheckResult> => {
       const prev = partial.checks.find((c) => c.id === id) ?? { id, level: 'unknown' as const, value: id === 'live' ? 'not read' : '—', evidence: [] };
       const runner = runners[id];
@@ -682,6 +721,7 @@ export async function retryIncompleteChecks(
     firstBlockP ? Promise.race([firstBlockP, deadline]) : Promise.resolve(null),
     keptAgeP ? Promise.race([keptAgeP, deadline]) : Promise.resolve(null),
     Promise.race([liveRetryOutcomeP, deadline]),
+    Promise.race([operatorRetryP, deadline]),
   ]);
   clearTimeout(timer);
 
@@ -748,6 +788,18 @@ export async function retryIncompleteChecks(
       holdersCheck,
       rawForced,
     });
+  }
+
+  const opRetry = opRetryRes === 'timeout' ? null : opRetryRes;
+  if (opRetry && token.creator) {
+    const creatorIdx = results.findIndex((c) => c.id === 'creator');
+    if (creatorIdx >= 0) {
+      results[creatorIdx] = applyOperatorToCreatorCheck(results[creatorIdx], {
+        creator: token.creator,
+        scannedToken: token.address,
+        operatorResp: opRetry,
+      });
+    }
   }
 
   const forcedHighs = orderForcedHighs(rawForced);

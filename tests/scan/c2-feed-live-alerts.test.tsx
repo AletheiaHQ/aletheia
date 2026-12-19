@@ -297,8 +297,8 @@ describe('Stage 2 C2.2: Live behaviour check #7 (5%), exact border values & scor
     expect(isReportComplete({ token: { address: TOK, name: 'X', symbol: 'X', launchpad: 'montra', createdBlock: 1 }, checks })).toBe(true);
   });
 
-  it('C2.2b: CURRENT_SCORE_VERSION is 3, CHECK_IDS has 7 checks with live weight 5%, and scores of different versions are never compared', () => {
-    expect(CURRENT_SCORE_VERSION).toBe(3);
+  it('C2.2b: CURRENT_SCORE_VERSION is 4, CHECK_IDS has 7 checks with live weight 5%, and scores of different versions are never compared', () => {
+    expect(CURRENT_SCORE_VERSION).toBe(4);
     expect(CHECK_IDS).toHaveLength(7);
     expect(CHECK_IDS).toContain('live');
     expect((SCORE.weights as any).live).toBe(0.05);

@@ -217,6 +217,8 @@ export interface AppStore {
   listAllOperatorTraceJobs?(): Promise<OperatorTraceJob[]>;
   getOperatorTraceJob?(rootWallet: string): Promise<OperatorTraceJob | null>;
   upsertOperatorCreatorLaunches?(launches: CreatorLaunchInfo[]): Promise<void>;
+  /** Stage 3 D2: Lists tokens launched by `creators` whose first scan occurred at or after `sinceSec`. */
+  listCreatorTokensFirstScannedSince?(creators: string[], sinceSec: number): Promise<Array<{ creator: string; token: string }>>;
 
   // Maintenance
   prune(nowMs: number): Promise<void>;

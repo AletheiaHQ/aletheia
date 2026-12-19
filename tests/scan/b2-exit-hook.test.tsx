@@ -208,8 +208,8 @@ describe('Stage 1 B2: Hook X-ray, Exit simulator, six checks, Refresh & Ask quot
     expect(blocked.testedCount).toBe(2);
   });
 
-  it('B2.5 Seven checks (C2.2), CURRENT_SCORE_VERSION = 3, multi-reason Forced HIGH ordering & compact Radar', () => {
-    expect(CURRENT_SCORE_VERSION).toBe(3);
+  it('B2.5 Seven checks (C2.2), CURRENT_SCORE_VERSION = 4, multi-reason Forced HIGH ordering & compact Radar', () => {
+    expect(CURRENT_SCORE_VERSION).toBe(4);
     expect(CHECK_IDS).toEqual(['creator', 'holders', 'exit', 'liquidity', 'contract', 'socials', 'live']);
     expect(SCORE.weights).toEqual({ creator: 0.25, holders: 0.20, exit: 0.15, liquidity: 0.15, contract: 0.15, socials: 0.05, live: 0.05 });
 

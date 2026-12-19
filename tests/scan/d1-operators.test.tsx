@@ -290,8 +290,8 @@ describe('Stage 3 Part D1: Operators (local only, evidence-only)', () => {
     expect(merged.totalTokens).toBe(4);
     expect(merged.deadTokens + merged.emptiedTokens).toBe(3); // A1 ($50 dead), A2 ($0 emptied), B2 ($100 dead)
     expect(merged.aliveTokens).toBe(1); // B1 ($1200 alive)
-    // Score version MUST remain 3 (evidence-only)
-    expect(CURRENT_SCORE_VERSION).toBe(3);
+    // Score version bumped to 4 in Stage 3 D2 (operator network scoring)
+    expect(CURRENT_SCORE_VERSION).toBe(4);
   });
 
   it('OperatorEngine + /v1/operator routes return stored facts immediately, resolve merged aliases, and never block /v1/scan', async () => {

@@ -61,8 +61,8 @@ export const LIVE = {
   /** Window for collapsing neighbouring events of the same token in Rug feed & Watchlist toasts (2 minutes). */
   groupWindowSec: 120,
 };
-/** Scoring schema version stored in `scans.score_version` so pre-B2 (null, 1), Stage 1 (2, six checks) and Stage 2 (3, seven checks) scores never mix. */
-export const CURRENT_SCORE_VERSION = 3;
+/** Scoring schema version stored in `scans.score_version` so pre-B2 (null, 1), Stage 1 (2, six checks), Stage 2 (3, seven checks) and Stage 3 D2 (4, operator network scoring) scores never mix. */
+export const CURRENT_SCORE_VERSION = 4;
 
 export const SCORE = {
   weights: { creator: 0.25, holders: 0.20, exit: 0.15, liquidity: 0.15, contract: 0.15, socials: 0.05, live: 0.05 },
@@ -80,6 +80,7 @@ export const SCORE = {
     holdersHigh: 45,
     liquidityHigh: 45,
     twoCriticalHigh: 65,
+    operatorNetwork: 65,
   },
 };
 

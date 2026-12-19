@@ -46,7 +46,7 @@ export function forcedHighList(r: Pick<ScanReport, 'forcedHigh' | 'forcedHighs'>
  */
 export function score(
   checks: CheckResult[],
-  opts: { forcedHigh?: ForcedHigh | null; forcedHighs?: ForcedHigh[] } = {},
+  opts: { forcedHigh?: ForcedHigh | null; forcedHighs?: ForcedHigh[]; operatorNetworkFloor?: boolean } = {},
 ): { score: number | null; band: Band | null } {
   const known = checks.filter((c) => c.level !== 'unknown');
   let base: number | null = null;
@@ -54,6 +54,9 @@ export function score(
     let w = 0, sum = 0;
     let criticalHighs = 0;
     let floor = 0;
+    const hasOpFloor =
+      Boolean(opts.operatorNetworkFloor) ||
+      known.some((c) => c.id === 'creator' && c.operatorFloor === true);
     for (const c of known) {
       const weight = SCORE.weights[c.id];
       w += weight;
@@ -67,6 +70,7 @@ export function score(
       }
     }
     if (criticalHighs >= 2) floor = Math.max(floor, SCORE.floors.twoCriticalHigh);
+    if (hasOpFloor) floor = Math.max(floor, SCORE.floors.operatorNetwork);
     base = Math.max(Math.round(sum / w), floor);
   }
   const hasForced = Boolean(opts.forcedHigh || (opts.forcedHighs && opts.forcedHighs.length > 0));

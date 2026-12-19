@@ -8,6 +8,7 @@ import type {
   FirstFunderRecord,
   OperatorGroup,
   OperatorTraceJob,
+  ScanReport,
 } from '../../src/lib/types';
 import {
   classifyOperatorGroupStructure,
@@ -23,6 +24,13 @@ import {
   type CreatorLaunchInfo,
   type FindFirstFunderOpts,
 } from '../../src/scan/operators';
+import {
+  evaluateOperatorNetworkForCreator,
+  operatorImpactRank,
+  wouldOperatorRaiseReport,
+} from '../../src/scan/operatorScore';
+import { CURRENT_SCORE_VERSION } from '../../src/scan/config';
+import { isReportComplete } from './cache';
 import { blockNumber, blockTimestamp } from '../../src/chain/rpc';
 import { multicall3 } from '../../src/chain/multicall';
 import { readCreatorTokenFates } from '../../src/chain/poolState';
@@ -41,7 +49,166 @@ export interface OperatorHealthStats {
   completedDeepTraces: number;
   stopReasons: Record<string, number>;
   oldestQueuedAgeSec: number | null;
+  operatorRescores: number;
 }
+
+export interface OperatorRescoreMeta {
+  creator: string;
+  operatorId: string;
+  minCreatorLevel: 'caution' | 'high' | null;
+  applyFloor: boolean;
+}
+
+export interface OperatorRescoreSchedulerOpts {
+  requestAuto: (token: string) => Promise<ScanReport> | null;
+  /** Maximum rescores admitted per rolling 60-minute window (default 30). */
+  maxPerHour?: number;
+  retryDelaysMs?: number[];
+  now?: () => number;
+  log?: (event: string, extra?: Record<string, unknown>) => void;
+}
+
+/**
+ * Stage 3 D2: Bounded auto-lane rescore scheduler triggered when an operator record finishes or grows
+ * enough to raise a recently-scanned token's Creator level or apply the operator network score floor.
+ * Reuses the retry-with-backoff pattern of createForcedRescoreScheduler with hourly cap & rank dedup.
+ */
+export function createOperatorRescoreScheduler(opts: OperatorRescoreSchedulerOpts) {
+  const maxPerHour = opts.maxPerHour ?? 30;
+  const delays = opts.retryDelaysMs ?? [10_000, 30_000, 60_000];
+  const now = opts.now ?? Date.now;
+  const pending = new Map<
+    string,
+    { rank: number; attempts: number; timer: ReturnType<typeof setTimeout> | null; active: boolean; meta: OperatorRescoreMeta }
+  >();
+  const doneRankByToken = new Map<string, number>();
+  const queuedTimesMs: number[] = [];
+  let queued = 0;
+  let completed = 0;
+  let capped = 0;
+  let retried = 0;
+  let failed = 0;
+  let stopped = false;
+
+  const pruneHourly = (nowMs: number) => {
+    const cutoff = nowMs - 3_600_000;
+    while (queuedTimesMs.length > 0 && queuedTimesMs[0] < cutoff) {
+      queuedTimesMs.shift();
+    }
+  };
+
+  const scheduleAttempt = (k: string, delayMs: number) => {
+    if (stopped) return;
+    const entry = pending.get(k);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      const cur = pending.get(k);
+      if (!cur || cur.active || stopped) return;
+      cur.timer = null;
+      cur.active = true;
+      void runOne(k);
+    }, delayMs);
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+  };
+
+  const retryOrGiveUp = (k: string, reason: string) => {
+    const entry = pending.get(k);
+    if (!entry) return;
+    entry.active = false;
+    const idx = entry.attempts;
+    entry.attempts++;
+    if (idx < delays.length) {
+      retried++;
+      opts.log?.('operator_rescore_retry', { token: k, attempt: entry.attempts, delayMs: delays[idx], reason });
+      scheduleAttempt(k, delays[idx]);
+    } else {
+      failed++;
+      pending.delete(k);
+      opts.log?.('operator_rescore_failed', { token: k, attempts: entry.attempts, reason });
+    }
+  };
+
+  const runOne = async (k: string) => {
+    const p = opts.requestAuto(k);
+    if (!p) {
+      retryOrGiveUp(k, 'auto_lane_full');
+      return;
+    }
+    try {
+      const rep = await p;
+      const entry = pending.get(k);
+      if (!entry) return;
+      if (rep?.token && isReportComplete(rep)) {
+        if (doneRankByToken.size > 10_000) doneRankByToken.clear();
+        doneRankByToken.set(k, Math.max(doneRankByToken.get(k) ?? 0, entry.rank));
+        completed++;
+        pending.delete(k);
+        opts.log?.('operator_rescore_done', {
+          token: k,
+          operatorId: entry.meta.operatorId,
+          score: rep.score,
+          band: rep.band,
+        });
+      } else {
+        retryOrGiveUp(k, !rep?.token ? 'no_token' : 'partial');
+      }
+    } catch {
+      if (!pending.has(k)) return;
+      retryOrGiveUp(k, 'scan_error');
+    }
+  };
+
+  return {
+    enqueue(token: string, rank: number, meta: OperatorRescoreMeta): boolean {
+      if (stopped || rank <= 0) return false;
+      const k = token.toLowerCase();
+      if ((doneRankByToken.get(k) ?? 0) >= rank) return false;
+      const existing = pending.get(k);
+      if (existing) {
+        if (existing.rank >= rank) return false;
+        existing.rank = rank;
+        existing.meta = meta;
+        return false;
+      }
+      const nowMs = now();
+      pruneHourly(nowMs);
+      if (queuedTimesMs.length >= maxPerHour) {
+        capped++;
+        opts.log?.('operator_rescore_capped', { token: k, maxPerHour, ...meta });
+        return false;
+      }
+      queuedTimesMs.push(nowMs);
+      queued++;
+      pending.set(k, { rank, attempts: 0, timer: null, active: false, meta });
+      opts.log?.('operator_rescore_queued', { token: k, rank, ...meta });
+      scheduleAttempt(k, 0);
+      return true;
+    },
+    has(token: string): boolean {
+      return pending.has(token.toLowerCase());
+    },
+    stop() {
+      stopped = true;
+      for (const e of pending.values()) if (e.timer) clearTimeout(e.timer);
+      pending.clear();
+    },
+    stats() {
+      pruneHourly(now());
+      return {
+        queued,
+        completed,
+        capped,
+        retried,
+        failed,
+        pending: pending.size,
+        lastHour: queuedTimesMs.length,
+      };
+    },
+  };
+}
+
+export type OperatorRescoreScheduler = ReturnType<typeof createOperatorRescoreScheduler>;
 
 export interface OperatorEngineOpts {
   store: AppStore;
@@ -61,6 +228,12 @@ export interface OperatorEngineOpts {
   getLaunchCountFn?: (funder: string) => Promise<number | null>;
   /** Optional custom creator launch enricher for tests (defaults to on-chain Montra/Eleos + PoolManager.extsload). */
   enrichLaunchesFn?: (wallet: string) => Promise<CreatorLaunchInfo[]>;
+  /** Stage 3 D2: Callback to queue an auto-lane rescore when a creator's operator record would now raise a recently-scanned token. */
+  onRescoreToken?: (token: string, rank: number, meta: OperatorRescoreMeta) => boolean;
+  /** Stage 3 D2: Read latest saved report for a token before deciding whether an operator update would raise it. */
+  getLatestReport?: (token: string) => Promise<Pick<ScanReport, 'score' | 'band' | 'checks'> | null>;
+  /** Stage 3 D2: Read total operator rescores queued since start for /health. */
+  getOperatorRescoreCount?: () => number;
   log?: (event: string, extra?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -84,7 +257,9 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
   let nextDeepRpcAt = 0;
   let activeDeepTraceRoot: string | null = null;
   let completedDeepTraces = 0;
+  let localOperatorRescores = 0;
   const stopReasonCounts: Record<string, number> = {};
+  const lastCheckedImpactRank = new Map<string, number>();
   const deepRpcLogMs: number[] = [];
   const pendingQueue: Array<{
     wallet: string;
@@ -146,7 +321,12 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     aliasMap = als;
     walletToGroup = new Map();
     for (const g of gs) {
-      for (const w of g.wallets) walletToGroup.set(w.toLowerCase(), g);
+      for (const w of g.wallets) {
+        const wl = w.toLowerCase();
+        walletToGroup.set(wl, g);
+        const r = operatorImpactRank(evaluateOperatorNetworkForCreator(wl, null, g));
+        if (r > 0) lastCheckedImpactRank.set(wl, r);
+      }
     }
     for (const f of existingFunders) {
       if (f.funder && f.funderLaunchCount !== null && f.funderLaunchCount !== undefined && f.funderLaunchCountAt) {
@@ -439,7 +619,104 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
     if (opts.store.saveOperatorGroups) {
       await opts.store.saveOperatorGroups(evalRes.groups, evalRes.aliases).catch(() => {});
     }
+    await checkAndQueueOperatorRescores(evalRes.groups).catch(() => {});
     return evalRes.groups;
+  }
+
+  /**
+   * Stage 3 D2: Whenever newly discovered links or group growth raise a creator's operator impact rank,
+   * inspect that creator's tokens first scanned in the last 24h and queue an auto-lane rescore ONLY when
+   * Rule 4 or Rule 5 would raise the token's Creator level or apply the operator network score floor.
+   */
+  async function checkAndQueueOperatorRescores(groups: OperatorGroup[]): Promise<void> {
+    if (!opts.onRescoreToken || stopped) return;
+    const upgraded: Array<{ creator: string; group: OperatorGroup; rank: number }> = [];
+    for (const g of groups) {
+      for (const w of g.wallets) {
+        const creator = w.toLowerCase();
+        const impact = evaluateOperatorNetworkForCreator(creator, null, g);
+        const rank = operatorImpactRank(impact);
+        if (rank <= 0) continue;
+        if (rank <= (lastCheckedImpactRank.get(creator) ?? 0)) continue;
+        upgraded.push({ creator, group: g, rank });
+      }
+    }
+    if (!upgraded.length) return;
+
+    const nowSec = Math.floor(now() / 1000);
+    const sinceSec = nowSec - 86_400;
+    const byCreator = new Map(upgraded.map((u) => [u.creator, u]));
+    const candidatePairs = new Map<string, { creator: string; token: string }>();
+
+    if (opts.store.listCreatorTokensFirstScannedSince) {
+      const rows = await opts.store
+        .listCreatorTokensFirstScannedSince([...byCreator.keys()], sinceSec)
+        .catch(() => []);
+      for (const row of rows) {
+        const k = `${row.creator.toLowerCase()}:${row.token.toLowerCase()}`;
+        candidatePairs.set(k, { creator: row.creator.toLowerCase(), token: row.token.toLowerCase() });
+      }
+    }
+
+    // Also inspect any token inside the upgraded creator's group whose first_scores record is within 24h
+    if (opts.store.getFirstScore) {
+      for (const u of upgraded) {
+        for (const t of u.group.tokens) {
+          if (t.creator.toLowerCase() !== u.creator) continue;
+          const tok = t.token.toLowerCase();
+          const k = `${u.creator}:${tok}`;
+          if (candidatePairs.has(k)) continue;
+          const fsRec = await opts.store.getFirstScore(tok).catch(() => null);
+          if (fsRec && fsRec.scoredAt >= sinceSec) {
+            candidatePairs.set(k, { creator: u.creator, token: tok });
+          }
+        }
+      }
+    }
+
+    const readExistingReport = async (token: string): Promise<Pick<ScanReport, 'score' | 'band' | 'checks'> | null> => {
+      if (opts.getLatestReport) {
+        const rep = await opts.getLatestReport(token).catch(() => null);
+        if (rep) return rep;
+      }
+      if (opts.store.getReportSnapshot) {
+        const snap = await opts.store.getReportSnapshot(token, CURRENT_SCORE_VERSION).catch(() => null);
+        if (snap) return snap;
+      }
+      if (opts.store.getFirstScore) {
+        const fsRec = await opts.store.getFirstScore(token).catch(() => null);
+        if (fsRec) {
+          return {
+            score: fsRec.score,
+            band: fsRec.band,
+            checks: fsRec.checks.map((c) => ({ id: c.id, level: c.level, value: c.value, evidence: [] })),
+          };
+        }
+      }
+      return null;
+    };
+
+    for (const { creator, token } of candidatePairs.values()) {
+      const u = byCreator.get(creator);
+      if (!u) continue;
+      const existing = await readExistingReport(token);
+      if (!existing) continue;
+      const tokImpact = evaluateOperatorNetworkForCreator(creator, token, u.group);
+      if (!tokImpact || !wouldOperatorRaiseReport(existing, tokImpact)) continue;
+      const tokRank = operatorImpactRank(tokImpact);
+      if (tokRank <= 0) continue;
+      const queued = opts.onRescoreToken(token, tokRank, {
+        creator,
+        operatorId: u.group.id,
+        minCreatorLevel: tokImpact.minCreatorLevel,
+        applyFloor: tokImpact.applyFloor,
+      });
+      if (queued) localOperatorRescores++;
+    }
+
+    for (const u of upgraded) {
+      lastCheckedImpactRank.set(u.creator, u.rank);
+    }
   }
 
   async function readAndStoreFunder(
@@ -910,6 +1187,7 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
       completedDeepTraces,
       stopReasons: { ...stopReasonCounts },
       oldestQueuedAgeSec,
+      operatorRescores: opts.getOperatorRescoreCount ? opts.getOperatorRescoreCount() : localOperatorRescores,
     };
   }
 
@@ -1051,6 +1329,7 @@ export function createOperatorEngine(opts: OperatorEngineOpts) {
         completedDeepTraces: hs.completedDeepTraces,
         stopReasons: hs.stopReasons,
         oldestQueuedAgeSec: hs.oldestQueuedAgeSec,
+        operatorRescores: hs.operatorRescores,
       };
     },
     stop() {
