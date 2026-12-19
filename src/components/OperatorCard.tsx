@@ -1,5 +1,5 @@
 // Stage 3 Part D1: Neutral Operator card (local only; factual copy: "linked by funding transfers", no accusatory labels).
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { OperatorGroup, OperatorTokenOutcome } from '../lib/types';
 import { short } from '../lib/address';
@@ -22,9 +22,22 @@ export interface OperatorCardProps {
   initialTab?: 'chain' | 'tokens' | 'dead';
 }
 
+const ALIAS_PREVIEW_LIMIT = 5;
+
 export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }: OperatorCardProps) {
   const [tab, setTab] = useState<'chain' | 'tokens' | 'dead'>(initialTab);
   const [showAllTokens, setShowAllTokens] = useState(false);
+  const [showAllAliases, setShowAllAliases] = useState(false);
+
+  useEffect(() => {
+    setShowAllAliases(false);
+  }, [operator.id]);
+
+  const hasExtraAliases = operator.aliases.length > ALIAS_PREVIEW_LIMIT;
+  const visibleAliases =
+    showAllAliases || !hasExtraAliases
+      ? operator.aliases
+      : operator.aliases.slice(0, ALIAS_PREVIEW_LIMIT);
 
   const deadList = operator.tokens.filter((t) => t.outcome === 'dead' || t.outcome === 'emptied');
   const diedTotal = operator.deadTokens + operator.emptiedTokens;
@@ -63,7 +76,22 @@ export function OperatorCard({ operator, highlightWallet, initialTab = 'chain' }
       </div>
 
       {operator.aliases.length > 0 && (
-        <p className="op-alias">Previous IDs kept valid: {operator.aliases.join(', ')}</p>
+        <div className="op-alias-wrap" data-testid="operator-aliases">
+          <p className="op-alias">
+            Previous IDs kept valid: {visibleAliases.join(', ')}
+            {hasExtraAliases && !showAllAliases ? '…' : ''}
+          </p>
+          {hasExtraAliases && (
+            <button
+              type="button"
+              className="op-alias-btn"
+              aria-expanded={showAllAliases}
+              onClick={() => setShowAllAliases((v) => !v)}
+            >
+              {showAllAliases ? 'Show fewer' : `Show all ${operator.aliases.length}`}
+            </button>
+          )}
+        </div>
       )}
 
       {stopNote && (

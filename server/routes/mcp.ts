@@ -2,6 +2,7 @@
 // Hand-written stateless JSON-RPC 2.0 subset (initialize, notifications/*, ping, tools/list, tools/call)
 // wrapping Aletheia's existing read-only engine paths and rate limits with zero added dependencies.
 import { isAddress, normalise } from '../../src/lib/address';
+import { isTraceStopTruncated } from '../../src/scan/operators';
 import type {
   OperatorGroup,
   OperatorsDirectoryResponse,
@@ -365,22 +366,36 @@ async function runTool(
     const grp = body as unknown as OperatorGroup;
     const code = extractOperatorCode(grp.id);
     const died = grp.deadTokens + grp.emptiedTokens;
+    const walletsCapped = Boolean(grp.traceTruncated || isTraceStopTruncated(grp.traceStopReason));
+    const traceState = walletsCapped ? 'capped' : 'done';
+    let moneyChain = 0;
+    let sharedFunder = 0;
+    for (const lnk of grp.links) {
+      if (lnk.rule === 'money_chain') moneyChain++;
+      else if (lnk.rule === 'shared_funder') sharedFunder++;
+    }
+    const aliases = Array.isArray(grp.aliases) ? grp.aliases : [];
     return {
       kind: 'ok',
       result: toolOk({
         id: grp.id,
-        aliases: grp.aliases,
+        wallets: grp.wallets.length,
+        walletsCapped,
+        tokens: grp.totalTokens,
+        died,
+        alive: grp.aliveTokens,
+        notChecked: grp.unknownTokens,
+        traceState,
+        traceStopReason: grp.traceStopReason ?? null,
+        linkRules: {
+          money_chain: moneyChain,
+          shared_funder: sharedFunder,
+        },
+        aliasCount: aliases.length,
+        operatorUrl: `${origin}/operator/${encodeURIComponent(code)}`,
+        aliases: aliases.slice(0, 5),
         anchorWallet: grp.anchorWallet,
-        walletsCount: grp.wallets.length,
-        walletsCapped: Boolean(grp.traceTruncated),
         sampleWallets: grp.wallets.slice(0, 5),
-        totalTokens: grp.totalTokens,
-        diedTokens: died,
-        deadTokens: grp.deadTokens,
-        emptiedTokens: grp.emptiedTokens,
-        aliveTokens: grp.aliveTokens,
-        unknownTokens: grp.unknownTokens,
-        linksCount: grp.links.length,
         latestTokens: grp.tokens.slice(0, 10).map((t) => ({
           token: t.token,
           symbol: t.symbol,
@@ -390,7 +405,6 @@ async function runTool(
           band: t.band,
           outcome: t.outcome,
         })),
-        operatorUrl: `${origin}/operator/${encodeURIComponent(code)}`,
       }),
     };
   }

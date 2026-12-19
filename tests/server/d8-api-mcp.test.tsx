@@ -433,8 +433,14 @@ describe('Stage 3 D8: POST /mcp stateless Streamable HTTP MCP server', () => {
     assertToolEndsWithDisclaimer(opJson);
     expect(opJson.result.structuredContent).toMatchObject({
       id: 'Operator #D801',
-      walletsCount: 2,
-      diedTokens: 1,
+      wallets: 2,
+      tokens: 1,
+      died: 1,
+      alive: 0,
+      notChecked: 0,
+      traceState: 'done',
+      linkRules: { money_chain: 1, shared_funder: 0 },
+      aliasCount: 1,
       operatorUrl: 'https://aletheiascan.xyz/operator/D801',
     });
 
