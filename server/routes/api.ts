@@ -48,6 +48,10 @@ const PAGE_META: Record<string, { title: string; desc: string }> = {
     title: 'Methodology & Docs · Aletheia',
     desc: 'Every scoring rule, exit simulation check, hook permission flag, and risk floor written out in plain English.',
   },
+  '/api': {
+    title: 'API & agents · Aletheia',
+    desc: 'Public read-only HTTP API and stateless MCP endpoint for Elysium token risk reports, operators, wallets, and track record.',
+  },
 };
 
 function upsertMeta(html: string, attr: 'name' | 'property', key: string, value: string): string {
@@ -183,7 +187,7 @@ export async function handleApi(req: Request, url: URL, method: string, path: st
 
   if (method === 'GET' && path === '/sitemap.xml') {
     const origin = ctx.config.siteDomain ? `https://${ctx.config.siteDomain}` : url.origin;
-    const pages = ['/', '/intel', '/live', '/operators', '/track-record', '/docs'];
+    const pages = ['/', '/intel', '/live', '/operators', '/track-record', '/docs', '/api'];
     const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages.map((p) => `  <url><loc>${esc(origin + p)}</loc></url>`).join('\n')}\n</urlset>\n`;
     return new Response(xml, {
       status: 200,

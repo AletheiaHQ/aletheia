@@ -42,6 +42,7 @@ import {
   queryWalletProfile,
   resetWalletProfileCache,
 } from '../engine/walletProfile';
+import { getMcpHealth, resetMcpStats } from '../engine/mcpStats';
 import {
   evaluateRadarFilter,
   extractReportRadarMetrics,
@@ -126,6 +127,7 @@ export function resetScanDedup() {
   resetOperatorsDirectoryCache();
   resetTrackRecordCache();
   resetWalletProfileCache();
+  resetMcpStats();
 }
 
 function parseFeedCursor(raw: string): { eventAt: number; block: number; logIndex: number; eventKey?: string } | null {
@@ -281,6 +283,7 @@ export async function handleEngine(req: Request, url: URL, method: string, path:
       operators,
       operatorsDirectory: getOperatorsDirectoryHealth(ctx.store),
       trackRecord: getTrackRecordHealth(ctx.store),
+      mcp: getMcpHealth(nowMs),
       ...ctx.cache.size,
       queue: ctx.queueInfo(),
     }, ok ? 200 : 503);

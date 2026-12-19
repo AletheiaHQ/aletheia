@@ -179,6 +179,8 @@ export function Shell({ children }: { children: ReactNode }) {
       name = 'Operators';
     } else if (pathname === '/track-record') {
       name = 'Track record';
+    } else if (pathname === '/api') {
+      name = 'API & agents';
     } else if (pathname.startsWith('/operator/')) {
       const seg = pathname.slice('/operator/'.length);
       let decoded = '';

@@ -14,6 +14,7 @@ import { handleAsk } from './ask';
 import { handleAuth } from './auth';
 import { handlePulse } from './pulse';
 import { handleEngine } from './engine';
+import { handleMcp } from './mcp';
 
 export interface RouteCtx {
   config: ServerConfig;
@@ -71,6 +72,7 @@ export async function dispatchRoute(req: Request, ctx: RouteCtx): Promise<Respon
   const method = req.method.toUpperCase();
 
   const res =
+    (await handleMcp(req, url, method, path, ctx)) ??
     (await handleEngine(req, url, method, path, ctx)) ??
     (await handleApi(req, url, method, path, ctx)) ??
     (await handleAsk(req, method, path, ctx)) ??

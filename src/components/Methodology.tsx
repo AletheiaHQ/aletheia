@@ -127,6 +127,10 @@ export function Methodology() {
             <p><b>Alive:</b> neither happened and the 24 h watcher covered the full 24 h without a gap.</p>
             <p><b>Not checked:</b> the watcher recorded a gap, the launch time was unknown, or the token was never watched from launch. Not-checked tokens are counted and shown, never folded into alive. Percentages are shown only when at least 20 tokens are checked. <a href="/track-record" className="op-dir-inline-link">View public track record →</a></p>
           </div>
+          <div className="card in" id="api">
+            <h3>Public API &amp; MCP server</h3>
+            <p>Every public read-only endpoint under <code>/v1</code> and Aletheia&apos;s stateless Streamable HTTP MCP endpoint at <code>POST /mcp</code> (for bots and AI agents) are open with no keys or accounts required. <a href="/api" className="op-dir-inline-link">Open API &amp; agents docs →</a></p>
+          </div>
           <div className="card in">
             <h3>What it does not check yet</h3>
             <p>The age of X accounts (the X API is not free). Funding links between wallets. Token-level ERC-20 transfer taxes on non-standard token contracts (noted as "token transfer tax not measured"). Tokens launched outside Montra, Ascend and Eleos get no creator history. Exit numbers are simulated at one block and never guaranteed.</p>

@@ -625,3 +625,52 @@ a.clr:hover{background:#ffffff06}
   .wp-table td.wp-cell-main::before{display:none}
   .wp-mono{white-space:normal;overflow-wrap:anywhere}
 }
+
+/* Stage 3 D8: Public API & agents page (/api) */
+.api-page{padding:112px 0 88px}
+.api-head{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:14px 20px;margin-bottom:22px}
+.api-head h1{margin:8px 0 0;font-size:clamp(28px,4vw,42px);line-height:1.08;letter-spacing:-.02em}
+.api-head h1 em{font-style:normal;color:var(--accent,#6bb8ff)}
+.api-sub{margin:10px 0 0;max-width:68ch;font-size:14.5px;line-height:1.55;color:var(--dim)}
+.api-sub code{font-family:var(--mono);font-size:12.5px;color:var(--ink)}
+.api-head-chips{display:flex;flex-wrap:wrap;gap:8px}
+.api-card{margin-top:16px;padding:18px 20px;min-width:0}
+.api-sec-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:10px 16px;margin-bottom:14px}
+.api-sec-head h2{margin:0;font-size:18px;letter-spacing:-.01em}
+.api-sec-desc{margin:5px 0 0;font-size:13px;line-height:1.5;color:var(--dim)}
+.api-sec-desc code{font-family:var(--mono);font-size:12px;color:var(--ink)}
+.api-endpoint-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#ffffff04;margin-bottom:14px;min-width:0}
+.api-method{display:inline-flex;align-items:center;justify-content:center;padding:2px 8px;border-radius:999px;font:700 10.5px var(--mono);letter-spacing:.06em;border:1px solid #35e09e44;background:#35e09e14;color:#8ff2c6;flex:none}
+.api-method-post{border-color:#6bb8ff44;background:#6bb8ff16;color:#a8d4ff}
+.api-url{font:500 13px var(--mono);color:var(--ink);word-break:break-all;min-width:0}
+.api-limit-pill{margin-left:auto;font:500 11px var(--mono);color:var(--faint)}
+.api-code-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.api-code-block{border:1px solid var(--line);border-radius:10px;background:#0a0b0e;min-width:0;overflow:hidden}
+.api-code-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);font:500 11px var(--mono);letter-spacing:.05em;text-transform:uppercase;color:var(--faint)}
+.api-copy-mini{padding:3px 9px;border:1px solid var(--line2);border-radius:999px;background:#ffffff08;color:var(--ink);font:500 11px var(--mono);cursor:pointer;text-transform:none;letter-spacing:0}
+.api-copy-mini:hover{border-color:var(--ink)}
+.api-code-block pre,.api-ep-pre{margin:0;padding:12px;overflow-x:auto;max-width:100%;font:400 12px/1.55 var(--mono);color:#d9dde6;white-space:pre}
+.api-subhead{margin:16px 0 10px;font-size:14px;letter-spacing:.02em;color:var(--ink)}
+.api-tool-name{font:600 12.5px var(--mono);color:#a8d4ff}
+.api-tools-table td{white-space:normal}
+.api-ep-list{display:grid;gap:12px}
+.api-ep-item{border:1px solid var(--line);border-radius:10px;padding:14px;background:#ffffff03;min-width:0}
+.api-ep-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;margin-bottom:6px}
+.api-ep-route{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.api-ep-path{font:600 13.5px var(--mono);color:var(--ink);word-break:break-word}
+.api-ep-limit{font:500 11.5px var(--mono);color:var(--faint)}
+.api-ep-purpose{margin:4px 0 6px;font-size:13.5px;line-height:1.5;color:var(--ink)}
+.api-ep-params{margin:0 0 10px;font-size:12.5px;line-height:1.5;color:var(--dim);overflow-wrap:anywhere}
+.api-ep-params b{color:var(--ink);font-weight:600}
+.api-ep-pre{border:1px solid var(--line);border-radius:8px;background:#0a0b0e}
+.api-fair-use p{margin:8px 0 0;font-size:13.5px;line-height:1.6;color:var(--dim)}
+.api-fair-use a{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+.api-fair-use code{font-family:var(--mono);font-size:12px;color:var(--ink)}
+.api-disclaimer{margin-top:12px !important;font:500 12.5px var(--mono);color:var(--ink) !important}
+@media (max-width:760px){
+  .api-page{padding:92px 0 96px}
+  .api-card{padding:14px}
+  .api-code-grid{grid-template-columns:minmax(0,1fr)}
+  .api-limit-pill{margin-left:0}
+  .api-code-block pre,.api-ep-pre{font-size:11px;padding:10px}
+}

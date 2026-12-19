@@ -8,6 +8,7 @@ import OperatorPage from './pages/OperatorPage';
 import OperatorsPage from './pages/OperatorsPage';
 import TrackRecordPage from './pages/TrackRecordPage';
 import WalletPage from './pages/WalletPage';
+import ApiPage from './pages/ApiPage';
 import IntelPage from './pages/IntelPage';
 import HoldersPage from './pages/HoldersPage';
 
@@ -31,6 +32,7 @@ export function AppRoutes() {
         <Route path="/operator/:id" element={<OperatorPage />} />
         <Route path="/track-record" element={<TrackRecordPage />} />
         <Route path="/wallet/:address" element={<WalletPage />} />
+        <Route path="/api" element={<ApiPage />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </Shell>
